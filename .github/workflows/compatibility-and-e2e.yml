@@ -1,0 +1,41 @@
+name: Upstream Compatibility, Benchmark & Smoke E2E (Manual)
+
+# Economical CI policy: expensive upstream binary download, C-ABI live load,
+# latency microbenchmarks, and end-to-end smoke checks run on manual dispatch.
+on:
+  workflow_dispatch:
+    inputs:
+      cliproxyapi_version:
+        description: 'Official upstream CLIProxyAPI release version to verify'
+        required: false
+        default: '8.1.38'
+
+jobs:
+  compatibility-suite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Build Self-Contained management.html
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build:singlefile
+      - name: Build Analytics Service & Usage Observer Plugin
+        run: |
+          (cd services/analytics && CGO_ENABLED=0 go build -o bin/analytics ./cmd/analytics)
+          (cd plugins/usage-observer && make build && make bench)
+      - name: Run Upstream CLIProxyAPI Compatibility & Removal Test
+        env:
+          CLIPROXYAPI_VERSION: ${{ inputs.cliproxyapi_version }}
+        run: bash tests/compatibility/verify_upstream_compat.sh
+      - name: Run Analytics Persistence & Zero-Secret Integration Test
+        run: bash tests/integration/verify_analytics_integration.sh

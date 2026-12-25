@@ -1,0 +1,27 @@
+# Copy to deployments/docker/config.yaml before running `docker compose up -d`.
+# Replace secret-key with a strong password or bcrypt hash.
+
+host: "0.0.0.0"
+port: 8317
+
+remote-management:
+  # Required inside Docker bridge networking (host requests arrive from the bridge gateway IP);
+  # docker-compose.yml restricts external host port publishing strictly to 127.0.0.1:8317.
+  allow-remote: true
+  secret-key: "change-me-strong-management-key"
+  disable-control-panel: false
+
+plugins:
+  enabled: true
+  dir: "/CLIProxyAPI/plugins"
+  configs:
+    finops-usage-observer:
+      enabled: true
+      analytics_endpoint: "http://analytics:8319"
+      analytics_token_env: "FINOPS_ANALYTICS_TOKEN"
+      hmac_salt_env: "FINOPS_HMAC_SALT"
+      proxy_instance_id: "proxy-primary"
+      spool_dir: "/var/spool/finops-usage-observer"
+      max_spool_mb: 64
+      buffer_size: 16384
+      flush_interval_ms: 1500

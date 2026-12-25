@@ -1,0 +1,39 @@
+{
+  "name": "@cliproxy-finops/prototype-operations",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 4173 --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173 --host 127.0.0.1",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@bem-react/classname": "^1.6.0",
+    "@cliproxy-finops/synthetic-data": "workspace:*",
+    "@dnd-kit/core": "^6.3.1",
+    "@dnd-kit/sortable": "^10.0.0",
+    "@gravity-ui/charts": "^2.2.0",
+    "@gravity-ui/components": "^5.1.0",
+    "@gravity-ui/date-components": "^5.1.1",
+    "@gravity-ui/date-utils": "^2.7.3",
+    "@gravity-ui/icons": "^2.25.0",
+    "@gravity-ui/navigation": "^8.1.2",
+    "@gravity-ui/table": "^2.0.2",
+    "@gravity-ui/uikit": "^8.4.0",
+    "@tanstack/react-table": "^8.21.3",
+    "@tanstack/react-virtual": "^3.13.12",
+    "lodash": "^4.18.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/lodash": "^4.17.16",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.2.0"
+  }
+}

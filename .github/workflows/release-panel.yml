@@ -1,0 +1,52 @@
+name: Release Management Panel & Native Plugin
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Build Self-Contained management.html (< 50 MiB CLIProxyAPI updater contract)
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build:singlefile
+          cp apps/console/dist-singlefile/management.html management.html
+          sha256sum management.html > management.html.sha256
+      - name: Build Linux amd64 Usage Observer C-ABI Plugin
+        working-directory: plugins/usage-observer
+        run: make build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cliproxy-finops-release-assets
+          path: |
+            management.html
+            management.html.sha256
+            plugins/usage-observer/dist/finops-usage-observer.so
+            plugins/usage-observer/dist/finops-usage-observer.so.sha256
+      - name: Publish GitHub Release Assets (for panel-github-repository updater)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            management.html
+            management.html.sha256
+            plugins/usage-observer/dist/finops-usage-observer.so
+            plugins/usage-observer/dist/finops-usage-observer.so.sha256

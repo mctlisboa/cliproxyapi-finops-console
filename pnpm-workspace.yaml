@@ -1,0 +1,7 @@
+packages:
+  - 'apps/*'
+  - 'packages/*'
+  - 'prototypes/*'
+
+allowBuilds:
+  esbuild: true

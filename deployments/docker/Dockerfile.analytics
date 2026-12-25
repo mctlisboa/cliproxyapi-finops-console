@@ -1,0 +1,19 @@
+FROM golang:1.24-bookworm AS builder
+WORKDIR /src
+COPY services/analytics/go.mod services/analytics/go.sum ./
+RUN go mod download
+COPY services/analytics/ ./
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/analytics ./cmd/analytics \
+ && mkdir -p /out-data/backups
+
+FROM gcr.io/distroless/static-debian12:nonroot
+WORKDIR /app
+COPY --from=builder /out/analytics /app/analytics
+COPY --from=builder --chown=65532:65532 /out-data /data
+VOLUME ["/data"]
+ENV ANALYTICS_LISTEN_ADDR="0.0.0.0:8319"
+ENV ANALYTICS_DB_DRIVER="sqlite"
+ENV ANALYTICS_DB_DSN="/data/analytics.db"
+ENV ANALYTICS_BACKUP_DIR="/data/backups"
+EXPOSE 8319
+ENTRYPOINT ["/app/analytics"]

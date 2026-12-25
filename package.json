@@ -1,0 +1,15 @@
+{
+  "name": "cliproxyapi-management-console-finops",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev:console": "pnpm --filter @cliproxy-finops/console dev",
+    "dev:operations": "pnpm --filter @cliproxy-finops/prototype-operations dev",
+    "dev:finops": "pnpm --filter @cliproxy-finops/prototype-finops dev",
+    "typecheck": "pnpm --filter @cliproxy-finops/analytics-contracts typecheck && pnpm --filter @cliproxy-finops/pricing typecheck && pnpm --filter @cliproxy-finops/api-client typecheck && pnpm --filter @cliproxy-finops/ui typecheck && pnpm --filter @cliproxy-finops/console typecheck",
+    "test:unit": "pnpm --filter @cliproxy-finops/pricing test && pnpm --filter @cliproxy-finops/api-client test && pnpm test:synthetic",
+    "test:synthetic": "node --experimental-strip-types packages/synthetic-data/src/verify.ts",
+    "build:console": "pnpm --filter @cliproxy-finops/console build",
+    "build:singlefile": "pnpm --filter @cliproxy-finops/console build:singlefile && cp apps/console/dist-singlefile/index.html apps/console/dist-singlefile/management.html && sha256sum apps/console/dist-singlefile/management.html > apps/console/dist-singlefile/management.html.sha256"
+  }
+}

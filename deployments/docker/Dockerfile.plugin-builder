@@ -1,0 +1,9 @@
+FROM golang:1.24-bookworm AS builder
+WORKDIR /src
+COPY plugins/usage-observer/ ./
+RUN CGO_ENABLED=1 GOOS=linux go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o /out/finops-usage-observer.so . \
+ && sha256sum /out/finops-usage-observer.so > /out/finops-usage-observer.so.sha256
+
+FROM scratch
+COPY --from=builder /out/finops-usage-observer.so /finops-usage-observer.so
+COPY --from=builder /out/finops-usage-observer.so.sha256 /finops-usage-observer.so.sha256

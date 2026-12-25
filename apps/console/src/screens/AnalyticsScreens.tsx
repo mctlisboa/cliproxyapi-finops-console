@@ -1,0 +1,583 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Button,
+  Flex,
+  Icon,
+  Label,
+  Select,
+  Text,
+  TextInput,
+} from '@gravity-ui/uikit';
+import { Xmark } from '@gravity-ui/icons';
+import { ConsoleChart, ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
+import { formatCompactNumber, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
+import { computeAnalyticsSnapshot, getSyntheticEvents } from '@cliproxy-finops/synthetic-data';
+import { dateRangeToMs, useConsole } from '../state/consoleStore';
+
+export const FinancialAnalyticsScreen: React.FC = () => {
+  const { dataMode, liveSummary, syntheticSnapshot, syntheticSchedules, syntheticSubscriptions } = useConsole();
+
+  const sensitivityRows = useMemo(() => {
+    if (dataMode === 'live') {
+      return (liveSummary?.harnesses ?? []).map((h) => ({
+        harness: h.harness_id,
+        apiEquivWeightMicros: h.allocated_micros,
+        tokenWeightMicros: h.allocated_micros,
+        requestWeightMicros: h.allocated_micros,
+        deltaTokVsApiMicros: 0,
+      }));
+    }
+    const events = getSyntheticEvents(syntheticSchedules);
+    const baseFilter = syntheticSnapshot.filter;
+    const byApi = computeAnalyticsSnapshot(events, { ...baseFilter, allocationMethodOverride: 'api_equivalent' }, syntheticSubscriptions);
+    const byTok = computeAnalyticsSnapshot(events, { ...baseFilter, allocationMethodOverride: 'tokens' }, syntheticSubscriptions);
+    const byReq = computeAnalyticsSnapshot(events, { ...baseFilter, allocationMethodOverride: 'requests' }, syntheticSubscriptions);
+
+    return byApi.harnesses.map((h) => {
+      const tokMatch = byTok.harnesses.find((x) => x.harness.id === h.harness.id);
+      const reqMatch = byReq.harnesses.find((x) => x.harness.id === h.harness.id);
+      const tokAlloc = tokMatch?.allocatedActualMicros ?? 0;
+      return {
+        harness: h.harness.displayName,
+        apiEquivWeightMicros: h.allocatedActualMicros,
+        tokenWeightMicros: tokAlloc,
+        requestWeightMicros: reqMatch?.allocatedActualMicros ?? 0,
+        deltaTokVsApiMicros: tokAlloc - h.allocatedActualMicros,
+      };
+    });
+  }, [dataMode, liveSummary, syntheticSnapshot.filter, syntheticSchedules, syntheticSubscriptions]);
+
+  const daily = useMemo(() => {
+    if (dataMode === 'live') {
+      const ds = liveSummary?.daily_series ?? [];
+      const perDayActual = ds.length > 0 ? (liveSummary?.overview.actual_spend_micros ?? 0) / ds.length : 0;
+      return ds.map((d) => ({
+        dayKey: d.date,
+        apiUsd: Math.round(d.api_equiv_micros / 10_000) / 100,
+        actualUsd: Math.round(perDayActual / 10_000) / 100,
+      }));
+    }
+    return syntheticSnapshot.dailySeries.map((d) => ({
+      dayKey: d.dayKey,
+      apiUsd: Math.round(d.apiEquivMicros / 10_000) / 100,
+      actualUsd: Math.round(d.actualExpenditureMicros / 10_000) / 100,
+    }));
+  }, [dataMode, liveSummary, syntheticSnapshot]);
+
+  const kpis = useMemo(() => {
+    if (dataMode === 'live') {
+      const ov = liveSummary?.overview;
+      const actual = ov?.actual_spend_micros ?? 0;
+      const totTok = ov?.total_tokens ?? 0;
+      const okReqs = ov?.successful_requests ?? 0;
+      return {
+        monthlyForecastMicros: actual,
+        effPer1M: totTok > 0 ? Math.round((actual / totTok) * 1_000_000) : null,
+        costPerOkReq: okReqs > 0 ? Math.round(actual / okReqs) : null,
+        unpricedCount: ov?.unpriced_requests ?? 0,
+      };
+    }
+    return {
+      monthlyForecastMicros: syntheticSnapshot.overview.monthlyForecastMicros,
+      effPer1M: syntheticSnapshot.overview.effectiveCostPer1MTokensMicros,
+      costPerOkReq: syntheticSnapshot.overview.costPerSuccessRequestMicros,
+      unpricedCount: syntheticSnapshot.reconciliation.unpricedRequestCount,
+    };
+  }, [dataMode, liveSummary, syntheticSnapshot]);
+
+  const forecastChart = {
+    series: {
+      data: [
+        { type: 'bar-x' as const, name: 'Daily API-Equivalent ($)', data: daily.map((d) => ({ x: d.dayKey, y: d.apiUsd })) },
+        { type: 'line' as const, name: 'Daily Actual Prorated ($)', data: daily.map((d) => ({ x: d.dayKey, y: d.actualUsd })) },
+      ],
+    },
+    xAxis: { type: 'category' as const, categories: daily.map((d) => d.dayKey) },
+    legend: { enabled: true },
+  };
+
+  return (
+    <Flex direction="column" gap="spacing-3">
+      <Flex direction="column" gap="spacing-half">
+        <Text variant="header-2">Financial Analytics &amp; Allocation Sensitivity</Text>
+        <Text variant="body-1" color="secondary">
+          Compare API-Equivalent vs Token vs Request chargeback methodologies · Decimal-safe micro-USD precision
+        </Text>
+      </Flex>
+
+      <div className="cpa-metric-strip">
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">WINDOW ACTUAL / RUN-RATE</Text>
+          <Text variant="header-2" className="cpa-num">{formatMicrosUsd(kpis.monthlyForecastMicros)}</Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">EFFECTIVE $ / 1M TOKENS</Text>
+          <Text variant="header-2" className="cpa-num">
+            {kpis.effPer1M == null ? 'N/A' : formatMicrosUsd(kpis.effPer1M)}
+          </Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">COST PER SUCCESSFUL REQ</Text>
+          <Text variant="header-2" className="cpa-num">
+            {kpis.costPerOkReq == null ? 'N/A' : formatMicrosUsd(kpis.costPerOkReq)}
+          </Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">UNPRICED REQUESTS</Text>
+          <Text variant="header-2" className="cpa-num">{kpis.unpricedCount}</Text>
+          <Text variant="caption-2" color="secondary">Excluded from savings (never $0)</Text>
+        </div>
+      </div>
+
+      <div className="cpa-panel">
+        <Text variant="subheader-2">Daily Actual vs API-Equivalent Expenditure</Text>
+        {daily.length > 0 ? (
+          <ConsoleChart data={forecastChart} height={240} />
+        ) : (
+          <StateNotice kind="empty" title="No Priced Daily Spend Yet" description="Ingest usage events to visualize daily expenditure vs API-equivalent value." />
+        )}
+      </div>
+
+      <div className="cpa-panel">
+        <Text variant="subheader-2">
+          {dataMode === 'live'
+            ? 'Harness Chargeback Ledger (Change Allocation Method in Topbar)'
+            : 'Allocation Method Sensitivity Matrix (Harness Chargeback)'}
+        </Text>
+        <ConsoleTable
+          data={sensitivityRows}
+          emptyMessage="No harness allocations in this window."
+          columns={[
+            { id: 'harness', name: 'Harness', accessorKey: 'harness' },
+            { id: 'api', name: 'Active Allocation', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivWeightMicros)}</span> },
+            ...(dataMode === 'synthetic'
+              ? [
+                  { id: 'tok', name: 'Token Weighted', cell: (r: typeof sensitivityRows[number]) => <span className="cpa-mono">{formatMicrosUsd(r.tokenWeightMicros)}</span> },
+                  { id: 'req', name: 'Request Weighted', cell: (r: typeof sensitivityRows[number]) => <span className="cpa-mono">{formatMicrosUsd(r.requestWeightMicros)}</span> },
+                  {
+                    id: 'delta',
+                    name: 'Delta (Token vs API-Equiv)',
+                    cell: (r: typeof sensitivityRows[number]) => (
+                      <Text variant="body-1" className="cpa-mono" color={r.deltaTokVsApiMicros >= 0 ? 'warning' : 'positive'}>
+                        {r.deltaTokVsApiMicros >= 0 ? '+' : ''}{formatMicrosUsd(r.deltaTokVsApiMicros)}
+                      </Text>
+                    ),
+                  },
+                ]
+              : []),
+          ]}
+        />
+      </div>
+    </Flex>
+  );
+};
+
+export const TokenAnalyticsScreen: React.FC = () => {
+  const { dataMode, liveSummary, syntheticSnapshot } = useConsole();
+
+  const buckets = useMemo(() => {
+    if (dataMode === 'live') {
+      const ov = liveSummary?.overview;
+      const inU = ov?.input_uncached_tokens ?? 0;
+      const cR = ov?.cache_read_tokens ?? 0;
+      const cW = ov?.cache_write_tokens ?? 0;
+      const outNR = ov?.output_non_reason_tokens ?? 0;
+      const reas = ov?.reasoning_tokens ?? 0;
+      const cachePct = inU + cR > 0 ? (cR / (inU + cR)) * 100 : 0;
+      const series = (liveSummary?.daily_series ?? []).map((d) => ({
+        dayKey: d.date,
+        inU: Math.round((d.input_uncached_tokens ?? 0) / 1000),
+        cR: Math.round((d.cache_read_tokens ?? d.cached_tokens) / 1000),
+        cW: Math.round((d.cache_write_tokens ?? 0) / 1000),
+        outNR: Math.round((d.output_non_reason_tokens ?? 0) / 1000),
+        reas: Math.round(d.reasoning_tokens / 1000),
+      }));
+      return { inU, cR, cW, outNR, reas, cachePct, series };
+    }
+    const ov = syntheticSnapshot.overview;
+    return {
+      inU: ov.inputUncachedTokens,
+      cR: ov.cacheReadTokens,
+      cW: ov.cacheWrite5mTokens + ov.cacheWrite1hTokens,
+      outNR: ov.outputNonReasonTokens,
+      reas: ov.reasoningTokens,
+      cachePct: ov.cacheEfficiencyPct,
+      series: syntheticSnapshot.dailySeries.map((d) => ({
+        dayKey: d.dayKey,
+        inU: Math.round(d.inputUncachedTokens / 1000),
+        cR: Math.round(d.cacheReadTokens / 1000),
+        cW: Math.round(d.cacheWriteTokens / 1000),
+        outNR: Math.round(d.outputNonReasonTokens / 1000),
+        reas: Math.round(d.reasoningTokens / 1000),
+      })),
+    };
+  }, [dataMode, liveSummary, syntheticSnapshot]);
+
+  const tokenStackChart = {
+    series: {
+      data: [
+        { type: 'bar-x' as const, stacking: 'normal' as const, name: 'Uncached Input', data: buckets.series.map((d) => ({ x: d.dayKey, y: d.inU })) },
+        { type: 'bar-x' as const, stacking: 'normal' as const, name: 'Cache Read', data: buckets.series.map((d) => ({ x: d.dayKey, y: d.cR })) },
+        { type: 'bar-x' as const, stacking: 'normal' as const, name: 'Cache Write', data: buckets.series.map((d) => ({ x: d.dayKey, y: d.cW })) },
+        { type: 'bar-x' as const, stacking: 'normal' as const, name: 'Output (Non-Reasoning)', data: buckets.series.map((d) => ({ x: d.dayKey, y: d.outNR })) },
+        { type: 'bar-x' as const, stacking: 'normal' as const, name: 'Reasoning', data: buckets.series.map((d) => ({ x: d.dayKey, y: d.reas })) },
+      ],
+    },
+    xAxis: { type: 'category' as const, categories: buckets.series.map((d) => d.dayKey) },
+    legend: { enabled: true },
+  };
+
+  return (
+    <Flex direction="column" gap="spacing-3">
+      <Flex direction="column" gap="spacing-half">
+        <Text variant="header-2">Canonical Token Analytics (Schema v2)</Text>
+        <Text variant="body-1" color="secondary">
+          Non-overlapping provider-normalized buckets: Claude independent · Gemini separate_reasoning · OpenAI/Codex subset
+        </Text>
+      </Flex>
+
+      <div className="cpa-metric-strip">
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">UNCACHED INPUT</Text>
+          <Text variant="header-2" className="cpa-num">{formatCompactNumber(buckets.inU)}</Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">CACHE READ</Text>
+          <Text variant="header-2" className="cpa-num">{formatCompactNumber(buckets.cR)}</Text>
+          <Text variant="caption-2" color="positive">{formatPercent(buckets.cachePct)} cache hit rate</Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">CACHE WRITE (5M + 1H)</Text>
+          <Text variant="header-2" className="cpa-num">{formatCompactNumber(buckets.cW)}</Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">OUTPUT (NON-REASONING)</Text>
+          <Text variant="header-2" className="cpa-num">{formatCompactNumber(buckets.outNR)}</Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">REASONING TOKENS</Text>
+          <Text variant="header-2" className="cpa-num">{formatCompactNumber(buckets.reas)}</Text>
+        </div>
+      </div>
+
+      <div className="cpa-panel">
+        <Text variant="subheader-2">Daily Non-Overlapping Token Composition (Thousands)</Text>
+        {buckets.series.length > 0 ? (
+          <ConsoleChart data={tokenStackChart} height={280} />
+        ) : (
+          <StateNotice kind="empty" title="No Token Data Yet" description="Token composition charts populate as usage events are recorded." />
+        )}
+      </div>
+    </Flex>
+  );
+};
+
+export const ModelComparisonScreen: React.FC = () => {
+  const { dataMode, liveSummary, syntheticSnapshot } = useConsole();
+
+  const rows = useMemo(() => {
+    if (dataMode === 'live') {
+      return (liveSummary?.models ?? []).map((m) => ({
+        modelId: m.model_id,
+        provider: m.provider_id,
+        requests: m.requests,
+        substituted: 0,
+        failurePct: m.requests > 0 ? (m.failed / m.requests) * 100 : 0,
+        totalTokens: m.total_tokens,
+        cacheHitPct: m.cache_hit_pct,
+        p50: m.p50_latency_ms,
+        p95: m.p95_latency_ms,
+        apiEquivMicros: m.api_equiv_micros,
+        isPriced: m.unpriced_requests === 0,
+      }));
+    }
+    return syntheticSnapshot.models.map((m) => ({
+      modelId: m.modelId,
+      provider: m.providerName,
+      requests: m.executedCount,
+      substituted: m.substitutedCount,
+      failurePct: m.failureRatePct,
+      totalTokens: m.totalTokens,
+      cacheHitPct: m.cacheEfficiencyPct,
+      p50: m.p50LatencyMs,
+      p95: m.p95LatencyMs,
+      apiEquivMicros: m.apiEquivMicros,
+      isPriced: m.isPriced,
+    }));
+  }, [dataMode, liveSummary, syntheticSnapshot]);
+
+  return (
+    <Flex direction="column" gap="spacing-3">
+      <Flex direction="column" gap="spacing-half">
+        <Text variant="header-2">Model Performance &amp; Cost Comparison</Text>
+        <Text variant="body-1" color="secondary">
+          Executed model latency percentiles, cache hit efficiency, model alias substitutions, and pricing coverage
+        </Text>
+      </Flex>
+      <div className="cpa-panel">
+        <ConsoleTable
+          data={rows}
+          emptyMessage="No model executions in selected window."
+          columns={[
+            { id: 'model', name: 'Executed Model', cell: (r) => <span className="cpa-mono">{r.modelId}</span> },
+            { id: 'prov', name: 'Provider', accessorKey: 'provider' },
+            { id: 'reqs', name: 'Executions', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
+            { id: 'sub', name: 'Substituted', cell: (r) => <span className="cpa-mono">{r.substituted}</span> },
+            { id: 'tok', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.totalTokens)}</span> },
+            { id: 'cache', name: 'Cache Hit', cell: (r) => <span className="cpa-mono">{formatPercent(r.cacheHitPct)}</span> },
+            { id: 'lat', name: 'P50 / P95', cell: (r) => <span className="cpa-mono">{Math.round(r.p50)} / {Math.round(r.p95)}ms</span> },
+            {
+              id: 'fail',
+              name: 'Fail %',
+              cell: (r) => <Label theme={r.failurePct > 3 ? 'warning' : 'success'} size="xs">{formatPercent(r.failurePct)}</Label>,
+            },
+            {
+              id: 'cost',
+              name: 'API-Equiv',
+              cell: (r) =>
+                r.isPriced ? (
+                  <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span>
+                ) : (
+                  <Label theme="warning" size="xs">Unpriced</Label>
+                ),
+            },
+          ]}
+        />
+      </div>
+    </Flex>
+  );
+};
+
+export const RequestExplorerScreen: React.FC = () => {
+  const { dataMode, dateRange, analyticsClient, liveRequests, syntheticSnapshot, globalSearch } = useConsole();
+  const [query, setQuery] = useState(globalSearch);
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [selected, setSelected] = useState<Record<string, unknown> | null>(null);
+  const [serverRows, setServerRows] = useState<Array<Record<string, unknown>> | null>(null);
+  const [serverTotal, setServerTotal] = useState<number>(0);
+
+  // Server-side filtered query in Live Mode
+  useEffect(() => {
+    if (dataMode !== 'live') {
+      setServerRows(null);
+      return;
+    }
+    let cancelled = false;
+    const { startMs, endMs } = dateRangeToMs(dateRange);
+    analyticsClient
+      .listRequests({
+        startMs,
+        endMs: endMs + 60_000,
+        limit: 100,
+        offset: 0,
+        query: query.trim() || undefined,
+        status: statusFilter,
+      })
+      .then((res) => {
+        if (!cancelled) {
+          setServerRows(res.events);
+          setServerTotal(res.total);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setServerRows(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dataMode, dateRange, analyticsClient, query, statusFilter]);
+
+  const normalizedRows = useMemo(() => {
+    if (dataMode === 'live') {
+      return serverRows ?? liveRequests;
+    }
+    const raw: Array<Record<string, unknown>> = syntheticSnapshot.filteredEvents
+      .slice(-150)
+      .reverse()
+      .map((e) => ({
+        request_id: e.requestId,
+        trace_id: e.traceId,
+        requested_at_ms: e.requestedAtMs,
+        collection_source: e.collectionSource,
+        provider_id: e.providerId,
+        executed_model: e.executedModel,
+        requested_alias: e.requestedAlias,
+        is_substituted: e.isSubstituted,
+        harness_id: e.harnessId,
+        project_id: e.projectId,
+        attribution_status: e.attributionStatus,
+        latency_ms: e.latencyMs,
+        ttft_ms: e.ttftMs,
+        failed: e.failed,
+        http_status: e.httpStatus,
+        failure_category: e.failureCategory,
+        input_uncached_tokens: e.inputUncachedTokens,
+        cache_read_tokens: e.cacheReadTokens,
+        output_non_reason_tokens: e.outputNonReasonTokens,
+        reasoning_tokens: e.reasoningTokens,
+        total_tokens: e.totalTokens,
+        pricing_status: e.pricingStatus,
+        api_equiv_micros: e.apiEquivMicros,
+        safe_headers: e.safeHeaders,
+      }));
+
+    const q = (query || globalSearch).trim().toLowerCase();
+    return raw.filter((r) => {
+      if (statusFilter === 'failed' && !r.failed) return false;
+      if (statusFilter === 'rate_limited' && Number(r.http_status) !== 429) return false;
+      if (statusFilter === 'unpriced' && r.pricing_status !== 'unpriced_model') return false;
+      if (!q) return true;
+      return (
+        String(r.request_id ?? '').toLowerCase().includes(q) ||
+        String(r.executed_model ?? '').toLowerCase().includes(q) ||
+        String(r.provider_id ?? '').toLowerCase().includes(q) ||
+        String(r.harness_id ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [dataMode, serverRows, liveRequests, syntheticSnapshot.filteredEvents, query, globalSearch, statusFilter]);
+
+  return (
+    <Flex direction="column" gap="spacing-3">
+      <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+        <Flex direction="column" gap="spacing-half">
+          <Text variant="header-2">Request Explorer</Text>
+          <Text variant="body-1" color="secondary">
+            Zero-prompt, zero-secret metadata forensics{dataMode === 'live' && serverTotal > 0 ? ` · ${serverTotal} matching requests` : ''} · Click any row for forensic detail
+          </Text>
+        </Flex>
+        <Flex alignItems="center" gap="spacing-2">
+          <TextInput
+            placeholder="Filter by request ID, model, harness..."
+            value={query}
+            onUpdate={setQuery}
+            style={{ width: 260 }}
+          />
+          <Select
+            value={[statusFilter]}
+            onUpdate={(v) => setStatusFilter(v[0] ?? 'all')}
+            options={[
+              { value: 'all', content: 'All Outcomes' },
+              { value: 'failed', content: 'Failed Only' },
+              { value: 'rate_limited', content: 'HTTP 429 Rate Limited' },
+              { value: 'unpriced', content: 'Unpriced Model' },
+            ]}
+          />
+        </Flex>
+      </Flex>
+
+      <div className="cpa-panel">
+        <ConsoleTable
+          data={normalizedRows}
+          onRowClick={(row) => setSelected(row)}
+          emptyMessage="No requests match your current filter."
+          columns={[
+            {
+              id: 'ts',
+              name: 'Timestamp',
+              cell: (r) => <span className="cpa-mono">{new Date(Number(r.requested_at_ms ?? 0)).toLocaleString()}</span>,
+            },
+            { id: 'req', name: 'Request ID', cell: (r) => <span className="cpa-mono">{String(r.request_id ?? '').slice(0, 14)}</span> },
+            { id: 'prov', name: 'Provider', cell: (r) => String(r.provider_id ?? '') },
+            { id: 'model', name: 'Model', cell: (r) => <span className="cpa-mono">{String(r.executed_model ?? '')}</span> },
+            { id: 'harness', name: 'Harness', cell: (r) => String(r.harness_id || 'unattributed') },
+            {
+              id: 'status',
+              name: 'Status',
+              cell: (r) => (
+                <Label theme={r.failed ? 'danger' : 'success'} size="xs">
+                  {String(r.http_status ?? (r.failed ? 500 : 200))}
+                </Label>
+              ),
+            },
+            { id: 'tok', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(Number(r.total_tokens ?? 0))}</span> },
+            { id: 'lat', name: 'Latency', cell: (r) => <span className="cpa-mono">{Number(r.latency_ms ?? 0)}ms</span> },
+            {
+              id: 'cost',
+              name: 'API-Equiv',
+              cell: (r) =>
+                r.api_equiv_micros == null ? (
+                  <Label theme="warning" size="xs">Unpriced</Label>
+                ) : (
+                  <span className="cpa-mono">{formatMicrosUsd(Number(r.api_equiv_micros))}</span>
+                ),
+            },
+          ]}
+        />
+      </div>
+
+      {selected && (
+        <div className="cpa-drawer-overlay" onClick={() => setSelected(null)}>
+          <div className="cpa-drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="cpa-drawer-header">
+              <Flex direction="column" gap="spacing-half">
+                <Text variant="subheader-2">Request Forensic Detail</Text>
+                <Text variant="caption-2" className="cpa-mono" color="secondary">{String(selected.request_id ?? '')}</Text>
+              </Flex>
+              <Button view="flat" size="s" onClick={() => setSelected(null)} aria-label="Close drawer">
+                <Icon data={Xmark} size={16} />
+              </Button>
+            </div>
+            <div className="cpa-drawer-body">
+              <div className="cpa-kv-grid">
+                <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">Provider / Model</Text>
+                  <Text variant="body-1" className="cpa-mono">{String(selected.provider_id)} / {String(selected.executed_model)}</Text>
+                </div>
+                <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">Attribution</Text>
+                  <Label theme={selected.attribution_status === 'explicit' ? 'success' : 'warning'} size="xs">
+                    {String(selected.harness_id || 'unattributed')} ({String(selected.attribution_status ?? 'unattributed')})
+                  </Label>
+                </div>
+                <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">Latency / TTFT</Text>
+                  <Text variant="body-1" className="cpa-mono">
+                    {Number(selected.latency_ms ?? 0)}ms / {selected.ttft_ms == null ? 'N/A' : `${selected.ttft_ms}ms`}
+                  </Text>
+                </div>
+                <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">Pricing Status</Text>
+                  <Label theme={selected.pricing_status === 'priced' ? 'success' : 'warning'} size="xs">
+                    {String(selected.pricing_status ?? 'unpriced')}
+                  </Label>
+                </div>
+              </div>
+
+              <div className="cpa-panel">
+                <Text variant="subheader-1">Canonical v2 Token Breakdown</Text>
+                <div className="cpa-kv-grid">
+                  <div className="cpa-kv-item">
+                    <Text variant="caption-2" color="secondary">Uncached Input</Text>
+                    <Text variant="body-1" className="cpa-mono">{formatCompactNumber(Number(selected.input_uncached_tokens ?? 0))}</Text>
+                  </div>
+                  <div className="cpa-kv-item">
+                    <Text variant="caption-2" color="secondary">Cache Read</Text>
+                    <Text variant="body-1" className="cpa-mono">{formatCompactNumber(Number(selected.cache_read_tokens ?? 0))}</Text>
+                  </div>
+                  <div className="cpa-kv-item">
+                    <Text variant="caption-2" color="secondary">Output (Non-Reason)</Text>
+                    <Text variant="body-1" className="cpa-mono">{formatCompactNumber(Number(selected.output_non_reason_tokens ?? 0))}</Text>
+                  </div>
+                  <div className="cpa-kv-item">
+                    <Text variant="caption-2" color="secondary">Reasoning</Text>
+                    <Text variant="body-1" className="cpa-mono">{formatCompactNumber(Number(selected.reasoning_tokens ?? 0))}</Text>
+                  </div>
+                </div>
+              </div>
+
+              <div className="cpa-panel">
+                <Text variant="subheader-1">Safe Allowlisted Upstream Headers</Text>
+                <Text variant="caption-2" color="secondary">
+                  Prompts, completions, raw API keys, and Authorization headers are stripped prior to storage.
+                </Text>
+                <pre className="cpa-mono" style={{ margin: 0, fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                  {JSON.stringify(selected.safe_headers ?? {}, null, 2)}
+                </pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </Flex>
+  );
+};

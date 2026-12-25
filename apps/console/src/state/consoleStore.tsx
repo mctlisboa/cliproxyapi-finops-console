@@ -1,0 +1,629 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import {
+  AnalyticsClient,
+  ManagementApiAdapter,
+} from '@cliproxy-finops/api-client';
+import type {
+  AnalyticsHealthResponse,
+  ClientIdentityDTO,
+  ManagementCapabilities,
+  PricingScheduleDTO,
+  SubscriptionDTO,
+} from '@cliproxy-finops/analytics-contracts';
+import {
+  ANCHOR_NOW_MS,
+  BASE_COLLECTION_HEALTH,
+  CLIENT_IDENTITIES,
+  DAY_MS,
+  HARNESSES,
+  INITIAL_PLUGINS,
+  PRICING_SCHEDULES,
+  PROVIDERS,
+  SUBSCRIPTIONS,
+  UPSTREAM_ACCOUNTS,
+  computeAnalyticsSnapshot,
+  createDefaultFilter,
+  getSyntheticEvents,
+  presetToDays,
+  type AllocationMethod,
+  type AnalyticsSnapshot,
+  type DateRangePreset,
+  type PricingSchedule,
+  type Subscription,
+} from '@cliproxy-finops/synthetic-data';
+
+export type ConsoleRoute =
+  | 'overview'
+  | 'live'
+  | 'subscriptions'
+  | 'subscription-detail'
+  | 'harnesses'
+  | 'harness-detail'
+  | 'financial'
+  | 'tokens'
+  | 'models'
+  | 'requests'
+  | 'providers'
+  | 'credentials'
+  | 'plugins'
+  | 'pricing'
+  | 'config'
+  | 'logs'
+  | 'settings';
+
+export type OverviewLens = 'operations' | 'finops';
+export type DataMode = 'live' | 'synthetic';
+export type ThemeMode = 'dark' | 'light';
+
+export interface ConnectionConfig {
+  proxyBaseUrl: string;
+  proxyMgmtKey: string;
+  analyticsBaseUrl: string;
+  analyticsToken: string;
+}
+
+export interface LiveSummaryPayload {
+  overview: {
+    total_requests: number;
+    successful_requests: number;
+    failed_requests: number;
+    rate_limited_requests: number;
+    unpriced_requests?: number;
+    total_tokens: number;
+    input_uncached_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    output_non_reason_tokens: number;
+    reasoning_tokens: number;
+    actual_spend_micros: number;
+    api_equiv_micros: number;
+    net_savings_micros: number;
+    p50_latency_ms: number;
+    p95_latency_ms: number;
+    pricing_coverage_pct: number;
+    attribution_coverage_pct: number;
+  };
+  reconciliation: {
+    actual_spend_micros: number;
+    allocated_micros: number;
+    unallocated_micros: number;
+    residual_micros: number;
+    reconciled: boolean;
+  };
+  daily_series: Array<{
+    date: string;
+    requests: number;
+    failed: number;
+    rate_limited: number;
+    input_uncached_tokens?: number;
+    cache_read_tokens?: number;
+    cache_write_tokens?: number;
+    output_non_reason_tokens?: number;
+    reasoning_tokens: number;
+    cached_tokens: number;
+    total_tokens: number;
+    api_equiv_micros: number;
+  }>;
+  subscriptions: Array<{
+    id: string;
+    name: string;
+    provider_id: string;
+    plan_name: string;
+    billing_mode: string;
+    cost_provenance: string;
+    prorated_fee_micros: number;
+    api_equiv_micros: number;
+    net_savings_micros: number;
+    break_even_ratio: number;
+    requests: number;
+    failed: number;
+    total_tokens: number;
+    unpriced_requests: number;
+    underutilized: boolean;
+    harness_allocations?: Array<{
+      harness_id: string;
+      allocated_micros: number;
+      api_equiv_micros: number;
+      share_pct: number;
+    }>;
+  }>;
+  harnesses: Array<{
+    harness_id: string;
+    requests: number;
+    failed: number;
+    total_tokens: number;
+    cache_hit_pct?: number;
+    api_equiv_micros: number;
+    allocated_micros: number;
+    net_savings_micros: number;
+    share_basis_points: number;
+  }>;
+  projects?: Array<{
+    project_id: string;
+    requests: number;
+    total_tokens: number;
+    api_equiv_micros: number;
+    allocated_micros: number;
+  }>;
+  models: Array<{
+    provider_id: string;
+    model_id: string;
+    requests: number;
+    failed: number;
+    total_tokens: number;
+    cache_read_tokens: number;
+    input_total_tokens: number;
+    reasoning_tokens: number;
+    api_equiv_micros: number;
+    unpriced_requests: number;
+    p50_latency_ms: number;
+    p95_latency_ms: number;
+    cache_hit_pct: number;
+  }>;
+}
+
+export interface ConsoleContextValue {
+  route: ConsoleRoute;
+  setRoute: (r: ConsoleRoute) => void;
+  selectedSubscriptionId: string | null;
+  openSubscription: (id: string) => void;
+  selectedHarnessId: string | null;
+  openHarness: (id: string) => void;
+
+  theme: ThemeMode;
+  setTheme: (t: ThemeMode) => void;
+  overviewLens: OverviewLens;
+  setOverviewLens: (l: OverviewLens) => void;
+  dataMode: DataMode;
+  setDataMode: (m: DataMode) => void;
+  authenticated: boolean;
+  signInLive: (conn: ConnectionConfig, rememberUrls?: boolean) => void;
+  enterSyntheticPreview: () => void;
+  signOut: () => void;
+
+  dateRange: DateRangePreset;
+  setDateRange: (d: DateRangePreset) => void;
+  providerId: string;
+  setProviderId: (p: string) => void;
+  subscriptionId: string;
+  setSubscriptionId: (s: string) => void;
+  harnessId: string;
+  setHarnessId: (h: string) => void;
+  allocationMethod: AllocationMethod | 'subscription_default';
+  setAllocationMethod: (a: AllocationMethod | 'subscription_default') => void;
+  globalSearch: string;
+  setGlobalSearch: (q: string) => void;
+
+  connection: ConnectionConfig;
+  setConnection: (c: ConnectionConfig, rememberUrls?: boolean) => void;
+  mgmtAdapter: ManagementApiAdapter;
+  analyticsClient: AnalyticsClient;
+  mgmtCaps: ManagementCapabilities | null;
+
+  syntheticSnapshot: AnalyticsSnapshot;
+  syntheticSchedules: PricingSchedule[];
+  syntheticSubscriptions: Subscription[];
+  upsertSyntheticPricing: (sched: PricingSchedule) => void;
+  upsertSyntheticSubscription: (sub: Subscription) => void;
+  syntheticCatalog: {
+    providers: typeof PROVIDERS;
+    harnesses: typeof HARNESSES;
+    accounts: typeof UPSTREAM_ACCOUNTS;
+    identities: typeof CLIENT_IDENTITIES;
+    plugins: typeof INITIAL_PLUGINS;
+    collectionHealth: typeof BASE_COLLECTION_HEALTH;
+  };
+
+  liveHealth: AnalyticsHealthResponse | null;
+  liveSummary: LiveSummaryPayload | null;
+  liveRequests: Array<Record<string, unknown>>;
+  liveSubscriptions: SubscriptionDTO[];
+  livePricing: PricingScheduleDTO[];
+  liveIdentities: ClientIdentityDTO[];
+  liveSSEEvents: Array<Record<string, unknown>>;
+  liveLoading: boolean;
+  liveError: string | null;
+  refreshLive: () => Promise<void>;
+}
+
+const ConsoleContext = createContext<ConsoleContextValue | null>(null);
+
+function sanitizeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return u.origin + u.pathname.replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+function loadInitialConnection(): { conn: ConnectionConfig; queryOverrideDetected: boolean } {
+  const qs = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  let parsed: Partial<ConnectionConfig> = {};
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = window.localStorage.getItem('cpa_console_conn');
+      if (saved) parsed = JSON.parse(saved) as Partial<ConnectionConfig>;
+    } catch {
+      parsed = {};
+    }
+  }
+
+  const savedProxy = sanitizeHttpUrl(parsed.proxyBaseUrl);
+  const savedAnalytics = sanitizeHttpUrl(parsed.analyticsBaseUrl);
+  const qsProxy = sanitizeHttpUrl(qs?.get('proxy'));
+  const qsAnalytics = sanitizeHttpUrl(qs?.get('analytics'));
+
+  const isLocalDev =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
+
+  const defaultProxy =
+    typeof window !== 'undefined' && window.location.pathname.includes('management')
+      ? window.location.origin
+      : 'http://127.0.0.1:8317';
+
+  // When hosted behind Docker Nginx on a non-localhost origin, default Analytics to same-origin (/api/v1 proxy)
+  const defaultAnalytics =
+    typeof window !== 'undefined' && !isLocalDev && !window.location.pathname.includes('management')
+      ? window.location.origin
+      : 'http://127.0.0.1:8319';
+
+  const resolvedProxy = qsProxy ?? savedProxy ?? defaultProxy;
+  const resolvedAnalytics = qsAnalytics ?? savedAnalytics ?? defaultAnalytics;
+
+  // SECURITY (C4): Never attach stored sessionStorage Bearer tokens to a query-string URL that differs from the saved URL!
+  const proxyUrlChanged = Boolean(qsProxy && (!savedProxy || qsProxy !== savedProxy));
+  const analyticsUrlChanged = Boolean(qsAnalytics && (!savedAnalytics || qsAnalytics !== savedAnalytics));
+
+  let sessionKey = typeof window !== 'undefined' ? window.sessionStorage.getItem('cpa_mgmt_key') ?? '' : '';
+  let sessionTok = typeof window !== 'undefined' ? window.sessionStorage.getItem('cpa_analytics_tok') ?? '' : '';
+
+  if (proxyUrlChanged) {
+    sessionKey = '';
+  }
+  if (analyticsUrlChanged) {
+    sessionTok = '';
+  }
+
+  return {
+    conn: {
+      proxyBaseUrl: resolvedProxy,
+      proxyMgmtKey: sessionKey,
+      analyticsBaseUrl: resolvedAnalytics,
+      analyticsToken: sessionTok,
+    },
+    queryOverrideDetected: Boolean(qsProxy || qsAnalytics),
+  };
+}
+
+export function dateRangeToMs(preset: DateRangePreset): { startMs: number; endMs: number } {
+  const days = presetToDays(preset);
+  const endMs = Date.now();
+  const startMs = endMs - days * 24 * 3600 * 1000;
+  return { startMs, endMs };
+}
+
+export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const qs = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const qsMode = qs?.get('mode');
+  const savedMode =
+    typeof window !== 'undefined' ? window.sessionStorage.getItem('cpa_console_mode') : null;
+  const initialMode: DataMode =
+    qsMode === 'live'
+      ? 'live'
+      : qsMode === 'synthetic'
+      ? 'synthetic'
+      : savedMode === 'live'
+      ? 'live'
+      : 'synthetic';
+  const hasSavedSession =
+    typeof window !== 'undefined' && window.sessionStorage.getItem('cpa_console_authed') === '1';
+
+  const initialConnBundle = useMemo(() => loadInitialConnection(), []);
+
+  const [authenticated, setAuthenticated] = useState<boolean>(
+    qsMode === 'live' || qsMode === 'synthetic' || hasSavedSession
+  );
+  const [route, setRoute] = useState<ConsoleRoute>('overview');
+  const [selectedSubscriptionId, setSelectedSubscriptionId] = useState<string | null>(null);
+  const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(null);
+
+  const [theme, setTheme] = useState<ThemeMode>('dark');
+  const [overviewLens, setOverviewLens] = useState<OverviewLens>('operations');
+  const [dataMode, setDataModeState] = useState<DataMode>(initialMode);
+
+  const setDataMode = useCallback((m: DataMode) => {
+    setDataModeState(m);
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem('cpa_console_mode', m);
+    }
+  }, []);
+
+  const [dateRange, setDateRange] = useState<DateRangePreset>('30d');
+  const [providerId, setProviderId] = useState<string>('all');
+  const [subscriptionId, setSubscriptionId] = useState<string>('all');
+  const [harnessId, setHarnessId] = useState<string>('all');
+  const [allocationMethod, setAllocationMethod] = useState<AllocationMethod | 'subscription_default'>('subscription_default');
+  const [globalSearch, setGlobalSearch] = useState<string>('');
+
+  const [connection, setConnectionState] = useState<ConnectionConfig>(initialConnBundle.conn);
+  const [mgmtCaps, setMgmtCaps] = useState<ManagementCapabilities | null>(null);
+
+  const [syntheticSchedules, setSyntheticSchedules] = useState<PricingSchedule[]>(() => [...PRICING_SCHEDULES]);
+  const [syntheticSubscriptions, setSyntheticSubscriptions] = useState<Subscription[]>(() => [...SUBSCRIPTIONS]);
+
+  const [liveHealth, setLiveHealth] = useState<AnalyticsHealthResponse | null>(null);
+  const [liveSummary, setLiveSummary] = useState<LiveSummaryPayload | null>(null);
+  const [liveRequests, setLiveRequests] = useState<Array<Record<string, unknown>>>([]);
+  const [liveSubscriptions, setLiveSubscriptions] = useState<SubscriptionDTO[]>([]);
+  const [livePricing, setLivePricing] = useState<PricingScheduleDTO[]>([]);
+  const [liveIdentities, setLiveIdentities] = useState<ClientIdentityDTO[]>([]);
+  const [liveSSEEvents, setLiveSSEEvents] = useState<Array<Record<string, unknown>>>([]);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+
+  const setConnection = useCallback((next: ConnectionConfig, rememberUrls = true) => {
+    setConnectionState(next);
+    if (typeof window !== 'undefined') {
+      if (rememberUrls) {
+        window.localStorage.setItem(
+          'cpa_console_conn',
+          JSON.stringify({ proxyBaseUrl: next.proxyBaseUrl, analyticsBaseUrl: next.analyticsBaseUrl })
+        );
+      } else {
+        window.localStorage.removeItem('cpa_console_conn');
+      }
+      window.sessionStorage.setItem('cpa_mgmt_key', next.proxyMgmtKey);
+      window.sessionStorage.setItem('cpa_analytics_tok', next.analyticsToken);
+    }
+  }, []);
+
+  const mgmtAdapter = useMemo(
+    () =>
+      new ManagementApiAdapter({
+        baseUrl: connection.proxyBaseUrl,
+        managementKey: connection.proxyMgmtKey,
+      }),
+    [connection.proxyBaseUrl, connection.proxyMgmtKey]
+  );
+
+  const analyticsClient = useMemo(
+    () =>
+      new AnalyticsClient({
+        baseUrl: connection.analyticsBaseUrl,
+        apiToken: connection.analyticsToken,
+      }),
+    [connection.analyticsBaseUrl, connection.analyticsToken]
+  );
+
+  const syntheticEvents = useMemo(() => getSyntheticEvents(syntheticSchedules), [syntheticSchedules]);
+
+  const syntheticSnapshot = useMemo(() => {
+    const base = createDefaultFilter(dateRange);
+    const days = presetToDays(dateRange);
+    return computeAnalyticsSnapshot(
+      syntheticEvents,
+      {
+        ...base,
+        preset: dateRange,
+        startMs: ANCHOR_NOW_MS - days * DAY_MS,
+        endMs: ANCHOR_NOW_MS,
+        providerId,
+        subscriptionId,
+        harnessId,
+        allocationMethodOverride: allocationMethod,
+      },
+      syntheticSubscriptions
+    );
+  }, [syntheticEvents, dateRange, providerId, subscriptionId, harnessId, allocationMethod, syntheticSubscriptions]);
+
+  const upsertSyntheticPricing = useCallback((sched: PricingSchedule) => {
+    setSyntheticSchedules((prev) => {
+      const idx = prev.findIndex((p) => p.id === sched.id || (p.providerId === sched.providerId && p.modelId === sched.modelId));
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = sched;
+        return copy;
+      }
+      return [...prev, sched];
+    });
+  }, []);
+
+  const upsertSyntheticSubscription = useCallback((sub: Subscription) => {
+    setSyntheticSubscriptions((prev) => {
+      const idx = prev.findIndex((s) => s.id === sub.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = sub;
+        return copy;
+      }
+      return [...prev, sub];
+    });
+  }, []);
+
+  const refreshLive = useCallback(async () => {
+    if (dataMode !== 'live') return;
+    setLiveLoading(true);
+    setLiveError(null);
+    try {
+      const { startMs, endMs } = dateRangeToMs(dateRange);
+      const [status, summary, reqs, subs, pricing, idents] = await Promise.all([
+        analyticsClient.getStatus(),
+        analyticsClient.getSummary({
+          startMs,
+          endMs,
+          providerId,
+          subscriptionId,
+          harnessId,
+          allocationMethod,
+        }),
+        analyticsClient.listRequests({ startMs, endMs, limit: 100 }),
+        analyticsClient.listSubscriptions(),
+        analyticsClient.listPricing(),
+        analyticsClient.listClientIdentities(),
+      ]);
+      setLiveHealth(status);
+      setLiveSummary(summary as unknown as LiveSummaryPayload);
+      setLiveRequests(reqs.events);
+      setLiveSubscriptions(subs.subscriptions);
+      setLivePricing(pricing.schedules);
+      setLiveIdentities(idents.identities);
+    } catch (err) {
+      setLiveError(err instanceof Error ? err.message : 'Unable to reach Analytics Service');
+    } finally {
+      setLiveLoading(false);
+    }
+
+    if (connection.proxyMgmtKey) {
+      try {
+        const caps = await mgmtAdapter.detectCapabilities();
+        setMgmtCaps(caps);
+      } catch {
+        setMgmtCaps(null);
+      }
+    }
+  }, [dataMode, dateRange, providerId, subscriptionId, harnessId, allocationMethod, analyticsClient, mgmtAdapter, connection.proxyMgmtKey]);
+
+  useEffect(() => {
+    if (authenticated && dataMode === 'live') {
+      void refreshLive();
+    }
+  }, [authenticated, dataMode, refreshLive]);
+
+  useEffect(() => {
+    if (!authenticated || dataMode !== 'live') return;
+    try {
+      const unsub = analyticsClient.subscribeLive((evt) => {
+        setLiveSSEEvents((prev) => [evt, ...prev].slice(0, 60));
+      });
+      return unsub;
+    } catch {
+      return undefined;
+    }
+  }, [authenticated, dataMode, analyticsClient]);
+
+  const signInLive = useCallback(
+    (nextConn: ConnectionConfig, rememberUrls = true) => {
+      setConnection(nextConn, rememberUrls);
+      setDataMode('live');
+      setAuthenticated(true);
+      setRoute('overview');
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.setItem('cpa_console_authed', '1');
+        window.sessionStorage.setItem('cpa_console_mode', 'live');
+      }
+    },
+    [setConnection, setDataMode]
+  );
+
+  const enterSyntheticPreview = useCallback(() => {
+    setDataMode('synthetic');
+    setAuthenticated(true);
+    setRoute('overview');
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem('cpa_console_authed', '1');
+      window.sessionStorage.setItem('cpa_console_mode', 'synthetic');
+    }
+  }, [setDataMode]);
+
+  const signOut = useCallback(() => {
+    setAuthenticated(false);
+    setMgmtCaps(null);
+    setLiveSummary(null);
+    setLiveHealth(null);
+    setLiveRequests([]);
+    setLiveSSEEvents([]);
+    setConnectionState((prev) => ({ ...prev, proxyMgmtKey: '', analyticsToken: '' }));
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem('cpa_console_authed');
+      window.sessionStorage.removeItem('cpa_console_mode');
+      window.sessionStorage.removeItem('cpa_mgmt_key');
+      window.sessionStorage.removeItem('cpa_analytics_tok');
+    }
+  }, []);
+
+  const openSubscription = useCallback((id: string) => {
+    setSelectedSubscriptionId(id);
+    setRoute('subscription-detail');
+  }, []);
+
+  const openHarness = useCallback((id: string) => {
+    setSelectedHarnessId(id);
+    setRoute('harness-detail');
+  }, []);
+
+  const syntheticCatalog = useMemo(
+    () => ({
+      providers: PROVIDERS,
+      harnesses: HARNESSES,
+      accounts: UPSTREAM_ACCOUNTS,
+      identities: CLIENT_IDENTITIES,
+      plugins: INITIAL_PLUGINS,
+      collectionHealth: BASE_COLLECTION_HEALTH,
+    }),
+    []
+  );
+
+  const value: ConsoleContextValue = {
+    route,
+    setRoute,
+    selectedSubscriptionId,
+    openSubscription,
+    selectedHarnessId,
+    openHarness,
+    theme,
+    setTheme,
+    overviewLens,
+    setOverviewLens,
+    dataMode,
+    setDataMode,
+    authenticated,
+    signInLive,
+    enterSyntheticPreview,
+    signOut,
+    dateRange,
+    setDateRange,
+    providerId,
+    setProviderId,
+    subscriptionId,
+    setSubscriptionId,
+    harnessId,
+    setHarnessId,
+    allocationMethod,
+    setAllocationMethod,
+    globalSearch,
+    setGlobalSearch,
+    connection,
+    setConnection,
+    mgmtAdapter,
+    analyticsClient,
+    mgmtCaps,
+    syntheticSnapshot,
+    syntheticSchedules,
+    syntheticSubscriptions,
+    upsertSyntheticPricing,
+    upsertSyntheticSubscription,
+    syntheticCatalog,
+    liveHealth,
+    liveSummary,
+    liveRequests,
+    liveSubscriptions,
+    livePricing,
+    liveIdentities,
+    liveSSEEvents,
+    liveLoading,
+    liveError,
+    refreshLive,
+  };
+
+  return <ConsoleContext.Provider value={value}>{children}</ConsoleContext.Provider>;
+};
+
+export function useConsole(): ConsoleContextValue {
+  const ctx = useContext(ConsoleContext);
+  if (!ctx) throw new Error('useConsole must be used inside ConsoleProvider');
+  return ctx;
+}

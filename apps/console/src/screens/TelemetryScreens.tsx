@@ -1,0 +1,883 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Alert,
+  Button,
+  Dialog,
+  Flex,
+  Icon,
+  Label,
+  SegmentedRadioGroup,
+  Select,
+  Tab,
+  TabList,
+  TabPanel,
+  TabProvider,
+  Text,
+  TextInput,
+} from '@gravity-ui/uikit';
+import {
+  ChevronLeft,
+  CircleCheck,
+  Pause,
+  Play,
+  Plus,
+  TriangleExclamation,
+} from '@gravity-ui/icons';
+import { ConsoleChart, ConsoleTable, ProvenanceLabel, StateNotice } from '@cliproxy-finops/ui';
+import { formatCompactNumber, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
+import { generateLiveTickEvent } from '@cliproxy-finops/synthetic-data';
+import { useConsole } from '../state/consoleStore';
+
+export const LiveActivityScreen: React.FC = () => {
+  const { dataMode, liveSSEEvents, syntheticSnapshot, syntheticSchedules } = useConsole();
+  const [paused, setPaused] = useState(false);
+  const [simTicks, setSimTicks] = useState<Array<Record<string, unknown>>>([]);
+  const frozenLiveRef = useRef<Array<Record<string, unknown>>>([]);
+
+  useEffect(() => {
+    if (!paused) {
+      frozenLiveRef.current = liveSSEEvents;
+    }
+  }, [paused, liveSSEEvents]);
+
+  useEffect(() => {
+    if (dataMode !== 'synthetic' || paused) return;
+    let seq = 1;
+    const timer = window.setInterval(() => {
+      const ev = generateLiveTickEvent(seq++, Date.now(), syntheticSchedules);
+      setSimTicks((prev) =>
+        [
+          {
+            request_id: ev.requestId,
+            requested_at_ms: ev.requestedAtMs,
+            provider_id: ev.providerId,
+            executed_model: ev.executedModel,
+            harness_id: ev.harnessId,
+            latency_ms: ev.latencyMs,
+            ttft_ms: ev.ttftMs,
+            failed: ev.failed,
+            http_status: ev.httpStatus,
+            total_tokens: ev.totalTokens,
+            api_equiv_micros: ev.apiEquivMicros,
+          },
+          ...prev,
+        ].slice(0, 40)
+      );
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [dataMode, paused, syntheticSchedules]);
+
+  const feedRows = useMemo(() => {
+    if (dataMode === 'live') {
+      return paused ? frozenLiveRef.current : liveSSEEvents;
+    }
+    const seeded = syntheticSnapshot.filteredEvents
+      .slice(-20)
+      .reverse()
+      .map((ev) => ({
+        request_id: ev.requestId,
+        requested_at_ms: ev.requestedAtMs,
+        provider_id: ev.providerId,
+        executed_model: ev.executedModel,
+        harness_id: ev.harnessId,
+        latency_ms: ev.latencyMs,
+        ttft_ms: ev.ttftMs,
+        failed: ev.failed,
+        http_status: ev.httpStatus,
+        total_tokens: ev.totalTokens,
+        api_equiv_micros: ev.apiEquivMicros,
+      }));
+    return [...simTicks, ...seeded].slice(0, 40);
+  }, [dataMode, paused, liveSSEEvents, simTicks, syntheticSnapshot.filteredEvents]);
+
+  return (
+    <Flex direction="column" gap="spacing-3">
+      <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+        <Flex direction="column" gap="spacing-half">
+          <Text variant="header-2">Live Activity Stream</Text>
+          <Text variant="body-1" color="secondary">
+            {dataMode === 'live'
+              ? 'Connected to Analytics Service Server-Sent Events (/api/v1/stream/live)'
+              : 'Simulated live request completion feed (zero production proxy traffic consumed)'}
+          </Text>
+        </Flex>
+        <Button view="outlined" size="m" onClick={() => setPaused((p) => !p)}>
+          <Icon data={paused ? Play : Pause} size={14} />
+          {paused ? 'Resume Stream' : 'Pause Stream'}
+        </Button>
+      </Flex>
+
+      <div className="cpa-panel">
+        <ConsoleTable
+          data={feedRows}
+          emptyMessage={dataMode === 'live' ? 'Waiting for live events on SSE stream...' : 'No events yet.'}
+          columns={[
+            {
+              id: 'time',
+              name: 'Time',
+              cell: (r) => (
+                <span className="cpa-mono">
+                  {new Date(Number(r.requested_at_ms ?? Date.now())).toLocaleTimeString()}
+                </span>
+              ),
+            },
+            { id: 'provider', name: 'Provider', cell: (r) => String(r.provider_id ?? '') },
+            { id: 'model', name: 'Model', cell: (r) => <span className="cpa-mono">{String(r.executed_model ?? '')}</span> },
+            { id: 'harness', name: 'Harness', cell: (r) => String(r.harness_id || 'unattributed') },
+            {
+              id: 'status',
+              name: 'Status',
+              cell: (r) => (
+                <Label theme={r.failed ? 'danger' : 'success'} size="xs">
+                  {String(r.http_status ?? (r.failed ? 500 : 200))}
+                </Label>
+              ),
+            },
+            { id: 'tokens', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(Number(r.total_tokens ?? 0))}</span> },
+            { id: 'lat', name: 'Latency', cell: (r) => <span className="cpa-mono">{Number(r.latency_ms ?? 0)}ms</span> },
+            {
+              id: 'cost',
+              name: 'API-Equiv',
+              cell: (r) => (
+                <span className="cpa-mono">
+                  {r.api_equiv_micros == null ? 'Unpriced' : formatMicrosUsd(Number(r.api_equiv_micros))}
+                </span>
+              ),
+            },
+          ]}
+        />
+      </div>
+    </Flex>
+  );
+};
+
+export const SubscriptionsScreen: React.FC = () => {
+  const {
+    dataMode,
+    syntheticSnapshot,
+    liveSummary,
+    openSubscription,
+    analyticsClient,
+    refreshLive,
+    upsertSyntheticSubscription,
+  } = useConsole();
+
+  const [viewMode, setViewMode] = useState<'portfolio' | 'table'>('portfolio');
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [subName, setSubName] = useState('');
+  const [subProvider, setSubProvider] = useState('claude');
+  const [subPlan, setSubPlan] = useState('Claude Max 20x');
+  const [subMonthlyUsd, setSubMonthlyUsd] = useState('200');
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const items = useMemo(() => {
+    if (dataMode === 'live') {
+      return (liveSummary?.subscriptions ?? []).map((s) => ({
+        id: s.id,
+        name: s.name,
+        providerId: s.provider_id,
+        planName: s.plan_name,
+        billingMode: s.billing_mode,
+        actualMicros: s.prorated_fee_micros,
+        apiEquivMicros: s.api_equiv_micros,
+        savingsMicros: s.net_savings_micros,
+        breakEvenRatio: s.break_even_ratio,
+        requests: s.requests,
+        totalTokens: s.total_tokens,
+        underutilized: s.underutilized,
+        highestQuotaPct: null as number | null,
+        quotaProvenance: 'unknown' as 'provider_reported' | 'local_count' | 'estimated' | 'unknown',
+      }));
+    }
+    return syntheticSnapshot.subscriptions.map((s) => ({
+      id: s.subscription.id,
+      name: s.subscription.name,
+      providerId: s.subscription.providerId,
+      planName: s.subscription.planName,
+      billingMode: s.subscription.billingMode,
+      actualMicros: s.actualExpenditureMicros,
+      apiEquivMicros: s.apiEquivMicros,
+      savingsMicros: s.savingsMicros,
+      breakEvenRatio: s.breakEvenRatio ?? 0,
+      requests: s.requests,
+      totalTokens: s.totalTokens,
+      underutilized: s.underutilized,
+      highestQuotaPct: s.highestQuotaPct,
+      quotaProvenance: s.highestQuotaProvenance,
+    }));
+  }, [dataMode, liveSummary, syntheticSnapshot]);
+
+  const handleSaveSubscription = async () => {
+    setFormError(null);
+    const feeVal = Number(subMonthlyUsd);
+    if (!subName.trim()) {
+      setFormError('Subscription name is required.');
+      return;
+    }
+    if (!Number.isFinite(feeVal) || feeVal < 0) {
+      setFormError('Monthly fee must be a non-negative number.');
+      return;
+    }
+    setSaving(true);
+    const id = `sub-${subName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36).slice(-4)}`;
+    const feeMicros = Math.round(feeVal * 1_000_000);
+    try {
+      if (dataMode === 'live') {
+        await analyticsClient.upsertSubscription({
+          id,
+          name: subName.trim(),
+          provider_id: subProvider,
+          plan_name: subPlan.trim() || 'Custom Plan',
+          billing_mode: 'fixed_recurring',
+          currency: 'USD',
+          monthly_fee_micros: feeMicros,
+          overage_micros: 0,
+          billing_frequency: 'monthly',
+          billing_anchor_day: 1,
+          cost_provenance: 'configured_recurring',
+          allocation_method: 'api_equivalent',
+          labels: {},
+        });
+        await refreshLive();
+      } else {
+        upsertSyntheticSubscription({
+          id,
+          name: subName.trim(),
+          providerId: subProvider,
+          planName: subPlan.trim() || 'Custom Plan',
+          billingMode: 'fixed_recurring',
+          currency: 'USD',
+          monthlyFeeMicros: feeMicros,
+          overageMicros: 0,
+          billingFrequency: 'monthly',
+          billingAnchorDay: 1,
+          activatedAtMs: Date.now() - 30 * 86400_000,
+          renewsAtMs: Date.now() + 15 * 86400_000,
+          cancelledAtMs: null,
+          costProvenance: 'configured_recurring',
+          allocationMethod: 'api_equivalent',
+          labels: {},
+          quotaWindows: [],
+        });
+      }
+      setDialogOpen(false);
+      setSubName('');
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save subscription');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Flex direction="column" gap="spacing-3">
+      <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+        <Flex direction="column" gap="spacing-half">
+          <Text variant="header-2">Subscription Portfolio &amp; ROI</Text>
+          <Text variant="body-1" color="secondary">
+            Multiple seats per provider · Independent per-subscription cost allocation &amp; break-even tracking
+          </Text>
+        </Flex>
+        <Flex alignItems="center" gap="spacing-2">
+          <SegmentedRadioGroup
+            size="m"
+            value={viewMode}
+            onUpdate={(v) => setViewMode(v as 'portfolio' | 'table')}
+          >
+            <SegmentedRadioGroup.Option value="portfolio">ROI Portfolio</SegmentedRadioGroup.Option>
+            <SegmentedRadioGroup.Option value="table">Fleet Table</SegmentedRadioGroup.Option>
+          </SegmentedRadioGroup>
+          <Button view="action" size="m" onClick={() => setDialogOpen(true)}>
+            <Icon data={Plus} size={14} />
+            Register Subscription
+          </Button>
+        </Flex>
+      </Flex>
+
+      {items.length === 0 ? (
+        <StateNotice
+          kind="empty"
+          title="No Subscriptions Registered"
+          description="Register your AI subscriptions (e.g., Claude Max, ChatGPT Pro) to calculate break-even ratios, savings, and per-harness chargebacks."
+          actionLabel="Register Subscription"
+          onAction={() => setDialogOpen(true)}
+        />
+      ) : viewMode === 'portfolio' ? (
+        <div className="cpa-grid-3">
+          {items.map((sub) => (
+            <div key={sub.id} className="cpa-sub-card" onClick={() => openSubscription(sub.id)}>
+              <Flex justifyContent="space-between" alignItems="center" gap="spacing-1">
+                <Text variant="subheader-2" ellipsis>{sub.name}</Text>
+                <Label
+                  theme={sub.underutilized ? 'warning' : sub.breakEvenRatio >= 1.5 ? 'success' : 'info'}
+                  size="xs"
+                >
+                  {sub.billingMode === 'payg_metered' ? 'PAYG' : `${sub.breakEvenRatio.toFixed(2)}x ROI`}
+                </Label>
+              </Flex>
+              <Text variant="caption-2" color="secondary">{sub.planName} · {sub.providerId}</Text>
+              <div className="cpa-kv-grid">
+                <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">Actual</Text>
+                  <Text variant="body-2" className="cpa-mono">{formatMicrosUsd(sub.actualMicros)}</Text>
+                </div>
+                <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">API-Equiv</Text>
+                  <Text variant="body-2" className="cpa-mono">{formatMicrosUsd(sub.apiEquivMicros)}</Text>
+                </div>
+                <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">Net Savings</Text>
+                  <Text variant="body-2" className="cpa-mono" color={sub.savingsMicros >= 0 ? 'positive' : 'danger'}>
+                    {sub.savingsMicros >= 0 ? '+' : ''}{formatMicrosUsd(sub.savingsMicros)}
+                  </Text>
+                </div>
+                <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">Quota</Text>
+                  <Flex alignItems="center" gap="spacing-1">
+                    <Text variant="body-2" className="cpa-mono">
+                      {sub.highestQuotaPct === null ? '—' : `${Math.round(sub.highestQuotaPct)}%`}
+                    </Text>
+                    <ProvenanceLabel provenance={sub.quotaProvenance} />
+                  </Flex>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="cpa-panel">
+          <ConsoleTable
+            data={items}
+            onRowClick={(r) => openSubscription(r.id)}
+            emptyMessage="No subscriptions registered."
+            columns={[
+              { id: 'name', name: 'Subscription', accessorKey: 'name' },
+              { id: 'plan', name: 'Plan', accessorKey: 'planName' },
+              { id: 'reqs', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
+              { id: 'toks', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.totalTokens)}</span> },
+              { id: 'actual', name: 'Actual Spend', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.actualMicros)}</span> },
+              { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span> },
+              {
+                id: 'savings',
+                name: 'Net Savings',
+                cell: (r) => (
+                  <Text variant="body-1" className="cpa-mono" color={r.savingsMicros >= 0 ? 'positive' : 'danger'}>
+                    {r.savingsMicros >= 0 ? '+' : ''}{formatMicrosUsd(r.savingsMicros)}
+                  </Text>
+                ),
+              },
+              {
+                id: 'status',
+                name: 'Efficiency',
+                cell: (r) => (
+                  <Label theme={r.underutilized ? 'warning' : 'success'} size="xs">
+                    {r.underutilized ? 'Underutilized' : `${r.breakEvenRatio.toFixed(2)}x`}
+                  </Label>
+                ),
+              },
+            ]}
+          />
+        </div>
+      )}
+
+      <Dialog open={dialogOpen} onOpenChange={(open) => !open && setDialogOpen(false)}>
+        <Dialog.Header caption="Register AI Subscription" />
+        <Dialog.Body>
+          <Flex direction="column" gap="spacing-3" style={{ minWidth: 340 }}>
+            {formError && <Alert theme="danger" title={formError} />}
+            <TextInput label="Name" placeholder="e.g. Claude Max #3 — Platform" value={subName} onUpdate={setSubName} />
+            <Select
+              label="Provider"
+              value={[subProvider]}
+              onUpdate={(v) => setSubProvider(v[0] ?? 'claude')}
+              options={[
+                { value: 'claude', content: 'Anthropic Claude' },
+                { value: 'codex', content: 'OpenAI ChatGPT / Codex' },
+                { value: 'gemini', content: 'Google Gemini' },
+                { value: 'openrouter', content: 'OpenRouter PAYG' },
+              ]}
+            />
+            <TextInput label="Plan" value={subPlan} onUpdate={setSubPlan} />
+            <TextInput label="Monthly Fee (USD)" type="number" value={subMonthlyUsd} onUpdate={setSubMonthlyUsd} />
+          </Flex>
+        </Dialog.Body>
+        <Dialog.Footer
+          onClickButtonCancel={() => setDialogOpen(false)}
+          onClickButtonApply={() => void handleSaveSubscription()}
+          textButtonCancel="Cancel"
+          textButtonApply={saving ? 'Saving...' : 'Save Subscription'}
+        />
+      </Dialog>
+    </Flex>
+  );
+};
+
+export const SubscriptionDetailScreen: React.FC = () => {
+  const { dataMode, selectedSubscriptionId, liveSummary, syntheticSnapshot, setRoute, openHarness } = useConsole();
+
+  if (dataMode === 'live') {
+    const liveSub =
+      liveSummary?.subscriptions.find((s) => s.id === selectedSubscriptionId) ??
+      liveSummary?.subscriptions[0];
+    if (!liveSub) {
+      return (
+        <StateNotice
+          kind="empty"
+          title="Subscription Not Found"
+          description="Select or register a subscription in Live Mode to view its break-even metrics and harness allocations."
+          actionLabel="Back to Subscriptions"
+          onAction={() => setRoute('subscriptions')}
+        />
+      );
+    }
+    const allocs = (liveSub.harness_allocations ?? []).map((a) => ({
+      key: a.harness_id,
+      label: a.harness_id,
+      sharePct: a.share_pct,
+      allocatedMicros: a.allocated_micros,
+      apiEquivMicros: a.api_equiv_micros,
+    }));
+    return (
+      <Flex direction="column" gap="spacing-3">
+        <Flex alignItems="center" gap="spacing-2">
+          <Button view="flat" size="m" onClick={() => setRoute('subscriptions')}>
+            <Icon data={ChevronLeft} size={16} />
+            Subscriptions
+          </Button>
+          <Text variant="header-2">{liveSub.name}</Text>
+          <Label theme={liveSub.underutilized ? 'warning' : 'success'} size="s">{liveSub.plan_name}</Label>
+        </Flex>
+        <div className="cpa-metric-strip">
+          <div className="cpa-metric-cell">
+            <Text variant="caption-2" color="secondary">ACTUAL EXPENDITURE</Text>
+            <Text variant="header-2" className="cpa-num">{formatMicrosUsd(liveSub.prorated_fee_micros)}</Text>
+          </div>
+          <div className="cpa-metric-cell">
+            <Text variant="caption-2" color="secondary">API-EQUIVALENT VALUE</Text>
+            <Text variant="header-2" className="cpa-num">{formatMicrosUsd(liveSub.api_equiv_micros)}</Text>
+          </div>
+          <div className="cpa-metric-cell">
+            <Text variant="caption-2" color="secondary">NET SAVINGS</Text>
+            <Text variant="header-2" className="cpa-num" color={liveSub.net_savings_micros >= 0 ? 'positive' : 'danger'}>
+              {liveSub.net_savings_micros >= 0 ? '+' : ''}{formatMicrosUsd(liveSub.net_savings_micros)}
+            </Text>
+          </div>
+          <div className="cpa-metric-cell">
+            <Text variant="caption-2" color="secondary">BREAK-EVEN</Text>
+            <Text variant="header-2" className="cpa-num">{liveSub.break_even_ratio.toFixed(2)}x</Text>
+          </div>
+        </div>
+        <div className="cpa-grid-even">
+          <div className="cpa-panel">
+            <Text variant="subheader-2">Quota Windows &amp; Provenance</Text>
+            <Text variant="body-1" color="secondary">
+              No live provider-reported quota snapshots observed yet for this seat. Unknown quota limits are never fabricated from token totals.
+            </Text>
+          </div>
+          <div className="cpa-panel">
+            <Text variant="subheader-2">Harness Cost Allocation Share</Text>
+            <ConsoleTable
+              data={allocs}
+              emptyMessage="No harness traffic attributed to this subscription in the active window."
+              onRowClick={(r) => openHarness(r.key)}
+              columns={[
+                { id: 'label', name: 'Harness', accessorKey: 'label' },
+                { id: 'share', name: 'Share', cell: (r) => <span className="cpa-mono">{formatPercent(r.sharePct)}</span> },
+                { id: 'alloc', name: 'Allocated', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.allocatedMicros)}</span> },
+                { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span> },
+              ]}
+            />
+          </div>
+        </div>
+      </Flex>
+    );
+  }
+
+  const sub =
+    syntheticSnapshot.subscriptions.find((s) => s.subscription.id === selectedSubscriptionId) ??
+    syntheticSnapshot.subscriptions[0];
+  if (!sub) return <StateNotice kind="empty" title="No Subscription Selected" description="Select a subscription to inspect." />;
+
+  return (
+    <Flex direction="column" gap="spacing-3">
+      <Flex alignItems="center" gap="spacing-2">
+        <Button view="flat" size="m" onClick={() => setRoute('subscriptions')}>
+          <Icon data={ChevronLeft} size={16} />
+          Subscriptions
+        </Button>
+        <Text variant="header-2">{sub.subscription.name}</Text>
+        <Label theme={sub.underutilized ? 'warning' : 'success'} size="s">{sub.subscription.planName}</Label>
+      </Flex>
+
+      <div className="cpa-metric-strip">
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">ACTUAL EXPENDITURE</Text>
+          <Text variant="header-2" className="cpa-num">{formatMicrosUsd(sub.actualExpenditureMicros)}</Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">API-EQUIVALENT VALUE</Text>
+          <Text variant="header-2" className="cpa-num">{formatMicrosUsd(sub.apiEquivMicros)}</Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">NET SAVINGS</Text>
+          <Text variant="header-2" className="cpa-num" color={sub.savingsMicros >= 0 ? 'positive' : 'danger'}>
+            {sub.savingsMicros >= 0 ? '+' : ''}{formatMicrosUsd(sub.savingsMicros)}
+          </Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">BREAK-EVEN</Text>
+          <Text variant="header-2" className="cpa-num">
+            {sub.breakEvenRatio !== null ? `${sub.breakEvenRatio.toFixed(2)}x` : 'Metered'}
+          </Text>
+        </div>
+      </div>
+
+      <div className="cpa-grid-even">
+        <div className="cpa-panel">
+          <Text variant="subheader-2">Quota Windows &amp; Provenance</Text>
+          <Flex direction="column" gap="spacing-2">
+            {sub.subscription.quotaWindows.length === 0 ? (
+              <Text variant="body-1" color="secondary">No provider-reported quota windows for this subscription.</Text>
+            ) : (
+              sub.subscription.quotaWindows.map((qw) => (
+                <Flex key={qw.id} direction="column" gap="spacing-half">
+                  <Flex justifyContent="space-between" alignItems="center">
+                    <Text variant="body-1">{qw.label}</Text>
+                    <Flex alignItems="center" gap="spacing-1">
+                      <ProvenanceLabel provenance={qw.provenance} />
+                      <Text variant="caption-2" className="cpa-mono">
+                        {qw.utilizationPct === null ? 'Unknown' : `${Math.round(qw.utilizationPct)}%`}
+                      </Text>
+                    </Flex>
+                  </Flex>
+                  <div className="cpa-bar-track">
+                    <div
+                      className={(qw.utilizationPct ?? 0) >= 85 ? 'cpa-bar-fill-danger' : 'cpa-bar-fill-brand'}
+                      style={{ width: `${Math.min(100, qw.utilizationPct ?? 0)}%` }}
+                    />
+                  </div>
+                </Flex>
+              ))
+            )}
+          </Flex>
+        </div>
+
+        <div className="cpa-panel">
+          <Text variant="subheader-2">Harness Cost Allocation Share</Text>
+          <ConsoleTable
+            data={sub.harnessAllocations}
+            onRowClick={(r) => !r.isUnallocated && openHarness(r.key)}
+            columns={[
+              { id: 'label', name: 'Harness', accessorKey: 'label' },
+              { id: 'share', name: 'Share', cell: (r) => <span className="cpa-mono">{formatPercent(r.sharePct)}</span> },
+              { id: 'alloc', name: 'Allocated', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.allocatedMicros)}</span> },
+              { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span> },
+            ]}
+          />
+        </div>
+      </div>
+    </Flex>
+  );
+};
+
+export const HarnessesScreen: React.FC = () => {
+  const { dataMode, syntheticSnapshot, liveSummary, openHarness } = useConsole();
+  const [tab, setTab] = useState('harnesses');
+
+  const harnessRows = useMemo(() => {
+    if (dataMode === 'live') {
+      return (liveSummary?.harnesses ?? []).map((h) => ({
+        id: h.harness_id,
+        name: h.harness_id,
+        requests: h.requests,
+        tokens: h.total_tokens,
+        allocatedMicros: h.allocated_micros,
+        apiEquivMicros: h.api_equiv_micros,
+        savingsMicros: h.net_savings_micros,
+        sharePct: h.share_basis_points / 100,
+      }));
+    }
+    const totAlloc = syntheticSnapshot.harnesses.reduce((a, b) => a + b.allocatedActualMicros, 0);
+    return syntheticSnapshot.harnesses.map((h) => ({
+      id: h.harness.id,
+      name: h.harness.displayName,
+      requests: h.requests,
+      tokens: h.totalTokens,
+      allocatedMicros: h.allocatedActualMicros,
+      apiEquivMicros: h.apiEquivMicros,
+      savingsMicros: h.estimatedSavingsMicros,
+      sharePct: totAlloc > 0 ? (h.allocatedActualMicros / totAlloc) * 100 : 0,
+    }));
+  }, [dataMode, liveSummary, syntheticSnapshot]);
+
+  const projectRows = useMemo(() => {
+    if (dataMode === 'live') {
+      return (liveSummary?.projects ?? []).map((p) => ({
+        name: p.project_id,
+        team: '—',
+        requests: p.requests,
+        allocatedMicros: p.allocated_micros,
+        apiEquivMicros: p.api_equiv_micros,
+        budgetPct: null as number | null,
+      }));
+    }
+    return syntheticSnapshot.projects.map((r) => ({
+      name: r.project.displayName,
+      team: `${r.project.team} · ${r.project.costCentre}`,
+      requests: r.requests,
+      allocatedMicros: r.allocatedActualMicros,
+      apiEquivMicros: r.apiEquivMicros,
+      budgetPct: r.budgetUtilizationPct,
+    }));
+  }, [dataMode, liveSummary, syntheticSnapshot]);
+
+  const recon =
+    dataMode === 'live'
+      ? {
+          actual: liveSummary?.reconciliation.actual_spend_micros ?? 0,
+          allocated: liveSummary?.reconciliation.allocated_micros ?? 0,
+          unallocated: liveSummary?.reconciliation.unallocated_micros ?? 0,
+          residual: liveSummary?.reconciliation.residual_micros ?? 0,
+          ok: liveSummary?.reconciliation.reconciled ?? true,
+        }
+      : {
+          actual: syntheticSnapshot.reconciliation.totalSubscriptionAndPaygActualMicros,
+          allocated: syntheticSnapshot.reconciliation.sumAllocatedAcrossHarnessesMicros,
+          unallocated: syntheticSnapshot.reconciliation.unallocatedIdleMicros,
+          residual: syntheticSnapshot.reconciliation.residualMicros,
+          ok: syntheticSnapshot.reconciliation.reconciled,
+        };
+
+  return (
+    <Flex direction="column" gap="spacing-3">
+      <Flex direction="column" gap="spacing-half">
+        <Text variant="header-2">Harnesses, Projects &amp; Background Agents</Text>
+        <Text variant="body-1" color="secondary">
+          Server-side HMAC client key attribution · Zero raw keys persisted · Reconciled chargeback ledger
+        </Text>
+      </Flex>
+
+      <TabProvider value={tab} onUpdate={setTab}>
+        <TabList>
+          <Tab value="harnesses">Coding Harnesses</Tab>
+          <Tab value="projects">Projects &amp; Budgets</Tab>
+          <Tab value="agents">Background Agents</Tab>
+        </TabList>
+
+        <TabPanel value="harnesses">
+          <div className="cpa-panel" style={{ marginTop: 12 }}>
+            <ConsoleTable
+              data={harnessRows}
+              onRowClick={(r) => openHarness(r.id)}
+              emptyMessage="No harness traffic recorded in this time window."
+              columns={[
+                { id: 'name', name: 'Harness', accessorKey: 'name' },
+                { id: 'reqs', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
+                { id: 'toks', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.tokens)}</span> },
+                { id: 'share', name: 'Cost Share', cell: (r) => <span className="cpa-mono">{formatPercent(r.sharePct)}</span> },
+                { id: 'alloc', name: 'Allocated Actual', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.allocatedMicros)}</span> },
+                { id: 'equiv', name: 'API-Equivalent', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span> },
+                {
+                  id: 'savings',
+                  name: 'Net Savings',
+                  cell: (r) => (
+                    <Text variant="body-1" className="cpa-mono" color={r.savingsMicros >= 0 ? 'positive' : 'danger'}>
+                      {r.savingsMicros >= 0 ? '+' : ''}{formatMicrosUsd(r.savingsMicros)}
+                    </Text>
+                  ),
+                },
+              ]}
+            />
+            <div className="cpa-reconcile-footer">
+              <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+                <Label theme={recon.ok ? 'success' : 'danger'} size="xs" icon={<Icon data={recon.ok ? CircleCheck : TriangleExclamation} size={12} />}>
+                  {recon.ok ? 'RECONCILED' : 'DRIFT'}
+                </Label>
+                <Text variant="caption-2" className="cpa-mono">
+                  Allocated: {formatMicrosUsd(recon.allocated)} + Unallocated Idle: {formatMicrosUsd(recon.unallocated)} = Total Actual: {formatMicrosUsd(recon.actual)}
+                </Text>
+              </Flex>
+              <Text variant="caption-2" className="cpa-mono" color={recon.ok ? 'positive' : 'danger'}>
+                Residual: {formatMicrosUsd(recon.residual)}
+              </Text>
+            </div>
+          </div>
+        </TabPanel>
+
+        <TabPanel value="projects">
+          <div className="cpa-panel" style={{ marginTop: 12 }}>
+            <ConsoleTable
+              data={projectRows}
+              emptyMessage="No project attribution data in this window. Map client API keys to projects under Credentials & Keys."
+              columns={[
+                { id: 'proj', name: 'Project', accessorKey: 'name' },
+                { id: 'team', name: 'Team / Cost Centre', accessorKey: 'team' },
+                { id: 'reqs', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
+                { id: 'alloc', name: 'Allocated Actual', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.allocatedMicros)}</span> },
+                { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span> },
+                {
+                  id: 'budget',
+                  name: 'Budget Util.',
+                  cell: (r) =>
+                    r.budgetPct == null ? (
+                      <Text variant="caption-2" color="secondary">—</Text>
+                    ) : (
+                      <Label theme={r.budgetPct > 90 ? 'danger' : r.budgetPct > 70 ? 'warning' : 'success'} size="xs">
+                        {formatPercent(r.budgetPct)}
+                      </Label>
+                    ),
+                },
+              ]}
+            />
+          </div>
+        </TabPanel>
+
+        <TabPanel value="agents">
+          <div className="cpa-panel" style={{ marginTop: 12 }}>
+            {dataMode === 'live' ? (
+              <StateNotice
+                kind="empty"
+                title="No Background Agents Configured Yet"
+                description="Assign an agent_id when binding client API keys in Credentials & Keys to track autonomous agent consumption separately."
+              />
+            ) : (
+              <ConsoleTable
+                data={syntheticSnapshot.agents}
+                columns={[
+                  { id: 'agent', name: 'Agent', cell: (r) => r.agent.displayName },
+                  { id: 'kind', name: 'Kind', cell: (r) => <Label theme="info" size="xs">{r.agent.agentKind}</Label> },
+                  { id: 'proj', name: 'Project', accessorKey: 'projectName' },
+                  { id: 'harness', name: 'Harness', accessorKey: 'harnessName' },
+                  { id: 'reqs', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
+                  { id: 'alloc', name: 'Allocated Cost', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.allocatedActualMicros)}</span> },
+                ]}
+              />
+            )}
+          </div>
+        </TabPanel>
+      </TabProvider>
+    </Flex>
+  );
+};
+
+export const HarnessDetailScreen: React.FC = () => {
+  const { dataMode, selectedHarnessId, liveSummary, syntheticSnapshot, setRoute } = useConsole();
+
+  if (dataMode === 'live') {
+    const lh =
+      liveSummary?.harnesses.find((x) => x.harness_id === selectedHarnessId) ??
+      liveSummary?.harnesses[0];
+    if (!lh) {
+      return (
+        <StateNotice
+          kind="empty"
+          title="Harness Not Found"
+          description="No live telemetry found for this harness in the active window."
+          actionLabel="Back to Harnesses"
+          onAction={() => setRoute('harnesses')}
+        />
+      );
+    }
+    return (
+      <Flex direction="column" gap="spacing-3">
+        <Flex alignItems="center" gap="spacing-2">
+          <Button view="flat" size="m" onClick={() => setRoute('harnesses')}>
+            <Icon data={ChevronLeft} size={16} />
+            Harnesses
+          </Button>
+          <Text variant="header-2">{lh.harness_id}</Text>
+          <Label theme="info" size="s">{lh.harness_id === 'unattributed' ? 'unattributed' : 'explicit'}</Label>
+        </Flex>
+        <div className="cpa-metric-strip">
+          <div className="cpa-metric-cell">
+            <Text variant="caption-2" color="secondary">ALLOCATED ACTUAL</Text>
+            <Text variant="header-2" className="cpa-num">{formatMicrosUsd(lh.allocated_micros)}</Text>
+          </div>
+          <div className="cpa-metric-cell">
+            <Text variant="caption-2" color="secondary">API-EQUIVALENT</Text>
+            <Text variant="header-2" className="cpa-num">{formatMicrosUsd(lh.api_equiv_micros)}</Text>
+          </div>
+          <div className="cpa-metric-cell">
+            <Text variant="caption-2" color="secondary">CACHE EFFICIENCY</Text>
+            <Text variant="header-2" className="cpa-num">{formatPercent(lh.cache_hit_pct ?? 0)}</Text>
+          </div>
+          <div className="cpa-metric-cell">
+            <Text variant="caption-2" color="secondary">REQUESTS / ERRORS</Text>
+            <Text variant="header-2" className="cpa-num">{lh.requests} / {lh.failed}</Text>
+          </div>
+        </div>
+      </Flex>
+    );
+  }
+
+  const h =
+    syntheticSnapshot.harnesses.find((x) => x.harness.id === selectedHarnessId) ??
+    syntheticSnapshot.harnesses[0];
+  if (!h) return <StateNotice kind="empty" title="No Harness Selected" description="Select a harness to inspect." />;
+
+  const modelChart = {
+    series: {
+      data: [
+        {
+          type: 'bar-y' as const,
+          name: 'API-Equiv ($)',
+          data: h.topModels.map((m) => ({ y: m.modelId, x: Math.round(m.apiEquivMicros / 10_000) / 100 })),
+        },
+      ],
+    },
+    yAxis: [{ type: 'category' as const, categories: h.topModels.map((m) => m.modelId) }],
+    legend: { enabled: false },
+  };
+
+  return (
+    <Flex direction="column" gap="spacing-3">
+      <Flex alignItems="center" gap="spacing-2">
+        <Button view="flat" size="m" onClick={() => setRoute('harnesses')}>
+          <Icon data={ChevronLeft} size={16} />
+          Harnesses
+        </Button>
+        <Text variant="header-2">{h.harness.displayName}</Text>
+        <Label theme="info" size="s">{h.attributionStatus}</Label>
+      </Flex>
+
+      <div className="cpa-metric-strip">
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">ALLOCATED ACTUAL</Text>
+          <Text variant="header-2" className="cpa-num">{formatMicrosUsd(h.allocatedActualMicros)}</Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">API-EQUIVALENT</Text>
+          <Text variant="header-2" className="cpa-num">{formatMicrosUsd(h.apiEquivMicros)}</Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">CACHE EFFICIENCY</Text>
+          <Text variant="header-2" className="cpa-num">{formatPercent(h.cacheEfficiencyPct)}</Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">P95 LATENCY</Text>
+          <Text variant="header-2" className="cpa-num">{Math.round(h.p95LatencyMs)}ms</Text>
+        </div>
+      </div>
+
+      <div className="cpa-grid-even">
+        <div className="cpa-panel">
+          <Text variant="subheader-2">Top Models Consumed (API-Equiv USD)</Text>
+          <ConsoleChart data={modelChart} height={220} />
+        </div>
+        <div className="cpa-panel">
+          <Text variant="subheader-2">Subscription Allocation Breakdown</Text>
+          <ConsoleTable
+            data={h.subscriptionBreakdown}
+            columns={[
+              { id: 'sub', name: 'Subscription', accessorKey: 'subscriptionName' },
+              { id: 'tok', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.tokens)}</span> },
+              { id: 'alloc', name: 'Allocated', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.allocatedMicros)}</span> },
+              { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span> },
+            ]}
+          />
+        </div>
+      </div>
+    </Flex>
+  );
+};

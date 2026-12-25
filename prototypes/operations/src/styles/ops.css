@@ -1,0 +1,195 @@
+/* Direction A — Infrastructure Operations Console (Gravity UI Semantic Tokens Only) */
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--g-color-base-background);
+  color: var(--g-color-text-primary);
+}
+
+.ops-shell-main {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--g-color-base-background);
+}
+
+.ops-topbar {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--g-color-line-generic);
+  background: var(--g-color-base-background);
+  padding: var(--g-spacing-2) var(--g-spacing-4);
+}
+
+.ops-filterbar {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--g-color-line-generic);
+  background: var(--g-color-base-generic-ultralight);
+  padding: var(--g-spacing-2) var(--g-spacing-4);
+}
+
+.ops-content-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: var(--g-spacing-4);
+}
+
+/* Dense operational KPI strip with crisp 1px hairline grid dividers */
+.ops-metric-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
+  gap: 1px;
+  border: 1px solid var(--g-color-line-generic);
+  border-radius: var(--g-border-radius-m);
+  background: var(--g-color-line-generic);
+  overflow: hidden;
+}
+
+.ops-metric-cell {
+  padding: var(--g-spacing-3) var(--g-spacing-4);
+  background: var(--g-color-base-background);
+  display: flex;
+  flex-direction: column;
+  gap: var(--g-spacing-1);
+  min-width: 0;
+}
+
+.ops-panel {
+  border: 1px solid var(--g-color-line-generic);
+  border-radius: var(--g-border-radius-m);
+  background: var(--g-color-base-background);
+  overflow: hidden;
+}
+
+.ops-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--g-spacing-3);
+  padding: var(--g-spacing-3) var(--g-spacing-4);
+  border-bottom: 1px solid var(--g-color-line-generic);
+  background: var(--g-color-base-generic-ultralight);
+}
+
+.ops-panel-body {
+  padding: var(--g-spacing-4);
+}
+
+.ops-grid-2-1 {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: var(--g-spacing-4);
+}
+
+.ops-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--g-spacing-4);
+}
+
+.ops-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--g-spacing-4);
+}
+
+.ops-table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.ops-table-row-clickable {
+  cursor: pointer;
+}
+
+.ops-table-row-clickable:hover {
+  background: var(--g-color-base-simple-hover);
+}
+
+.ops-mono {
+  font-family: var(--g-font-family-monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.ops-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.ops-quota-row {
+  padding: var(--g-spacing-3) var(--g-spacing-4);
+  border-bottom: 1px solid var(--g-color-line-generic);
+  cursor: pointer;
+}
+
+.ops-quota-row:last-child {
+  border-bottom: none;
+}
+
+.ops-quota-row:hover {
+  background: var(--g-color-base-simple-hover);
+}
+
+.ops-drawer-body {
+  padding: var(--g-spacing-4);
+  height: 100%;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+.ops-kv-grid {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: var(--g-spacing-2) var(--g-spacing-3);
+  align-items: baseline;
+  justify-items: start;
+}
+
+.ops-mobile-nav-bar {
+  display: none;
+}
+
+@media (max-width: 1120px) {
+  .ops-grid-2-1,
+  .ops-grid-2,
+  .ops-grid-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 767px) {
+  .ops-shell-main {
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+
+  .ops-content-scroll {
+    padding: var(--g-spacing-3);
+    overflow: visible;
+  }
+
+  .ops-topbar,
+  .ops-filterbar {
+    padding: var(--g-spacing-2) var(--g-spacing-3);
+  }
+
+  .ops-mobile-nav-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--g-spacing-2) var(--g-spacing-3);
+    border-bottom: 1px solid var(--g-color-line-generic);
+    background: var(--g-color-base-background);
+  }
+
+  .ops-kv-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

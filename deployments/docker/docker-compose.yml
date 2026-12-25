@@ -1,0 +1,63 @@
+services:
+  # Official unmodified upstream CLIProxyAPI distribution (pinned version, zero fork)
+  cliproxyapi:
+    image: eceasy/cli-proxy-api:v8.1.38
+    container_name: cliproxyapi
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8317:8317"
+    environment:
+      - FINOPS_ANALYTICS_ENDPOINT=http://analytics:8319
+      - FINOPS_ANALYTICS_TOKEN=${ANALYTICS_API_TOKEN}
+      - FINOPS_HMAC_SALT=${ANALYTICS_HMAC_SALT}
+      - FINOPS_PROXY_INSTANCE_ID=${PROXY_INSTANCE_ID:-proxy-primary}
+      - FINOPS_SPOOL_DIR=/var/spool/finops-usage-observer
+    volumes:
+      - ./config.yaml:/CLIProxyAPI/config.yaml:ro
+      - ./plugin-out:/CLIProxyAPI/plugins:ro
+      - cliproxy_auths:/root/.cli-proxy-api
+      - plugin_spool:/var/spool/finops-usage-observer
+    depends_on:
+      - analytics
+
+  # Independent FinOps & Observability Analytics Service (Go + SQLite WAL / optional Postgres)
+  analytics:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.analytics
+    container_name: cliproxy-finops-analytics
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8319:8319"
+    environment:
+      - ANALYTICS_LISTEN_ADDR=0.0.0.0:8319
+      - ANALYTICS_DB_DRIVER=${ANALYTICS_DB_DRIVER:-sqlite}
+      - ANALYTICS_DB_DSN=${ANALYTICS_DB_DSN:-/data/analytics.db}
+      - ANALYTICS_API_TOKEN=${ANALYTICS_API_TOKEN:?Set ANALYTICS_API_TOKEN in .env}
+      - ANALYTICS_HMAC_SALT=${ANALYTICS_HMAC_SALT:?Set ANALYTICS_HMAC_SALT in .env}
+      - ANALYTICS_RETENTION_DAYS_RAW=${ANALYTICS_RETENTION_DAYS_RAW:-180}
+      - ANALYTICS_CORS_ORIGIN=${ANALYTICS_CORS_ORIGIN:-http://127.0.0.1:8080}
+      # Optional Component D fallback (leave false when native Usage Observer plugin is active)
+      - QUEUE_COLLECTOR_ENABLED=${QUEUE_COLLECTOR_ENABLED:-false}
+      - QUEUE_COLLECTOR_MODE=${QUEUE_COLLECTOR_MODE:-http}
+      - PROXY_BASE_URL=http://cliproxyapi:8317
+      - PROXY_MGMT_KEY=${PROXY_MGMT_KEY:-}
+    volumes:
+      - analytics_data:/data
+
+  # Independently Hosted Gravity UI Console SPA (optional alongside self-contained management.html)
+  console:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.console
+    container_name: cliproxy-finops-console
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      - analytics
+
+volumes:
+  cliproxy_auths:
+  plugin_spool:
+  analytics_data:

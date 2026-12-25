@@ -1,0 +1,258 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Button,
+  Flex,
+  Icon,
+  Label,
+  Provider,
+  Select,
+  Text,
+} from '@gravity-ui/uikit';
+import { AsideHeader, type MenuItem } from '@gravity-ui/navigation';
+import {
+  ChartAreaStacked,
+  ChartColumn,
+  CircleDollar,
+  Cpu,
+  CreditCard,
+  FileText,
+  Gear,
+  Key,
+  ListUl,
+  Lock,
+  Magnifier,
+  Moon,
+  Pulse,
+  Puzzle,
+  Server,
+  Sun,
+  TagDollar,
+  Terminal,
+} from '@gravity-ui/icons';
+import type { AllocationMethod, DateRangePreset } from '@cliproxy-finops/synthetic-data';
+import { ConsoleProvider, useConsole, type ConsoleRoute } from './state/consoleStore';
+import { SignInScreen } from './screens/SignInScreen';
+import { OverviewScreen } from './screens/OverviewScreen';
+import {
+  HarnessDetailScreen,
+  HarnessesScreen,
+  LiveActivityScreen,
+  SubscriptionDetailScreen,
+  SubscriptionsScreen,
+} from './screens/TelemetryScreens';
+import {
+  FinancialAnalyticsScreen,
+  ModelComparisonScreen,
+  RequestExplorerScreen,
+  TokenAnalyticsScreen,
+} from './screens/AnalyticsScreens';
+import {
+  ConfigEditorScreen,
+  CredentialsScreen,
+  LogsDiagnosticsScreen,
+  PluginsScreen,
+  PricingConfigScreen,
+  ProvidersScreen,
+  SettingsScreen,
+} from './screens/ManagementScreens';
+
+const ConsoleShell: React.FC = () => {
+  const {
+    route,
+    setRoute,
+    theme,
+    setTheme,
+    dataMode,
+    setDataMode,
+    authenticated,
+    signOut,
+    dateRange,
+    setDateRange,
+    providerId,
+    setProviderId,
+    allocationMethod,
+    setAllocationMethod,
+    syntheticCatalog,
+    liveSummary,
+  } = useConsole();
+
+  const [compact, setCompact] = useState(false);
+
+  // Keyboard shortcut: press '/' to jump to Request Explorer search
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
+        e.preventDefault();
+        setRoute('requests');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [setRoute]);
+
+  const menuItems: MenuItem[] = [
+    { id: 'overview', title: 'Overview', icon: Pulse, current: route === 'overview', onItemClick: () => setRoute('overview') },
+    { id: 'live', title: 'Live Activity', icon: ChartAreaStacked, current: route === 'live', onItemClick: () => setRoute('live') },
+    { id: 'div-finops', type: 'divider', title: '' },
+    { id: 'subscriptions', title: 'Subscriptions', icon: CreditCard, current: route === 'subscriptions' || route === 'subscription-detail', onItemClick: () => setRoute('subscriptions') },
+    { id: 'harnesses', title: 'Harnesses & Projects', icon: Terminal, current: route === 'harnesses' || route === 'harness-detail', onItemClick: () => setRoute('harnesses') },
+    { id: 'financial', title: 'Financial Analytics', icon: CircleDollar, current: route === 'financial', onItemClick: () => setRoute('financial') },
+    { id: 'tokens', title: 'Token Analytics', icon: ChartColumn, current: route === 'tokens', onItemClick: () => setRoute('tokens') },
+    { id: 'models', title: 'Model Comparison', icon: Cpu, current: route === 'models', onItemClick: () => setRoute('models') },
+    { id: 'requests', title: 'Request Explorer', icon: Magnifier, current: route === 'requests', onItemClick: () => setRoute('requests') },
+    { id: 'div-mgmt', type: 'divider', title: '' },
+    { id: 'providers', title: 'Providers & Routing', icon: Server, current: route === 'providers', onItemClick: () => setRoute('providers') },
+    { id: 'credentials', title: 'Credentials & Keys', icon: Key, current: route === 'credentials', onItemClick: () => setRoute('credentials') },
+    { id: 'plugins', title: 'Plugins & Collector', icon: Puzzle, current: route === 'plugins', onItemClick: () => setRoute('plugins') },
+    { id: 'pricing', title: 'Pricing Catalogue', icon: TagDollar, current: route === 'pricing', onItemClick: () => setRoute('pricing') },
+    { id: 'config', title: 'Config YAML', icon: FileText, current: route === 'config', onItemClick: () => setRoute('config') },
+    { id: 'logs', title: 'Logs & Diagnostics', icon: ListUl, current: route === 'logs', onItemClick: () => setRoute('logs') },
+    { id: 'settings', title: 'Settings & Backup', icon: Gear, current: route === 'settings', onItemClick: () => setRoute('settings') },
+  ];
+
+  const renderScreen = (r: ConsoleRoute) => {
+    switch (r) {
+      case 'overview':
+        return <OverviewScreen />;
+      case 'live':
+        return <LiveActivityScreen />;
+      case 'subscriptions':
+        return <SubscriptionsScreen />;
+      case 'subscription-detail':
+        return <SubscriptionDetailScreen />;
+      case 'harnesses':
+        return <HarnessesScreen />;
+      case 'harness-detail':
+        return <HarnessDetailScreen />;
+      case 'financial':
+        return <FinancialAnalyticsScreen />;
+      case 'tokens':
+        return <TokenAnalyticsScreen />;
+      case 'models':
+        return <ModelComparisonScreen />;
+      case 'requests':
+        return <RequestExplorerScreen />;
+      case 'providers':
+        return <ProvidersScreen />;
+      case 'credentials':
+        return <CredentialsScreen />;
+      case 'plugins':
+        return <PluginsScreen />;
+      case 'pricing':
+        return <PricingConfigScreen />;
+      case 'config':
+        return <ConfigEditorScreen />;
+      case 'logs':
+        return <LogsDiagnosticsScreen />;
+      case 'settings':
+        return <SettingsScreen />;
+    }
+  };
+
+  if (!authenticated) {
+    return (
+      <Provider theme={theme}>
+        <SignInScreen />
+      </Provider>
+    );
+  }
+
+  return (
+    <Provider theme={theme}>
+      <AsideHeader
+        compact={compact}
+        onChangeCompact={setCompact}
+        menuDensity="compact"
+        logo={{
+          text: 'CLIProxyAPI FinOps',
+          icon: Pulse,
+          onClick: () => setRoute('overview'),
+        }}
+        menuItems={menuItems}
+        renderContent={() => (
+          <div className="cpa-shell">
+            <header className="cpa-topbar">
+              <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+                <Select
+                  size="s"
+                  value={[dateRange]}
+                  onUpdate={(v) => setDateRange((v[0] ?? '30d') as DateRangePreset)}
+                  options={[
+                    { value: '7d', content: 'Last 7d' },
+                    { value: '14d', content: 'Last 14d' },
+                    { value: '30d', content: 'Last 30d' },
+                    { value: '60d', content: 'Last 60d' },
+                    { value: '90d', content: 'Last 90d' },
+                  ]}
+                />
+                <Select
+                  size="s"
+                  value={[providerId]}
+                  onUpdate={(v) => setProviderId(v[0] ?? 'all')}
+                  options={[
+                    { value: 'all', content: 'All Providers' },
+                    ...(dataMode === 'live' && liveSummary
+                      ? Array.from(new Set(liveSummary.models.map((m) => m.provider_id))).map((pid) => ({
+                          value: pid,
+                          content: pid,
+                        }))
+                      : syntheticCatalog.providers.map((p) => ({ value: p.id, content: p.displayName }))),
+                  ]}
+                />
+                <Select
+                  size="s"
+                  value={[allocationMethod]}
+                  onUpdate={(v) => setAllocationMethod((v[0] ?? 'subscription_default') as AllocationMethod | 'subscription_default')}
+                  options={[
+                    { value: 'subscription_default', content: 'Alloc: API-Equiv (Default)' },
+                    { value: 'tokens', content: 'Alloc: Tokens' },
+                    { value: 'requests', content: 'Alloc: Requests' },
+                  ]}
+                />
+              </Flex>
+
+              <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+                <Label
+                  theme={dataMode === 'live' ? 'success' : 'warning'}
+                  size="s"
+                  interactive
+                  onClick={() => setDataMode(dataMode === 'live' ? 'synthetic' : 'live')}
+                >
+                  {dataMode === 'live' ? 'LIVE TELEMETRY' : 'SYNTHETIC PREVIEW'}
+                </Label>
+                <Button
+                  view="flat"
+                  size="s"
+                  onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+                  aria-label="Toggle theme"
+                >
+                  <Icon data={theme === 'dark' ? Sun : Moon} size={15} />
+                  <Text variant="caption-2">{theme === 'dark' ? 'Light' : 'Dark'}</Text>
+                </Button>
+                <Button
+                  view="flat"
+                  size="s"
+                  onClick={signOut}
+                  aria-label="Sign out"
+                >
+                  <Icon data={Lock} size={15} />
+                  <Text variant="caption-2">Sign Out</Text>
+                </Button>
+              </Flex>
+            </header>
+
+            <main className="cpa-content">{renderScreen(route)}</main>
+          </div>
+        )}
+      />
+    </Provider>
+  );
+};
+
+export const App: React.FC = () => (
+  <ConsoleProvider>
+    <ConsoleShell />
+  </ConsoleProvider>
+);
+
+export default App;
