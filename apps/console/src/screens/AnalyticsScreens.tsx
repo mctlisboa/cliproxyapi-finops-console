@@ -10,7 +10,7 @@ import {
 } from '@gravity-ui/uikit';
 import { Xmark } from '@gravity-ui/icons';
 import { ConsoleChart, ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
-import { formatCompactNumber, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
+import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import { computeAnalyticsSnapshot, getSyntheticEvents } from '@cliproxy-finops/synthetic-data';
 import { dateRangeToMs, useConsole } from '../state/consoleStore';
 
@@ -67,18 +67,24 @@ export const FinancialAnalyticsScreen: React.FC = () => {
   const kpis = useMemo(() => {
     if (dataMode === 'live') {
       const ov = liveSummary?.overview;
-      const actual = ov?.actual_spend_micros ?? 0;
+      const mixed = Boolean(ov?.mixed_currencies);
+      const cur = ov?.currency ?? 'USD';
+      const actual = ov?.actual_spend_micros ?? null;
       const totTok = ov?.total_tokens ?? 0;
       const okReqs = ov?.successful_requests ?? 0;
       return {
-        monthlyForecastMicros: actual,
-        effPer1M: totTok > 0 ? Math.round((actual / totTok) * 1_000_000) : null,
-        costPerOkReq: okReqs > 0 ? Math.round(actual / okReqs) : null,
+        currency: cur,
+        mixed,
+        monthlyForecastMicros: mixed ? null : actual,
+        effPer1M: !mixed && actual != null && totTok > 0 ? Math.round((actual / totTok) * 1_000_000) : null,
+        costPerOkReq: !mixed && actual != null && okReqs > 0 ? Math.round(actual / okReqs) : null,
         unpricedCount: ov?.unpriced_requests ?? 0,
       };
     }
     return {
-      monthlyForecastMicros: syntheticSnapshot.overview.monthlyForecastMicros,
+      currency: 'USD',
+      mixed: false,
+      monthlyForecastMicros: syntheticSnapshot.overview.monthlyForecastMicros as number | null,
       effPer1M: syntheticSnapshot.overview.effectiveCostPer1MTokensMicros,
       costPerOkReq: syntheticSnapshot.overview.costPerSuccessRequestMicros,
       unpricedCount: syntheticSnapshot.reconciliation.unpricedRequestCount,
@@ -108,18 +114,20 @@ export const FinancialAnalyticsScreen: React.FC = () => {
       <div className="cpa-metric-strip">
         <div className="cpa-metric-cell">
           <Text variant="caption-2" color="secondary">WINDOW ACTUAL / RUN-RATE</Text>
-          <Text variant="header-2" className="cpa-num">{formatMicrosUsd(kpis.monthlyForecastMicros)}</Text>
+          <Text variant="header-2" className="cpa-num">
+            {kpis.mixed ? 'Mixed FX' : formatMicrosCurrency(kpis.monthlyForecastMicros, kpis.currency)}
+          </Text>
         </div>
         <div className="cpa-metric-cell">
           <Text variant="caption-2" color="secondary">EFFECTIVE $ / 1M TOKENS</Text>
           <Text variant="header-2" className="cpa-num">
-            {kpis.effPer1M == null ? 'N/A' : formatMicrosUsd(kpis.effPer1M)}
+            {kpis.effPer1M == null ? 'N/A' : formatMicrosCurrency(kpis.effPer1M, kpis.currency)}
           </Text>
         </div>
         <div className="cpa-metric-cell">
           <Text variant="caption-2" color="secondary">COST PER SUCCESSFUL REQ</Text>
           <Text variant="header-2" className="cpa-num">
-            {kpis.costPerOkReq == null ? 'N/A' : formatMicrosUsd(kpis.costPerOkReq)}
+            {kpis.costPerOkReq == null ? 'N/A' : formatMicrosCurrency(kpis.costPerOkReq, kpis.currency)}
           </Text>
         </div>
         <div className="cpa-metric-cell">

@@ -210,7 +210,14 @@ export interface BillingPeriodDTO {
 export interface SubscriptionChargeDTO {
   id?: string;
   billing_period_id: string;
-  charge_type: 'base_fee' | 'overage' | 'credit' | 'tax' | 'payg_invoice' | 'reversal';
+  charge_type:
+    | 'base_fee'
+    | 'overage'
+    | 'credit'
+    | 'tax'
+    | 'payg_invoice'
+    | 'reversal'
+    | 'reconciliation_adjustment';
   provenance: 'confirmed' | 'configured_estimate';
   currency: string;
   amount_micros: number;

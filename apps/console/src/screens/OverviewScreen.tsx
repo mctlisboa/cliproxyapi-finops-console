@@ -16,7 +16,7 @@ import {
   TriangleExclamation,
 } from '@gravity-ui/icons';
 import { ConsoleChart, ConsoleTable, ProvenanceLabel, StateNotice } from '@cliproxy-finops/ui';
-import { formatCompactNumber, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
+import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import { useConsole, type OverviewLens } from '../state/consoleStore';
 
 export const OverviewScreen: React.FC = () => {
@@ -48,9 +48,9 @@ export const OverviewScreen: React.FC = () => {
         cachedTokens: ov.cache_read_tokens,
         reasoningTokens: ov.reasoning_tokens,
         actualSpendMicros: ov.actual_spend_micros,
-        confirmedSpendMicros: ov.confirmed_spend_micros ?? 0,
-        configuredRecurringMicros: ov.configured_recurring_micros ?? 0,
-        meteredPaygMicros: ov.estimated_payg_micros ?? ov.metered_payg_micros ?? 0,
+        confirmedSpendMicros: ov.confirmed_spend_micros ?? null,
+        configuredRecurringMicros: ov.configured_recurring_micros ?? null,
+        meteredPaygMicros: ov.estimated_payg_micros ?? ov.metered_payg_micros ?? null,
         apiEquivMicros: ov.api_equiv_micros,
         netSavingsMicros: ov.net_savings_micros,
         avgLatencyMs: ov.p50_latency_ms,
@@ -63,6 +63,7 @@ export const OverviewScreen: React.FC = () => {
             : liveHealth?.collection_completeness_pct ?? null,
         financialReportingStatus:
           ov.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? 'unknown',
+        allocationStatus: liveSummary.window?.allocation_status ?? 'provisional',
         currency: ov.currency ?? 'USD',
         mixedCurrencies: Boolean(ov.mixed_currencies),
         currencyTotals: liveSummary.currency_totals ?? {},
@@ -80,23 +81,24 @@ export const OverviewScreen: React.FC = () => {
       totalTokens: ov.totalTokens,
       cachedTokens: ov.cacheReadTokens,
       reasoningTokens: ov.reasoningTokens,
-      actualSpendMicros: ov.actualExpenditureMicros,
-      confirmedSpendMicros: 0,
-      configuredRecurringMicros: ov.actualExpenditureMicros,
-      meteredPaygMicros: 0,
-      apiEquivMicros: ov.apiEquivMicros,
-      netSavingsMicros: ov.estimatedSavingsMicros,
+      actualSpendMicros: ov.actualExpenditureMicros as number | null,
+      confirmedSpendMicros: 0 as number | null,
+      configuredRecurringMicros: ov.actualExpenditureMicros as number | null,
+      meteredPaygMicros: 0 as number | null,
+      apiEquivMicros: ov.apiEquivMicros as number | null,
+      netSavingsMicros: ov.estimatedSavingsMicros as number | null,
       avgLatencyMs: ov.avgLatencyMs,
       p95LatencyMs: ov.p95LatencyMs,
       pricingCoveragePct: ov.pricingCoveragePct,
       attributionCoveragePct: ov.attributionCoveragePct,
       completenessPct: 100 as number | null,
       financialReportingStatus: 'complete' as const,
+      allocationStatus: 'finalised' as const,
       currency: 'USD',
       mixedCurrencies: false,
-      currencyTotals: {} as Record<string, { actual_spend_micros?: number; api_equiv_micros?: number }>,
+      currencyTotals: {} as Record<string, { actual_spend_micros?: number; api_equiv_micros?: number; net_savings_micros?: number }>,
       reconciled: syntheticSnapshot.reconciliation.reconciled,
-      residualMicros: syntheticSnapshot.reconciliation.residualMicros,
+      residualMicros: syntheticSnapshot.reconciliation.residualMicros as number | null,
       underutilizedSubs: syntheticSnapshot.subscriptions
         .filter((s) => s.underutilized)
         .map((s) => ({
@@ -130,7 +132,7 @@ export const OverviewScreen: React.FC = () => {
   const cumulativeSeries = useMemo(() => {
     let cumApi = 0;
     const n = Math.max(1, dailyData.length);
-    const dailySpendUsd = metrics.actualSpendMicros / 1_000_000 / n;
+    const dailySpendUsd = (metrics.actualSpendMicros ?? 0) / 1_000_000 / n;
     return dailyData.map((d, i) => {
       cumApi += d.apiEquivUsd;
       return {
@@ -240,6 +242,7 @@ export const OverviewScreen: React.FC = () => {
           id: s.id,
           name: s.name,
           plan: s.plan_name,
+          currency: s.currency ?? 'USD',
           actualMicros: s.prorated_fee_micros,
           apiEquivMicros: s.api_equiv_micros,
           netSavingsMicros: s.net_savings_micros,
@@ -250,6 +253,7 @@ export const OverviewScreen: React.FC = () => {
           id: s.subscription.id,
           name: s.subscription.name,
           plan: s.subscription.planName,
+          currency: s.subscription.currency ?? 'USD',
           actualMicros: s.actualExpenditureMicros,
           apiEquivMicros: s.apiEquivMicros,
           netSavingsMicros: s.savingsMicros,
@@ -367,10 +371,27 @@ export const OverviewScreen: React.FC = () => {
             </div>
             <div className="cpa-metric-cell">
               <Text variant="caption-2" color="secondary">ACTUAL VS API-EQUIV</Text>
-              <Text variant="header-2" className="cpa-num">{formatMicrosUsd(metrics.actualSpendMicros)}</Text>
-              <Text variant="caption-2" color="positive">
-                {formatMicrosUsd(metrics.apiEquivMicros)} API value
-              </Text>
+              {metrics.mixedCurrencies ? (
+                <>
+                  <Text variant="subheader-2" className="cpa-num">Mixed Currencies</Text>
+                  <Flex gap="spacing-1" wrap="wrap">
+                    {Object.entries(metrics.currencyTotals).map(([cur, vals]) => (
+                      <Label key={cur} theme="info" size="xs">
+                        {formatMicrosCurrency(vals.actual_spend_micros ?? 0, cur)}
+                      </Label>
+                    ))}
+                  </Flex>
+                </>
+              ) : (
+                <>
+                  <Text variant="header-2" className="cpa-num">
+                    {formatMicrosCurrency(metrics.actualSpendMicros, metrics.currency)}
+                  </Text>
+                  <Text variant="caption-2" color="positive">
+                    {formatMicrosCurrency(metrics.apiEquivMicros, metrics.currency)} API value
+                  </Text>
+                </>
+              )}
             </div>
             <div className="cpa-metric-cell">
               <Text variant="caption-2" color="secondary">ATTRIBUTION COVERAGE</Text>
@@ -527,17 +548,19 @@ export const OverviewScreen: React.FC = () => {
                   <Flex gap="spacing-1" wrap="wrap">
                     {Object.entries(metrics.currencyTotals).map(([cur, vals]) => (
                       <Label key={cur} theme="info" size="xs">
-                        {cur} {((vals.actual_spend_micros ?? 0) / 1_000_000).toFixed(2)}
+                        {formatMicrosCurrency(vals.actual_spend_micros ?? 0, cur)}
                       </Label>
                     ))}
                   </Flex>
                 </Flex>
               ) : (
                 <>
-                  <Text variant="display-1" className="cpa-num">{formatMicrosUsd(metrics.actualSpendMicros)}</Text>
+                  <Text variant="display-1" className="cpa-num">
+                    {formatMicrosCurrency(metrics.actualSpendMicros, metrics.currency)}
+                  </Text>
                   <Text variant="caption-2" color="secondary">
                     {dataMode === 'live'
-                      ? `Confirmed: ${formatMicrosUsd(metrics.confirmedSpendMicros)} · Recurring: ${formatMicrosUsd(metrics.configuredRecurringMicros)} · Est. PAYG: ${formatMicrosUsd(metrics.meteredPaygMicros)}`
+                      ? `Confirmed: ${formatMicrosCurrency(metrics.confirmedSpendMicros, metrics.currency)} · Recurring: ${formatMicrosCurrency(metrics.configuredRecurringMicros, metrics.currency)} · Est. PAYG: ${formatMicrosCurrency(metrics.meteredPaygMicros, metrics.currency)}`
                       : 'Calendar billing ledger + metered PAYG'}
                   </Text>
                 </>
@@ -545,36 +568,56 @@ export const OverviewScreen: React.FC = () => {
             </div>
             <div className="cpa-hero-cell">
               <Text variant="caption-2" color="secondary">API-EQUIVALENT VALUE</Text>
-              <Text variant="display-1" className="cpa-num">{formatMicrosUsd(metrics.apiEquivMicros)}</Text>
+              <Text variant="display-1" className="cpa-num">
+                {metrics.mixedCurrencies
+                  ? 'Per-Currency'
+                  : formatMicrosCurrency(metrics.apiEquivMicros, metrics.currency)}
+              </Text>
               <Text variant="caption-2" color="secondary">
                 Direct vendor list pricing ({formatPercent(metrics.pricingCoveragePct)} coverage)
               </Text>
             </div>
             <div className="cpa-hero-cell">
               <Text variant="caption-2" color="secondary">ESTIMATED NET SAVINGS</Text>
-              <Text
-                variant="display-1"
-                className="cpa-num"
-                color={metrics.netSavingsMicros >= 0 ? 'positive' : 'danger'}
-              >
-                {metrics.netSavingsMicros >= 0 ? '+' : ''}
-                {formatMicrosUsd(metrics.netSavingsMicros)}
-              </Text>
-              <Text variant="caption-2" color="secondary">
-                {metrics.actualSpendMicros > 0
-                  ? `${(metrics.apiEquivMicros / metrics.actualSpendMicros).toFixed(2)}x fleet ROI multiplier`
-                  : 'Metered baseline'}
-              </Text>
+              {metrics.mixedCurrencies ? (
+                <>
+                  <Text variant="header-2" className="cpa-num">Disabled (Mixed FX)</Text>
+                  <Text variant="caption-2" color="secondary">Filter to one currency or configure FX</Text>
+                </>
+              ) : (
+                <>
+                  <Text
+                    variant="display-1"
+                    className="cpa-num"
+                    color={(metrics.netSavingsMicros ?? 0) >= 0 ? 'positive' : 'danger'}
+                  >
+                    {(metrics.netSavingsMicros ?? 0) >= 0 ? '+' : ''}
+                    {formatMicrosCurrency(metrics.netSavingsMicros, metrics.currency)}
+                  </Text>
+                  <Text variant="caption-2" color="secondary">
+                    {(metrics.actualSpendMicros ?? 0) > 0 && metrics.apiEquivMicros != null
+                      ? `${(metrics.apiEquivMicros / (metrics.actualSpendMicros ?? 1)).toFixed(2)}x fleet ROI multiplier`
+                      : 'Metered baseline'}
+                  </Text>
+                </>
+              )}
             </div>
             <div className="cpa-hero-cell">
               <Text variant="caption-2" color="secondary">ALLOCATION RECONCILIATION</Text>
               <Flex alignItems="center" gap="spacing-1">
-                <Text variant="display-1" className="cpa-num">{formatMicrosUsd(metrics.residualMicros)}</Text>
+                <Text variant="display-1" className="cpa-num">
+                  {metrics.mixedCurrencies
+                    ? '0 (All FX)'
+                    : formatMicrosCurrency(metrics.residualMicros, metrics.currency)}
+                </Text>
                 <Label theme={metrics.reconciled ? 'success' : 'danger'} size="xs">
                   {metrics.reconciled ? 'EXACT' : 'DRIFT'}
                 </Label>
+                <Label theme={metrics.allocationStatus === 'finalised' ? 'success' : 'info'} size="xs">
+                  {metrics.allocationStatus.toUpperCase()}
+                </Label>
               </Flex>
-              <Text variant="caption-2" color="secondary">Hamilton Largest Remainder · 0-micro tolerance</Text>
+              <Text variant="caption-2" color="secondary">Per-period Hamilton Largest Remainder · 0-micro tolerance</Text>
             </div>
           </div>
 
@@ -677,15 +720,15 @@ export const OverviewScreen: React.FC = () => {
               columns={[
                 { id: 'name', name: 'Subscription', accessorKey: 'name' },
                 { id: 'plan', name: 'Plan', accessorKey: 'plan' },
-                { id: 'actual', name: 'Actual Spend', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.actualMicros)}</span> },
-                { id: 'equiv', name: 'API-Equivalent', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span> },
+                { id: 'actual', name: 'Actual Spend', cell: (r) => <span className="cpa-mono">{formatMicrosCurrency(r.actualMicros, r.currency)}</span> },
+                { id: 'equiv', name: 'API-Equivalent', cell: (r) => <span className="cpa-mono">{formatMicrosCurrency(r.apiEquivMicros, r.currency)}</span> },
                 {
                   id: 'savings',
                   name: 'Net Savings',
                   cell: (r) => (
                     <Text variant="body-1" className="cpa-mono" color={r.netSavingsMicros >= 0 ? 'positive' : 'danger'}>
                       {r.netSavingsMicros >= 0 ? '+' : ''}
-                      {formatMicrosUsd(r.netSavingsMicros)}
+                      {formatMicrosCurrency(r.netSavingsMicros, r.currency)}
                     </Text>
                   ),
                 },

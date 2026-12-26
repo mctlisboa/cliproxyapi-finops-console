@@ -25,7 +25,7 @@ import {
 } from '@gravity-ui/icons';
 import type { BillingPeriodDTO } from '@cliproxy-finops/analytics-contracts';
 import { ConsoleChart, ConsoleTable, ProvenanceLabel, StateNotice } from '@cliproxy-finops/ui';
-import { formatCompactNumber, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
+import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import { generateLiveTickEvent } from '@cliproxy-finops/synthetic-data';
 import { useConsole } from '../state/consoleStore';
 
@@ -185,6 +185,7 @@ export const SubscriptionsScreen: React.FC = () => {
           name: s.name,
           providerId: s.provider_id,
           planName: s.plan_name,
+          currency: s.currency ?? 'USD',
           billingMode: s.billing_mode,
           actualMicros: s.prorated_fee_micros,
           apiEquivMicros: s.api_equiv_micros,
@@ -207,6 +208,7 @@ export const SubscriptionsScreen: React.FC = () => {
       name: s.subscription.name,
       providerId: s.subscription.providerId,
       planName: s.subscription.planName,
+      currency: s.subscription.currency ?? 'USD',
       billingMode: s.subscription.billingMode,
       actualMicros: s.actualExpenditureMicros,
       apiEquivMicros: s.apiEquivMicros,
@@ -339,16 +341,16 @@ export const SubscriptionsScreen: React.FC = () => {
               <div className="cpa-kv-grid">
                 <div className="cpa-kv-item">
                   <Text variant="caption-2" color="secondary">Actual</Text>
-                  <Text variant="body-2" className="cpa-mono">{formatMicrosUsd(sub.actualMicros)}</Text>
+                  <Text variant="body-2" className="cpa-mono">{formatMicrosCurrency(sub.actualMicros, sub.currency)}</Text>
                 </div>
                 <div className="cpa-kv-item">
                   <Text variant="caption-2" color="secondary">API-Equiv</Text>
-                  <Text variant="body-2" className="cpa-mono">{formatMicrosUsd(sub.apiEquivMicros)}</Text>
+                  <Text variant="body-2" className="cpa-mono">{formatMicrosCurrency(sub.apiEquivMicros, sub.currency)}</Text>
                 </div>
                 <div className="cpa-kv-item">
                   <Text variant="caption-2" color="secondary">Net Savings</Text>
                   <Text variant="body-2" className="cpa-mono" color={sub.savingsMicros >= 0 ? 'positive' : 'danger'}>
-                    {sub.savingsMicros >= 0 ? '+' : ''}{formatMicrosUsd(sub.savingsMicros)}
+                    {sub.savingsMicros >= 0 ? '+' : ''}{formatMicrosCurrency(sub.savingsMicros, sub.currency)}
                   </Text>
                 </div>
                 <div className="cpa-kv-item">
@@ -375,14 +377,14 @@ export const SubscriptionsScreen: React.FC = () => {
               { id: 'plan', name: 'Plan', accessorKey: 'planName' },
               { id: 'reqs', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
               { id: 'toks', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.totalTokens)}</span> },
-              { id: 'actual', name: 'Actual Spend', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.actualMicros)}</span> },
-              { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span> },
+              { id: 'actual', name: 'Actual Spend', cell: (r) => <span className="cpa-mono">{formatMicrosCurrency(r.actualMicros, r.currency)}</span> },
+              { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosCurrency(r.apiEquivMicros, r.currency)}</span> },
               {
                 id: 'savings',
                 name: 'Net Savings',
                 cell: (r) => (
                   <Text variant="body-1" className="cpa-mono" color={r.savingsMicros >= 0 ? 'positive' : 'danger'}>
-                    {r.savingsMicros >= 0 ? '+' : ''}{formatMicrosUsd(r.savingsMicros)}
+                    {r.savingsMicros >= 0 ? '+' : ''}{formatMicrosCurrency(r.savingsMicros, r.currency)}
                   </Text>
                 ),
               },
@@ -426,6 +428,7 @@ export const SubscriptionsScreen: React.FC = () => {
                 { value: 'USD', content: 'USD ($)' },
                 { value: 'EUR', content: 'EUR (€)' },
                 { value: 'GBP', content: 'GBP (£)' },
+                { value: 'AOA', content: 'AOA (Kz)' },
               ]}
             />
             <TextInput label={`Monthly Fee (${subCurrency})`} type="number" value={subMonthlyUsd} onUpdate={setSubMonthlyUsd} />
@@ -471,6 +474,7 @@ export const SubscriptionDetailScreen: React.FC = () => {
   const [chargeAmountUsd, setChargeAmountUsd] = useState('200.00');
   const [chargeType, setChargeType] = useState<'base_fee' | 'overage' | 'credit'>('base_fee');
   const [chargeNotes, setChargeNotes] = useState('');
+  const [chargeIdempotencyKey, setChargeIdempotencyKey] = useState(() => `chg-ui-${Date.now().toString(36)}`);
   const [chargeError, setChargeError] = useState<string | null>(null);
   const [chargeNotice, setChargeNotice] = useState<string | null>(null);
   const [confirmInvoiceOpen, setConfirmInvoiceOpen] = useState(false);
@@ -528,6 +532,7 @@ export const SubscriptionDetailScreen: React.FC = () => {
         confirmed_total_micros: null,
       });
       await analyticsClient.addSubscriptionCharge(bp.id, {
+        id: chargeIdempotencyKey,
         charge_type: chargeType,
         provenance: 'confirmed',
         currency: liveSub.currency ?? 'USD',
@@ -540,6 +545,8 @@ export const SubscriptionDetailScreen: React.FC = () => {
       await refreshLive();
       setChargeNotice(`Appended confirmed ${chargeType} (${chargeAmountUsd} ${liveSub.currency ?? 'USD'}) to ${chargeMonth} without overwriting prior charges.`);
       setChargeDialogOpen(false);
+      // Mint fresh idempotency key ONLY after confirmed success so retries reuse the same key!
+      setChargeIdempotencyKey(`chg-ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
     } catch (err) {
       setChargeError(err instanceof Error ? err.message : 'Failed to record confirmed charge');
     }
@@ -609,12 +616,23 @@ export const SubscriptionDetailScreen: React.FC = () => {
             </Button>
             <Text variant="header-2">{liveSub.name}</Text>
             <Label theme={liveSub.underutilized ? 'warning' : 'success'} size="s">{liveSub.plan_name}</Label>
+            <Label theme={liveSub.allocation_status === 'finalised' ? 'success' : 'info'} size="s">
+              {(liveSub.allocation_status ?? 'provisional').toUpperCase()}
+            </Label>
           </Flex>
           <Flex gap="spacing-2">
             <Button view="outlined" size="m" onClick={() => setConfirmInvoiceOpen(true)}>
               Confirm Invoice Total
             </Button>
-            <Button view="action" size="m" onClick={() => setChargeDialogOpen(true)}>
+            <Button
+              view="action"
+              size="m"
+              onClick={() => {
+                setChargeIdempotencyKey(`chg-ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
+                setChargeError(null);
+                setChargeDialogOpen(true);
+              }}
+            >
               <Icon data={Plus} size={14} />
               Append Charge / Adjustment
             </Button>
@@ -626,19 +644,19 @@ export const SubscriptionDetailScreen: React.FC = () => {
         <div className="cpa-metric-strip">
           <div className="cpa-metric-cell">
             <Text variant="caption-2" color="secondary">ACTUAL EXPENDITURE</Text>
-            <Text variant="header-2" className="cpa-num">{formatMicrosUsd(liveSub.prorated_fee_micros)}</Text>
+            <Text variant="header-2" className="cpa-num">{formatMicrosCurrency(liveSub.prorated_fee_micros, liveSub.currency)}</Text>
             <Text variant="caption-2" color="secondary">
-              Confirmed: {formatMicrosUsd(liveSub.confirmed_spend_micros ?? 0)} · Recurring: {formatMicrosUsd(liveSub.configured_recurring_micros ?? 0)}
+              Confirmed: {formatMicrosCurrency(liveSub.confirmed_spend_micros ?? 0, liveSub.currency)} · Recurring: {formatMicrosCurrency(liveSub.configured_recurring_micros ?? 0, liveSub.currency)}
             </Text>
           </div>
           <div className="cpa-metric-cell">
             <Text variant="caption-2" color="secondary">API-EQUIVALENT VALUE</Text>
-            <Text variant="header-2" className="cpa-num">{formatMicrosUsd(liveSub.api_equiv_micros)}</Text>
+            <Text variant="header-2" className="cpa-num">{formatMicrosCurrency(liveSub.api_equiv_micros, liveSub.currency)}</Text>
           </div>
           <div className="cpa-metric-cell">
             <Text variant="caption-2" color="secondary">NET SAVINGS</Text>
             <Text variant="header-2" className="cpa-num" color={liveSub.net_savings_micros >= 0 ? 'positive' : 'danger'}>
-              {liveSub.net_savings_micros >= 0 ? '+' : ''}{formatMicrosUsd(liveSub.net_savings_micros)}
+              {liveSub.net_savings_micros >= 0 ? '+' : ''}{formatMicrosCurrency(liveSub.net_savings_micros, liveSub.currency)}
             </Text>
           </div>
           <div className="cpa-metric-cell">
@@ -717,7 +735,7 @@ export const SubscriptionDetailScreen: React.FC = () => {
                 name: 'Confirmed Charges',
                 cell: (r) => (
                   <span className="cpa-mono">
-                    {formatMicrosUsd(r.confirmed_total_micros ?? r.confirmed_charges_sum_micros ?? 0)}
+                    {formatMicrosCurrency(r.confirmed_total_micros ?? r.confirmed_charges_sum_micros ?? 0, r.currency)}
                   </span>
                 ),
               },
@@ -915,17 +933,21 @@ export const HarnessesScreen: React.FC = () => {
   const recon =
     dataMode === 'live'
       ? {
-          actual: liveSummary?.reconciliation.actual_spend_micros ?? 0,
-          allocated: liveSummary?.reconciliation.allocated_micros ?? 0,
-          unallocated: liveSummary?.reconciliation.unallocated_micros ?? 0,
-          residual: liveSummary?.reconciliation.residual_micros ?? 0,
+          mixed: Boolean(liveSummary?.overview.mixed_currencies),
+          currency: liveSummary?.overview.currency ?? 'USD',
+          actual: liveSummary?.reconciliation.actual_spend_micros ?? null,
+          allocated: liveSummary?.reconciliation.allocated_micros ?? null,
+          unallocated: liveSummary?.reconciliation.unallocated_micros ?? null,
+          residual: liveSummary?.reconciliation.residual_micros ?? null,
           ok: liveSummary?.reconciliation.reconciled ?? true,
         }
       : {
-          actual: syntheticSnapshot.reconciliation.totalSubscriptionAndPaygActualMicros,
-          allocated: syntheticSnapshot.reconciliation.sumAllocatedAcrossHarnessesMicros,
-          unallocated: syntheticSnapshot.reconciliation.unallocatedIdleMicros,
-          residual: syntheticSnapshot.reconciliation.residualMicros,
+          mixed: false,
+          currency: 'USD',
+          actual: syntheticSnapshot.reconciliation.totalSubscriptionAndPaygActualMicros as number | null,
+          allocated: syntheticSnapshot.reconciliation.sumAllocatedAcrossHarnessesMicros as number | null,
+          unallocated: syntheticSnapshot.reconciliation.unallocatedIdleMicros as number | null,
+          residual: syntheticSnapshot.reconciliation.residualMicros as number | null,
           ok: syntheticSnapshot.reconciliation.reconciled,
         };
 
@@ -975,11 +997,13 @@ export const HarnessesScreen: React.FC = () => {
                   {recon.ok ? 'RECONCILED' : 'DRIFT'}
                 </Label>
                 <Text variant="caption-2" className="cpa-mono">
-                  Allocated: {formatMicrosUsd(recon.allocated)} + Unallocated Idle: {formatMicrosUsd(recon.unallocated)} = Total Actual: {formatMicrosUsd(recon.actual)}
+                  {recon.mixed
+                    ? 'Reconciled independently per active currency (mixed FX)'
+                    : `Allocated: ${formatMicrosCurrency(recon.allocated, recon.currency)} + Unallocated Idle: ${formatMicrosCurrency(recon.unallocated, recon.currency)} = Total Actual: ${formatMicrosCurrency(recon.actual, recon.currency)}`}
                 </Text>
               </Flex>
               <Text variant="caption-2" className="cpa-mono" color={recon.ok ? 'positive' : 'danger'}>
-                Residual: {formatMicrosUsd(recon.residual)}
+                Residual: {recon.mixed ? '0 (All FX)' : formatMicrosCurrency(recon.residual, recon.currency)}
               </Text>
             </div>
           </div>

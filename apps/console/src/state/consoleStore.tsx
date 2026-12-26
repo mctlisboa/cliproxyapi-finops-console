@@ -71,6 +71,7 @@ export interface LiveSummaryPayload {
     start_ms: number;
     end_ms: number;
     allocation_method: string;
+    allocation_status?: 'finalised' | 'provisional';
     consumer_filtered: boolean;
     truncated: boolean;
   };
@@ -87,13 +88,13 @@ export interface LiveSummaryPayload {
     cache_write_tokens: number;
     output_non_reason_tokens: number;
     reasoning_tokens: number;
-    confirmed_spend_micros?: number;
-    configured_recurring_micros?: number;
-    estimated_payg_micros?: number;
-    metered_payg_micros?: number;
-    actual_spend_micros: number;
-    api_equiv_micros: number;
-    net_savings_micros: number;
+    confirmed_spend_micros?: number | null;
+    configured_recurring_micros?: number | null;
+    estimated_payg_micros?: number | null;
+    metered_payg_micros?: number | null;
+    actual_spend_micros: number | null;
+    api_equiv_micros: number | null;
+    net_savings_micros: number | null;
     p50_latency_ms: number;
     p95_latency_ms: number;
     pricing_coverage_pct: number;
@@ -111,14 +112,16 @@ export interface LiveSummaryPayload {
       configured_recurring_micros?: number;
       estimated_payg_micros?: number;
       api_equiv_micros?: number;
+      net_savings_micros?: number;
+      residual_micros?: number;
     }
   >;
   reconciliation: {
-    actual_spend_micros: number;
-    allocated_micros: number;
-    unallocated_micros: number;
-    filtered_allocated_micros?: number;
-    residual_micros: number;
+    actual_spend_micros: number | null;
+    allocated_micros: number | null;
+    unallocated_micros: number | null;
+    filtered_allocated_micros?: number | null;
+    residual_micros: number | null;
     reconciled: boolean;
   };
   daily_series: Array<{
@@ -153,6 +156,7 @@ export interface LiveSummaryPayload {
     currency?: string;
     cost_provenance: string;
     allocation_method_used?: string;
+    allocation_status?: 'finalised' | 'provisional';
     confirmed_spend_micros?: number;
     configured_recurring_micros?: number;
     metered_payg_micros?: number;
@@ -164,6 +168,10 @@ export interface LiveSummaryPayload {
     failed: number;
     total_tokens: number;
     unpriced_requests: number;
+    subscription_actual_spend_micros?: number;
+    subscription_api_equiv_micros?: number;
+    subscription_total_requests?: number;
+    subscription_total_tokens?: number;
     underutilized: boolean;
     harness_allocations?: Array<{
       harness_id: string;

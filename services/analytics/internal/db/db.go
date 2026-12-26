@@ -311,18 +311,33 @@ func (s *Store) BackupSQLite(ctx context.Context, backupDir, filename string) (s
 	return baseName, nil
 }
 
+const retentionHourMs = int64(3600 * 1000)
+
+// PruneRetention deletes raw usage_events older than rawRetentionDays aligned strictly
+// to complete UTC hourly buckets so an hourly rollup bucket is NEVER partially pruned (P0.2).
 func (s *Store) PruneRetention(ctx context.Context, rawRetentionDays int) (int64, error) {
+	if rawRetentionDays <= 0 {
+		return 0, nil
+	}
+	cutoffMs := time.Now().UTC().AddDate(0, 0, -rawRetentionDays).UnixMilli()
+	return s.PruneRetentionBefore(ctx, cutoffMs)
+}
+
+// PruneRetentionBefore deletes raw usage_events strictly before the UTC hour boundary
+// containing cutoffMs (truncated down to the hour) so every surviving hourly bucket
+// retains 100% of its raw events and can be safely rebuilt without data loss.
+func (s *Store) PruneRetentionBefore(ctx context.Context, cutoffMs int64) (int64, error) {
+	alignedCutoff := (cutoffMs / retentionHourMs) * retentionHourMs
 	var totalDeleted int64
-	if rawRetentionDays > 0 {
-		cutoff := time.Now().AddDate(0, 0, -rawRetentionDays).UnixMilli()
-		if res, err := s.SQL.ExecContext(ctx, s.Rebind(`DELETE FROM usage_events WHERE requested_at < ?`), cutoff); err != nil {
+	if alignedCutoff > 0 {
+		if res, err := s.SQL.ExecContext(ctx, s.Rebind(`DELETE FROM usage_events WHERE requested_at < ?`), alignedCutoff); err != nil {
 			return 0, err
 		} else {
 			n, _ := res.RowsAffected()
 			totalDeleted += n
 		}
 	}
-	hbCutoff := time.Now().AddDate(0, 0, -7).UnixMilli()
+	hbCutoff := time.Now().UTC().AddDate(0, 0, -7).UnixMilli()
 	_, _ = s.SQL.ExecContext(ctx, s.Rebind(`DELETE FROM collector_heartbeats WHERE reported_at < ?`), hbCutoff)
 	return totalDeleted, nil
 }

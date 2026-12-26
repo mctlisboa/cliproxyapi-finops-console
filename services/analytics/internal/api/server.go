@@ -1357,6 +1357,12 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		unfilteredTokens       int64
 		unfilteredApiEquiv     int64
 		unfilteredUnpriced     int64
+		filteredReqs           int64
+		filteredFailed         int64
+		filteredTokens         int64
+		filteredApiEquiv       int64
+		filteredUnpriced       int64
+		allocationStatus       string // "finalised" | "provisional"
 	}
 
 	// Group facts by subscription_id for O(1) lookup per billing period slice
@@ -1413,9 +1419,13 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			harnessAllocatedMicros: map[string]int64{},
 			harnessApiEquiv:        map[string]int64{},
 			projectAllocatedMicros: map[string]int64{},
+			allocationStatus:       "finalised",
 		}
 		if sl.exp.Currency == "" {
 			sl.exp.Currency = "USD"
+		}
+		if len(slices) == 0 {
+			sl.allocationStatus = "provisional"
 		}
 
 		// Accumulate unfiltered subscription traffic stats across window
@@ -1430,13 +1440,17 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 
 		// Allocate independently INSIDE EACH BILLING PERIOD SLICE!
 		for _, pSlice := range slices {
+			if !pSlice.IsFinalised {
+				sl.allocationStatus = "provisional"
+			}
 			hpWeights := map[hpKey]int64{}
 			var sliceEstimatedPayg int64
 			for _, f := range subFacts {
 				if f.bucketStartMs < pSlice.PeriodStartMs || f.bucketStartMs >= pSlice.PeriodEndMs {
 					continue
 				}
-				if sub.BillingMode == "payg_metered" && pSlice.ConfirmedMicros == 0 {
+				// P1.2 fix: Only estimate PAYG when NO confirmed invoice exists (distinguishes confirmed $0 invoice from missing!)
+				if sub.BillingMode == "payg_metered" && !pSlice.HasConfirmedInvoice {
 					sliceEstimatedPayg += f.apiEquivMicros
 				}
 				var w int64
@@ -1453,7 +1467,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			if sub.BillingMode == "payg_metered" && pSlice.ConfirmedMicros == 0 {
+			if sub.BillingMode == "payg_metered" && !pSlice.HasConfirmedInvoice {
 				pSlice.EstimatedPaygMicros = sliceEstimatedPayg
 				pSlice.TotalActualMicros = pSlice.ConfirmedMicros + pSlice.EstimatedPaygMicros
 			}
@@ -1508,9 +1522,14 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		if subMatchesScope {
 			fleetActualMicros += sl.exp.TotalActualMicros
 			fleetUnallocatedMicros += sl.unallocatedMicros
+			var subAllocSum int64
 			for _, amt := range sl.hpAllocatedMicros {
 				fleetAllocatedMicros += amt
+				subAllocSum += amt
 			}
+			addCurrency(sl.dto.Currency, "fleet_actual_spend_micros", sl.exp.TotalActualMicros)
+			addCurrency(sl.dto.Currency, "allocated_micros", subAllocSum)
+			addCurrency(sl.dto.Currency, "unallocated_micros", sl.unallocatedMicros)
 		}
 	}
 
@@ -1536,28 +1555,33 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		SharePct        float64 `json:"share_pct"`
 	}
 	type subAgg struct {
-		ID                        string             `json:"id"`
-		Name                      string             `json:"name"`
-		ProviderID                string             `json:"provider_id"`
-		PlanName                  string             `json:"plan_name"`
-		BillingMode               string             `json:"billing_mode"`
-		Currency                  string             `json:"currency"`
-		CostProvenance            string             `json:"cost_provenance"`
-		AllocationMethodUsed      string             `json:"allocation_method_used"`
-		ConfirmedSpendMicros      int64              `json:"confirmed_spend_micros"`
-		ConfiguredRecurringMicros int64              `json:"configured_recurring_micros"`
-		MeteredPaygMicros         int64              `json:"metered_payg_micros"`
-		ProratedFeeMicros         int64              `json:"prorated_fee_micros"`
-		APIEquivMicros            int64              `json:"api_equiv_micros"`
-		NetSavingsMicros          int64              `json:"net_savings_micros"`
-		BreakEvenRatio            float64            `json:"break_even_ratio"`
-		Requests                  int64              `json:"requests"`
-		Failed                    int64              `json:"failed"`
-		TotalTokens               int64              `json:"total_tokens"`
-		UnpricedRequests          int64              `json:"unpriced_requests"`
-		Underutilized             bool               `json:"underutilized"`
-		HarnessAllocations        []subHarnessSlice  `json:"harness_allocations"`
-		QuotaSnapshots            []QuotaSnapshotDTO `json:"quota_snapshots"`
+		ID                              string             `json:"id"`
+		Name                            string             `json:"name"`
+		ProviderID                      string             `json:"provider_id"`
+		PlanName                        string             `json:"plan_name"`
+		BillingMode                     string             `json:"billing_mode"`
+		Currency                        string             `json:"currency"`
+		CostProvenance                  string             `json:"cost_provenance"`
+		AllocationMethodUsed            string             `json:"allocation_method_used"`
+		AllocationStatus                string             `json:"allocation_status"` // "finalised" | "provisional"
+		ConfirmedSpendMicros            int64              `json:"confirmed_spend_micros"`
+		ConfiguredRecurringMicros       int64              `json:"configured_recurring_micros"`
+		MeteredPaygMicros               int64              `json:"metered_payg_micros"`
+		ProratedFeeMicros               int64              `json:"prorated_fee_micros"`
+		APIEquivMicros                  int64              `json:"api_equiv_micros"`
+		NetSavingsMicros                int64              `json:"net_savings_micros"`
+		BreakEvenRatio                  float64            `json:"break_even_ratio"`
+		Requests                        int64              `json:"requests"`
+		Failed                          int64              `json:"failed"`
+		TotalTokens                     int64              `json:"total_tokens"`
+		UnpricedRequests                int64              `json:"unpriced_requests"`
+		SubscriptionActualSpendMicros   int64              `json:"subscription_actual_spend_micros"`
+		SubscriptionAPIEquivMicros      int64              `json:"subscription_api_equiv_micros"`
+		SubscriptionTotalRequests       int64              `json:"subscription_total_requests"`
+		SubscriptionTotalTokens         int64              `json:"subscription_total_tokens"`
+		Underutilized                   bool               `json:"underutilized"`
+		HarnessAllocations              []subHarnessSlice  `json:"harness_allocations"`
+		QuotaSnapshots                  []QuotaSnapshotDTO `json:"quota_snapshots"`
 	}
 	type harnessAgg struct {
 		HarnessID        string  `json:"harness_id"`
@@ -1651,6 +1675,15 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		totalTokens += f.totalTokens
 		totalAPIEquiv += f.apiEquivMicros
 		addCurrency(f.currency, "api_equiv_micros", f.apiEquivMicros)
+		if f.subscriptionID != "" {
+			if sl, ok := ledgers[f.subscriptionID]; ok {
+				sl.filteredReqs += f.requests
+				sl.filteredFailed += f.failed
+				sl.filteredTokens += f.totalTokens
+				sl.filteredApiEquiv += f.apiEquivMicros
+				sl.filteredUnpriced += f.unpriced
+			}
+		}
 		for b, c := range f.latencyHist {
 			overallHist[b] += c
 		}
@@ -1807,39 +1840,62 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		addCurrency(sl.dto.Currency, "configured_recurring_micros", subConfigured)
 		addCurrency(sl.dto.Currency, "estimated_payg_micros", subMetered)
 
+		// P1.1 fix: Keep selected-scope subscription metrics consistent under consumer filters,
+		// while exposing explicit whole-subscription context fields alongside them!
+		scopeReqs := sl.unfilteredReqs
+		scopeFailed := sl.unfilteredFailed
+		scopeTokens := sl.unfilteredTokens
+		scopeApiEquiv := sl.unfilteredApiEquiv
+		scopeUnpriced := sl.unfilteredUnpriced
+		if consumerFiltered {
+			scopeReqs = sl.filteredReqs
+			scopeFailed = sl.filteredFailed
+			scopeTokens = sl.filteredTokens
+			scopeApiEquiv = sl.filteredApiEquiv
+			scopeUnpriced = sl.filteredUnpriced
+		}
+
 		breakEven := 0.0
+		if subActual > 0 {
+			breakEven = float64(scopeApiEquiv) / float64(subActual)
+		}
 		underutil := false
 		if sl.exp.TotalActualMicros > 0 {
-			breakEven = float64(sl.unfilteredApiEquiv) / float64(sl.exp.TotalActualMicros)
-			underutil = sl.dto.BillingMode != "payg_metered" && breakEven < 0.75
+			wholeBreakEven := float64(sl.unfilteredApiEquiv) / float64(sl.exp.TotalActualMicros)
+			underutil = sl.dto.BillingMode != "payg_metered" && wholeBreakEven < 0.75
 		}
 		quotas := quotasBySub[sl.dto.ID]
 		if quotas == nil {
 			quotas = []QuotaSnapshotDTO{}
 		}
 		subList = append(subList, &subAgg{
-			ID:                        sl.dto.ID,
-			Name:                      sl.dto.Name,
-			ProviderID:                sl.dto.ProviderID,
-			PlanName:                  sl.dto.PlanName,
-			BillingMode:               sl.dto.BillingMode,
-			Currency:                  sl.dto.Currency,
-			CostProvenance:            sl.dto.CostProvenance,
-			AllocationMethodUsed:      sl.allocMethodUsed,
-			ConfirmedSpendMicros:      subConfirmed,
-			ConfiguredRecurringMicros: subConfigured,
-			MeteredPaygMicros:         subMetered,
-			ProratedFeeMicros:         subActual,
-			APIEquivMicros:            sl.unfilteredApiEquiv,
-			NetSavingsMicros:          sl.unfilteredApiEquiv - sl.exp.TotalActualMicros,
-			BreakEvenRatio:            breakEven,
-			Requests:                  sl.unfilteredReqs,
-			Failed:                    sl.unfilteredFailed,
-			TotalTokens:               sl.unfilteredTokens,
-			UnpricedRequests:          sl.unfilteredUnpriced,
-			Underutilized:             underutil,
-			HarnessAllocations:        slices,
-			QuotaSnapshots:            quotas,
+			ID:                            sl.dto.ID,
+			Name:                          sl.dto.Name,
+			ProviderID:                    sl.dto.ProviderID,
+			PlanName:                      sl.dto.PlanName,
+			BillingMode:                   sl.dto.BillingMode,
+			Currency:                      sl.dto.Currency,
+			CostProvenance:                sl.dto.CostProvenance,
+			AllocationMethodUsed:          sl.allocMethodUsed,
+			AllocationStatus:              sl.allocationStatus,
+			ConfirmedSpendMicros:          subConfirmed,
+			ConfiguredRecurringMicros:     subConfigured,
+			MeteredPaygMicros:             subMetered,
+			ProratedFeeMicros:             subActual,
+			APIEquivMicros:                scopeApiEquiv,
+			NetSavingsMicros:              scopeApiEquiv - subActual,
+			BreakEvenRatio:                breakEven,
+			Requests:                      scopeReqs,
+			Failed:                        scopeFailed,
+			TotalTokens:                   scopeTokens,
+			UnpricedRequests:              scopeUnpriced,
+			SubscriptionActualSpendMicros: sl.exp.TotalActualMicros,
+			SubscriptionAPIEquivMicros:    sl.unfilteredApiEquiv,
+			SubscriptionTotalRequests:     sl.unfilteredReqs,
+			SubscriptionTotalTokens:       sl.unfilteredTokens,
+			Underutilized:                 underutil,
+			HarnessAllocations:            slices,
+			QuotaSnapshots:                quotas,
 		})
 	}
 	sort.Slice(subList, func(i, j int) bool { return subList[i].APIEquivMicros > subList[j].APIEquivMicros })
@@ -1906,6 +1962,28 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		finRepStatus = "migrating"
 	}
 
+	// Compute per-currency net savings & reconciliation cleanly (P0.3)
+	allCurrenciesReconciled := true
+	for _, ct := range currencyTotals {
+		ct["net_savings_micros"] = ct["api_equiv_micros"] - ct["actual_spend_micros"]
+		cRes := ct["fleet_actual_spend_micros"] - (ct["allocated_micros"] + ct["unallocated_micros"])
+		ct["residual_micros"] = cRes
+		if cRes != 0 {
+			allCurrenciesReconciled = false
+		}
+	}
+
+	windowAllocStatus := "finalised"
+	for _, sItem := range subList {
+		if sItem.AllocationStatus != "finalised" {
+			windowAllocStatus = "provisional"
+			break
+		}
+	}
+	if len(subList) == 0 && time.Now().UTC().UnixMilli() < endMs {
+		windowAllocStatus = "provisional"
+	}
+
 	mixedCurrencies := len(currencyTotals) > 1
 	overviewCurrency := "USD"
 	if len(currencyTotals) == 1 {
@@ -1920,11 +1998,32 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		effAllocLabel = "subscription_default"
 	}
 
+	// P0.3 fix: When multiple currencies exist without an FX policy, NEVER return consolidated numeric
+	// monetary totals (return nil -> JSON null instead of adding USD + EUR!).
+	var (
+		outConfirmed, outConfigured, outEstPayg, outActual, outApiEquiv, outNetSavings any
+		recActual, recAlloc, recUnalloc, recFiltAlloc, recResidual                     any
+	)
+	if !mixedCurrencies {
+		outConfirmed = displayConfirmedMicros
+		outConfigured = displayConfiguredMicros
+		outEstPayg = displayMeteredMicros
+		outActual = displayActualMicros
+		outApiEquiv = totalAPIEquiv
+		outNetSavings = totalAPIEquiv - displayActualMicros
+		recActual = fleetActualMicros
+		recAlloc = fleetAllocatedMicros
+		recUnalloc = fleetUnallocatedMicros
+		recFiltAlloc = filteredAllocatedMicros
+		recResidual = fleetResidual
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"window": map[string]any{
 			"start_ms":          startMs,
 			"end_ms":            endMs,
 			"allocation_method": effAllocLabel,
+			"allocation_status": windowAllocStatus,
 			"consumer_filtered": consumerFiltered,
 			"truncated":         false,
 		},
@@ -1941,13 +2040,13 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			"cache_write_tokens":          cacheWrite,
 			"output_non_reason_tokens":    outNonReason,
 			"reasoning_tokens":            reasoning,
-			"confirmed_spend_micros":      displayConfirmedMicros,
-			"configured_recurring_micros": displayConfiguredMicros,
-			"estimated_payg_micros":       displayMeteredMicros,
-			"metered_payg_micros":         displayMeteredMicros,
-			"actual_spend_micros":         displayActualMicros,
-			"api_equiv_micros":            totalAPIEquiv,
-			"net_savings_micros":          totalAPIEquiv - displayActualMicros,
+			"confirmed_spend_micros":      outConfirmed,
+			"configured_recurring_micros": outConfigured,
+			"estimated_payg_micros":       outEstPayg,
+			"metered_payg_micros":         outEstPayg,
+			"actual_spend_micros":         outActual,
+			"api_equiv_micros":            outApiEquiv,
+			"net_savings_micros":          outNetSavings,
 			"p50_latency_ms":              engine.HistogramPercentile(overallHist, 50),
 			"p95_latency_ms":              engine.HistogramPercentile(overallHist, 95),
 			"pricing_coverage_pct":        pricingCov,
@@ -1959,12 +2058,12 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		"rollup_backfill": backfill,
 		"currency_totals": currencyTotals,
 		"reconciliation": map[string]any{
-			"actual_spend_micros":     fleetActualMicros,
-			"allocated_micros":        fleetAllocatedMicros,
-			"unallocated_micros":      fleetUnallocatedMicros,
-			"filtered_allocated_micros": filteredAllocatedMicros,
-			"residual_micros":         fleetResidual,
-			"reconciled":              fleetResidual == 0,
+			"actual_spend_micros":       recActual,
+			"allocated_micros":          recAlloc,
+			"unallocated_micros":        recUnalloc,
+			"filtered_allocated_micros": recFiltAlloc,
+			"residual_micros":           recResidual,
+			"reconciled":                fleetResidual == 0 && allCurrenciesReconciled,
 		},
 		"daily_series":  dayList,
 		"providers":     providerList,
@@ -2421,8 +2520,11 @@ func (s *Server) handleLinkAccountSubscription(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if backfilled > 0 {
-		// Retention-safe: only rebuild hourly rollups from the backfilled range forward!
-		_ = s.rebuildRollupsFromBucket(ctx, (effFrom/hourMs)*hourMs)
+		// P0.2 / P1: Retention-safe rebuild AND propagate rebuild failures!
+		if rErr := s.rebuildRollupsFromBucket(ctx, (effFrom/hourMs)*hourMs); rErr != nil {
+			internalError(w, "rebuild rollups after account backfill", rErr)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"link_id":             linkID,
@@ -2595,11 +2697,16 @@ func (s *Server) handleListBillingPeriodCharges(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, map[string]any{"charges": out})
 }
 
+// handleConfirmBillingPeriod explicitly reconciles a billing period's confirmed invoice total
+// inside a transaction (P0.1). Any difference between the confirmed invoice total and existing
+// itemized confirmed charges is persisted as a distinct 'reconciliation_adjustment' ledger entry,
+// so subsequent overages or credits NEVER destroy the confirmed balance ($10 -> confirm $200 -> +$15 = $215).
 func (s *Server) handleConfirmBillingPeriod(w http.ResponseWriter, r *http.Request) {
 	bpID := r.PathValue("id")
 	var body struct {
 		ConfirmedTotalMicros int64  `json:"confirmed_total_micros"`
 		Status               string `json:"status"`
+		Notes                string `json:"notes"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
@@ -2609,28 +2716,73 @@ func (s *Server) handleConfirmBillingPeriod(w http.ResponseWriter, r *http.Reque
 	if st == "" {
 		st = "reconciled"
 	}
-	res, err := s.store.SQL.ExecContext(r.Context(), s.store.Rebind(`
-		UPDATE billing_periods SET confirmed_total_micros = ?, status = ? WHERE id = ?
-	`), body.ConfirmedTotalMicros, st, bpID)
+
+	ctx := r.Context()
+	tx, err := s.store.SQL.BeginTx(ctx, nil)
 	if err != nil {
-		internalError(w, "confirm billing period", err)
+		internalError(w, "begin confirm tx", err)
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	defer func() { _ = tx.Rollback() }()
+
+	var bpCurrency string
+	var bpStart int64
+	if err := tx.QueryRowContext(ctx, s.store.Rebind(`
+		SELECT currency, period_start FROM billing_periods WHERE id = ?
+	`), bpID).Scan(&bpCurrency, &bpStart); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "billing period not found"})
 		return
 	}
+
+	var curSum int64
+	_ = tx.QueryRowContext(ctx, s.store.Rebind(`
+		SELECT COALESCE(SUM(amount_micros), 0) FROM subscription_charges
+		WHERE billing_period_id = ? AND provenance = 'confirmed'
+	`), bpID).Scan(&curSum)
+
+	diff := body.ConfirmedTotalMicros - curSum
+	var adjID string
+	if diff != 0 {
+		b := make([]byte, 6)
+		_, _ = rand.Read(b)
+		adjID = "chg-recon-" + hex.EncodeToString(b)
+		note := strings.TrimSpace(body.Notes)
+		if note == "" {
+			note = "Invoice confirmation reconciliation adjustment"
+		}
+		if _, iErr := tx.ExecContext(ctx, s.store.Rebind(`
+			INSERT INTO subscription_charges(id, billing_period_id, charge_type, provenance, currency, amount_micros, charged_at, notes)
+			VALUES(?, ?, 'reconciliation_adjustment', 'confirmed', ?, ?, ?, ?)
+		`), adjID, bpID, bpCurrency, diff, time.Now().UnixMilli(), note); iErr != nil {
+			internalError(w, "record invoice reconciliation adjustment", iErr)
+			return
+		}
+	}
+
+	if _, uErr := tx.ExecContext(ctx, s.store.Rebind(`
+		UPDATE billing_periods SET confirmed_total_micros = ?, status = ? WHERE id = ?
+	`), body.ConfirmedTotalMicros, st, bpID); uErr != nil {
+		internalError(w, "confirm billing period", uErr)
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		internalError(w, "commit confirm tx", err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":                     bpID,
-		"confirmed_total_micros": body.ConfirmedTotalMicros,
-		"status":                 st,
+		"id":                        bpID,
+		"confirmed_total_micros":    body.ConfirmedTotalMicros,
+		"reconciliation_diff_micros": diff,
+		"reconciliation_charge_id":  adjID,
+		"status":                    st,
 	})
 }
 
-// handleAddSubscriptionCharge appends a charge transactionally & idempotently (P0.3).
-// If the billing period had an existing lump-sum confirmed_total_micros without itemized charges,
-// that opening confirmed invoice total is preserved automatically so adding a $15 overage
-// onto a $200 confirmed invoice ALWAYS yields $215.00 (never $15.00!).
+// handleAddSubscriptionCharge appends a charge transactionally & idempotently (P0.1 / P0.3).
+//   - Rejects charges whose currency does not match the billing period currency (HTTP 400).
+//   - Preserves any prior un-itemized reconciliation difference before appending the new charge
+//     so $10 itemized -> confirm $200 -> append $15 overage ALWAYS yields $215.00!
 func (s *Server) handleAddSubscriptionCharge(w http.ResponseWriter, r *http.Request) {
 	bpID := r.PathValue("id")
 	var dto SubscriptionChargeDTO
@@ -2673,6 +2825,11 @@ func (s *Server) handleAddSubscriptionCharge(w http.ResponseWriter, r *http.Requ
 	}
 	if dto.Currency == "" {
 		dto.Currency = bpCurrency
+	} else if !strings.EqualFold(dto.Currency, bpCurrency) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": fmt.Sprintf("charge currency %q does not match billing period currency %q", dto.Currency, bpCurrency),
+		})
+		return
 	}
 
 	// Idempotency check on charge ID
@@ -2682,21 +2839,23 @@ func (s *Server) handleAddSubscriptionCharge(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// P0.3 protection: if confirmed_total_micros was set as a lump sum with 0 itemized confirmed charges,
-	// materialize the existing confirmed invoice total before appending this adjustment!
-	if existingConf.Valid && existingConf.Int64 != 0 && dto.Provenance == "confirmed" {
-		var priorCount int64
+	// P0.1 protection: if confirmed_total_micros differs from existing itemized confirmed charges
+	// (e.g. legacy period confirmed without reconciliation entry), materialize the exact diff first!
+	if existingConf.Valid && dto.Provenance == "confirmed" {
+		var priorSum int64
 		_ = tx.QueryRowContext(ctx, s.store.Rebind(`
-			SELECT COUNT(*) FROM subscription_charges WHERE billing_period_id = ? AND provenance = 'confirmed'
-		`), bpID).Scan(&priorCount)
-		if priorCount == 0 {
-			openID := "chg-open-" + bpID
-			_, mErr := tx.ExecContext(ctx, s.store.Rebind(s.ignoreInsert(`
+			SELECT COALESCE(SUM(amount_micros), 0) FROM subscription_charges WHERE billing_period_id = ? AND provenance = 'confirmed'
+		`), bpID).Scan(&priorSum)
+		if diff := existingConf.Int64 - priorSum; diff != 0 {
+			b := make([]byte, 6)
+			_, _ = rand.Read(b)
+			reconID := "chg-recon-" + hex.EncodeToString(b)
+			_, mErr := tx.ExecContext(ctx, s.store.Rebind(`
 				INSERT INTO subscription_charges(id, billing_period_id, charge_type, provenance, currency, amount_micros, charged_at, notes)
-				VALUES(?, ?, 'base_fee', 'confirmed', ?, ?, ?, 'Preserved opening confirmed invoice total')
-			`)), openID, bpID, bpCurrency, existingConf.Int64, bpStart)
+				VALUES(?, ?, 'reconciliation_adjustment', 'confirmed', ?, ?, ?, 'Preserved prior confirmed invoice reconciliation difference')
+			`), reconID, bpID, bpCurrency, diff, bpStart)
 			if mErr != nil {
-				internalError(w, "preserve opening confirmed total", mErr)
+				internalError(w, "preserve confirmed reconciliation diff", mErr)
 				return
 			}
 		}
@@ -2711,7 +2870,6 @@ func (s *Server) handleAddSubscriptionCharge(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Keep billing_periods.confirmed_total_micros atomically synchronized when confirmed_total_micros was already set
 	if existingConf.Valid && dto.Provenance == "confirmed" {
 		var newSum int64
 		_ = tx.QueryRowContext(ctx, s.store.Rebind(`
@@ -2948,7 +3106,10 @@ func (s *Server) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
 		internalError(w, "upsert pricing", err)
 		return
 	}
-	_, _ = s.repriceEvents(r.Context(), dto.ProviderID, dto.ModelID)
+	if _, rErr := s.repriceEvents(r.Context(), dto.ProviderID, dto.ModelID); rErr != nil {
+		internalError(w, "reprice events after pricing upsert", rErr)
+		return
+	}
 	writeJSON(w, http.StatusOK, dto)
 }
 
@@ -3053,8 +3214,10 @@ func (s *Server) repriceEvents(ctx context.Context, providerFilter, modelFilter 
 		}
 	}
 	if totalUpdated > 0 {
-		// Retention-safe rebuild: preserves post-retention rollups older than remaining raw events!
-		_ = s.rebuildRollupsFromBucket(ctx, 0)
+		// P0.2 / P1: Retention-safe rebuild AND propagate rebuild failures!
+		if rErr := s.rebuildRollupsFromBucket(ctx, 0); rErr != nil {
+			return totalUpdated, rErr
+		}
 	}
 	return totalUpdated, nil
 }
@@ -3369,7 +3532,11 @@ func (s *Server) loadBillingPeriodsBySubscription(ctx context.Context) map[strin
 		       COALESCE((
 		           SELECT SUM(sc.amount_micros) FROM subscription_charges sc
 		           WHERE sc.billing_period_id = bp.id AND sc.provenance = 'confirmed'
-		       ), 0)
+		       ), 0),
+		       (
+		           SELECT COUNT(*) FROM subscription_charges sc
+		           WHERE sc.billing_period_id = bp.id AND sc.provenance = 'confirmed'
+		       )
 		FROM billing_periods bp
 		ORDER BY bp.period_start ASC
 	`)
@@ -3382,7 +3549,7 @@ func (s *Server) loadBillingPeriodsBySubscription(ctx context.Context) map[strin
 		var rec engine.BillingPeriodRecord
 		var conf sql.NullInt64
 		if err := rows.Scan(&rec.ID, &rec.SubscriptionID, &rec.PeriodStart, &rec.PeriodEnd, &rec.Status, &rec.Currency,
-			&rec.BaseFeeMicros, &rec.OverageMicros, &conf, &rec.ConfirmedChargesSum); err == nil {
+			&rec.BaseFeeMicros, &rec.OverageMicros, &conf, &rec.ConfirmedChargesSum, &rec.ConfirmedChargesCount); err == nil {
 			if conf.Valid {
 				v := conf.Int64
 				rec.ConfirmedTotalMicros = &v

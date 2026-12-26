@@ -297,15 +297,37 @@ export function allocateLargestRemainder(
 }
 
 export function formatMicrosUsd(micros: number): string {
+  return formatMicrosCurrency(micros, 'USD');
+}
+
+export function formatMicrosCurrency(
+  micros: number | null | undefined,
+  currency = 'USD'
+): string {
+  if (micros == null || !Number.isFinite(micros)) return '—';
+  const cur = (currency || 'USD').toUpperCase();
   const sign = micros < 0 ? '-' : '';
-  const absUsd = Math.abs(micros) / 1_000_000;
-  if (absUsd >= 1000) {
-    return `${sign}$${absUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const absVal = Math.abs(micros) / 1_000_000;
+  let numStr: string;
+  if (absVal >= 1000) {
+    numStr = absVal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  } else if (absVal > 0 && absVal < 0.01) {
+    numStr = absVal.toFixed(4);
+  } else {
+    numStr = absVal.toFixed(2);
   }
-  if (absUsd > 0 && absUsd < 0.01) {
-    return `${sign}$${absUsd.toFixed(4)}`;
+  switch (cur) {
+    case 'USD':
+      return `${sign}$${numStr}`;
+    case 'EUR':
+      return `${sign}€${numStr}`;
+    case 'GBP':
+      return `${sign}£${numStr}`;
+    case 'AOA':
+      return `${sign}Kz ${numStr}`;
+    default:
+      return `${sign}${cur} ${numStr}`;
   }
-  return `${sign}$${absUsd.toFixed(2)}`;
 }
 
 export function formatCompactNumber(n: number): string {

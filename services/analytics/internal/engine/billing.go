@@ -55,16 +55,17 @@ func HistogramPercentile(hist map[int64]int64, p float64) int64 {
 
 // BillingPeriodRecord represents a persisted billing period with optional confirmed invoice total.
 type BillingPeriodRecord struct {
-	ID                   string
-	SubscriptionID       string
-	PeriodStart          int64
-	PeriodEnd            int64
-	Status               string // "open" | "closed" | "reconciled"
-	Currency             string
-	BaseFeeMicros        int64
-	OverageMicros        int64
-	ConfirmedTotalMicros *int64
-	ConfirmedChargesSum  int64 // Sum of confirmed subscription_charges
+	ID                    string
+	SubscriptionID        string
+	PeriodStart           int64
+	PeriodEnd             int64
+	Status                string // "open" | "closed" | "reconciled"
+	Currency              string
+	BaseFeeMicros         int64
+	OverageMicros         int64
+	ConfirmedTotalMicros  *int64
+	ConfirmedChargesSum   int64 // Sum of confirmed subscription_charges
+	ConfirmedChargesCount int64 // Number of confirmed subscription_charges (distinguishes confirmed $0 from missing!)
 }
 
 type SubscriptionBillingSpec struct {
@@ -172,6 +173,9 @@ type BillingPeriodSlice struct {
 	FullPeriodStartMs         int64
 	FullPeriodEndMs           int64
 	Currency                  string
+	HasConfirmedInvoice       bool   // True if invoice was explicitly confirmed (including confirmed $0.00!)
+	IsFinalised               bool   // True when period is closed/past AND evaluated across its full billing cycle
+	AllocationStatus          string // "finalised" | "provisional"
 	ConfirmedMicros           int64
 	ConfiguredRecurringMicros int64
 	EstimatedPaygMicros       int64
@@ -193,6 +197,7 @@ func ResolveSubscriptionPeriodSlices(
 		return nil
 	}
 
+	nowMs := time.Now().UTC().UnixMilli()
 	var slices []BillingPeriodSlice
 	var covered []billingInterval
 
@@ -209,16 +214,28 @@ func ResolveSubscriptionPeriodSlices(
 		}
 		covered = append(covered, billingInterval{start: ovStart, end: ovEnd})
 
+		fullCoverage := ovStart == p.PeriodStart && ovEnd == p.PeriodEnd
+		periodClosed := p.Status == "closed" || p.Status == "reconciled" || nowMs >= p.PeriodEnd
+		isFinal := fullCoverage && periodClosed
+		allocStatus := "provisional"
+		if isFinal {
+			allocStatus = "finalised"
+		}
+
 		sl := BillingPeriodSlice{
 			PeriodStartMs:     ovStart,
 			PeriodEndMs:       ovEnd,
 			FullPeriodStartMs: p.PeriodStart,
 			FullPeriodEndMs:   p.PeriodEnd,
 			Currency:          cur,
+			IsFinalised:       isFinal,
+			AllocationStatus:  allocStatus,
 		}
 		if p.ConfirmedTotalMicros != nil {
+			sl.HasConfirmedInvoice = true
 			sl.ConfirmedMicros = prorateExactBig(*p.ConfirmedTotalMicros, ovEnd-ovStart, cycleMs)
-		} else if p.ConfirmedChargesSum != 0 {
+		} else if p.ConfirmedChargesCount > 0 {
+			sl.HasConfirmedInvoice = true
 			sl.ConfirmedMicros = prorateExactBig(p.ConfirmedChargesSum, ovEnd-ovStart, cycleMs)
 		} else if sub.BillingMode != "payg_metered" {
 			sl.ConfiguredRecurringMicros = prorateExactBig(p.BaseFeeMicros+p.OverageMicros, ovEnd-ovStart, cycleMs)
@@ -258,12 +275,20 @@ func ResolveSubscriptionPeriodSlices(
 					if sub.BillingMode != "payg_metered" && sub.RecurringMicros > 0 {
 						cfgMicros = prorateExactBig(sub.RecurringMicros, seg.end-seg.start, cEndMs-cStartMs)
 					}
+					fullCov := seg.start == cStartMs && seg.end == cEndMs
+					isFinal := fullCov && nowMs >= cEndMs
+					allocSt := "provisional"
+					if isFinal {
+						allocSt = "finalised"
+					}
 					slices = append(slices, BillingPeriodSlice{
 						PeriodStartMs:             seg.start,
 						PeriodEndMs:               seg.end,
 						FullPeriodStartMs:         cStartMs,
 						FullPeriodEndMs:           cEndMs,
 						Currency:                  cur,
+						IsFinalised:               isFinal,
+						AllocationStatus:          allocSt,
 						ConfiguredRecurringMicros: cfgMicros,
 						TotalActualMicros:         cfgMicros,
 					})
