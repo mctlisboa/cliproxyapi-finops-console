@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -16,6 +16,8 @@ import {
   ArrowsRotateLeft,
   ArrowDownToLine,
   Check,
+  CircleCheck,
+  CircleXmark,
   Database,
   HardDrive,
   Link,
@@ -26,6 +28,7 @@ import {
 import type { AccountLinkPreviewResponse } from '@cliproxy-finops/analytics-contracts';
 import { ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
 import { formatCompactNumber, formatMicrosUsd } from '@cliproxy-finops/pricing';
+import type { AnalyticsProbeResult, ProxyProbeResult } from '../state/connectionDiscovery';
 import { useConsole, type DataMode } from '../state/consoleStore';
 
 function redactRemoteManagement(rm: unknown): Record<string, unknown> | undefined {
@@ -1238,34 +1241,172 @@ export const LogsDiagnosticsScreen: React.FC = () => {
   );
 };
 
+function probeLabelTheme(status: string): 'success' | 'danger' | 'warning' | 'normal' {
+  if (status === 'connected') return 'success';
+  if (status === 'auth_failed') return 'danger';
+  if (status === 'disabled' || status === 'timeout' || status === 'unreachable' || status === 'unavailable') {
+    return 'warning';
+  }
+  return 'normal';
+}
+
+function probeLabelIcon(status: string) {
+  if (status === 'connected') return CircleCheck;
+  if (status === 'auth_failed') return CircleXmark;
+  return TriangleExclamation;
+}
+
 export const SettingsScreen: React.FC = () => {
-  const { connection, setConnection, dataMode, setDataMode, refreshLive, liveHealth, analyticsClient } = useConsole();
+  const {
+    connection,
+    accessMode,
+    setAccessMode,
+    dataMode,
+    setDataMode,
+    updateLiveConnection,
+    liveHealth,
+    analyticsClient,
+  } = useConsole();
   const [proxyUrl, setProxyUrl] = useState(connection.proxyBaseUrl);
   const [mgmtKey, setMgmtKey] = useState(connection.proxyMgmtKey);
   const [analyticsUrl, setAnalyticsUrl] = useState(connection.analyticsBaseUrl);
   const [analyticsTok, setAnalyticsTok] = useState(connection.analyticsToken);
-  const [status, setStatus] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [proxyProbe, setProxyProbe] = useState<ProxyProbeResult | null>(null);
+  const [analyticsProbe, setAnalyticsProbe] = useState<AnalyticsProbeResult | null>(null);
+  const [statusBanner, setStatusBanner] = useState<{
+    theme: 'info' | 'success' | 'warning' | 'danger';
+    title: string;
+    message?: string;
+  } | null>(null);
+
+  const saveAbortRef = useRef<AbortController | null>(null);
+  const attemptSeqRef = useRef(0);
+
+  useEffect(() => {
+    setProxyUrl(connection.proxyBaseUrl);
+    setMgmtKey(connection.proxyMgmtKey);
+    setAnalyticsUrl(connection.analyticsBaseUrl);
+    setAnalyticsTok(connection.analyticsToken);
+  }, [
+    connection.proxyBaseUrl,
+    connection.proxyMgmtKey,
+    connection.analyticsBaseUrl,
+    connection.analyticsToken,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      saveAbortRef.current?.abort();
+    };
+  }, []);
+
+  const invalidatePendingValidation = () => {
+    attemptSeqRef.current += 1;
+    saveAbortRef.current?.abort();
+    saveAbortRef.current = null;
+    setSaving(false);
+    setProxyProbe(null);
+    setAnalyticsProbe(null);
+    setStatusBanner(null);
+  };
+
+  const hasUnsavedChanges =
+    proxyUrl.trim() !== connection.proxyBaseUrl.trim() ||
+    mgmtKey.trim() !== connection.proxyMgmtKey.trim() ||
+    analyticsUrl.trim() !== connection.analyticsBaseUrl.trim() ||
+    analyticsTok.trim() !== connection.analyticsToken.trim();
+
+  const handleResetActive = () => {
+    invalidatePendingValidation();
+    setProxyUrl(connection.proxyBaseUrl);
+    setMgmtKey(connection.proxyMgmtKey);
+    setAnalyticsUrl(connection.analyticsBaseUrl);
+    setAnalyticsTok(connection.analyticsToken);
+  };
 
   const handleSaveConn = async () => {
-    setConnection({
-      proxyBaseUrl: proxyUrl.trim(),
-      proxyMgmtKey: mgmtKey,
-      analyticsBaseUrl: analyticsUrl.trim(),
-      analyticsToken: analyticsTok,
-      serverName: connection.serverName ?? '',
-    });
-    setStatus('Connection settings saved (tokens kept in sessionStorage only — never written to localStorage).');
-    if (dataMode === 'live') {
-      await refreshLive();
+    const attemptId = ++attemptSeqRef.current;
+    saveAbortRef.current?.abort();
+    const controller = new AbortController();
+    saveAbortRef.current = controller;
+
+    setSaving(true);
+    setStatusBanner(null);
+    setProxyProbe(null);
+    setAnalyticsProbe(null);
+
+    try {
+      const res = await updateLiveConnection(
+        {
+          proxyBaseUrl: proxyUrl.trim(),
+          proxyMgmtKey: mgmtKey.trim(),
+          analyticsBaseUrl: analyticsUrl.trim(),
+          analyticsToken: analyticsTok.trim(),
+          serverName: connection.serverName ?? '',
+        },
+        { signal: controller.signal }
+      );
+      if (attemptSeqRef.current !== attemptId || res.cancelled) {
+        return;
+      }
+      setProxyProbe(res.proxyProbe);
+      setAnalyticsProbe(res.analyticsProbe);
+      if (res.ok) {
+        setStatusBanner({
+          theme: 'success',
+          title: res.message,
+          message: 'Navigation, available functionality, and dashboard data have been updated.',
+        });
+      } else {
+        setStatusBanner({
+          theme:
+            res.proxyProbe.status === 'auth_failed' || res.analyticsProbe.status === 'auth_failed'
+              ? 'danger'
+              : 'warning',
+          title: 'Connection validation failed',
+          message: res.message,
+        });
+      }
+    } finally {
+      if (attemptSeqRef.current === attemptId) {
+        setSaving(false);
+      }
+      if (saveAbortRef.current === controller) {
+        saveAbortRef.current = null;
+      }
+    }
+  };
+
+  const handleDataModeChange = (nextMode: DataMode) => {
+    invalidatePendingValidation();
+    if (nextMode === 'synthetic') {
+      setDataMode('synthetic');
+      setAccessMode('demo');
+      setStatusBanner({
+        theme: 'info',
+        title: 'Switched to 92-day Synthetic Preview mode.',
+      });
+    } else {
+      setDataMode('live');
+      if (accessMode === 'demo') {
+        void handleSaveConn();
+      }
     }
   };
 
   const handleBackup = async () => {
     try {
       const json = await analyticsClient.triggerBackup();
-      setStatus(`SQLite online backup created: ${json.backup_file}`);
+      setStatusBanner({
+        theme: 'success',
+        title: `SQLite online backup created: ${json.backup_file}`,
+      });
     } catch (e) {
-      setStatus(`Backup request failed: ${e instanceof Error ? e.message : String(e)}`);
+      setStatusBanner({
+        theme: 'danger',
+        title: `Backup request failed: ${e instanceof Error ? e.message : String(e)}`,
+      });
     }
   };
 
@@ -1278,21 +1419,131 @@ export const SettingsScreen: React.FC = () => {
         </Text>
       </Flex>
 
-      {status && <Alert theme="info" title={status} />}
+      {statusBanner && (
+        <Alert
+          theme={statusBanner.theme}
+          title={statusBanner.title}
+          message={statusBanner.message}
+        />
+      )}
 
       <div className="cpa-grid-even">
         <div className="cpa-panel">
-          <Text variant="subheader-2">Data Source &amp; Backend Endpoints</Text>
-          <SegmentedRadioGroup size="m" value={dataMode} onUpdate={(v) => setDataMode(v as DataMode)}>
+          <Flex alignItems="center" justifyContent="space-between" gap="spacing-2" wrap="wrap">
+            <Text variant="subheader-2">Data Source &amp; Backend Endpoints</Text>
+            <Label
+              size="xs"
+              theme={
+                accessMode === 'full'
+                  ? 'success'
+                  : accessMode === 'demo'
+                  ? 'warning'
+                  : 'info'
+              }
+            >
+              {accessMode === 'full'
+                ? 'Active: Full access'
+                : accessMode === 'management_only'
+                ? 'Active: Management only'
+                : accessMode === 'analytics_only'
+                ? 'Active: Analytics only'
+                : 'Active: Demo mode'}
+            </Label>
+          </Flex>
+          <SegmentedRadioGroup
+            size="m"
+            value={dataMode}
+            onUpdate={(v) => handleDataModeChange(v as DataMode)}
+          >
             <SegmentedRadioGroup.Option value="live">Live Backend (SQLite / Proxy)</SegmentedRadioGroup.Option>
             <SegmentedRadioGroup.Option value="synthetic">Synthetic Preview (92d Demo)</SegmentedRadioGroup.Option>
           </SegmentedRadioGroup>
-          <TextInput label="CLIProxyAPI Base URL" value={proxyUrl} onUpdate={setProxyUrl} />
-          <TextInput label="CLIProxyAPI Management Key (Session-Only)" type="password" value={mgmtKey} onUpdate={setMgmtKey} />
-          <TextInput label="Analytics Service Base URL" value={analyticsUrl} onUpdate={setAnalyticsUrl} />
-          <TextInput label="Analytics API Token (Session-Only)" type="password" value={analyticsTok} onUpdate={setAnalyticsTok} />
-          <Flex gap="spacing-2">
-            <Button view="action" size="m" onClick={() => void handleSaveConn()}>Save &amp; Test Connection</Button>
+          <TextInput
+            id="cpa-settings-proxy-url"
+            label="CLIProxyAPI Base URL"
+            value={proxyUrl}
+            onUpdate={(v) => {
+              setProxyUrl(v);
+              invalidatePendingValidation();
+            }}
+          />
+          <TextInput
+            id="cpa-settings-mgmt-key"
+            label="CLIProxyAPI Management Key (Session-Only)"
+            type="password"
+            value={mgmtKey}
+            onUpdate={(v) => {
+              setMgmtKey(v);
+              invalidatePendingValidation();
+            }}
+          />
+          <TextInput
+            id="cpa-settings-analytics-url"
+            label="Analytics Service Base URL"
+            value={analyticsUrl}
+            onUpdate={(v) => {
+              setAnalyticsUrl(v);
+              invalidatePendingValidation();
+            }}
+          />
+          <TextInput
+            id="cpa-settings-analytics-token"
+            label="Analytics API Token (Session-Only)"
+            type="password"
+            value={analyticsTok}
+            onUpdate={(v) => {
+              setAnalyticsTok(v);
+              invalidatePendingValidation();
+            }}
+          />
+          {(proxyProbe || analyticsProbe) && (
+            <Flex direction="column" gap="spacing-2" className="cpa-service-status-list">
+              {proxyProbe && (
+                <Flex alignItems="center" justifyContent="space-between" gap="spacing-2">
+                  <Text variant="caption-2" color="secondary">CLIProxyAPI</Text>
+                  <Label
+                    size="xs"
+                    theme={probeLabelTheme(proxyProbe.status)}
+                    icon={<Icon data={probeLabelIcon(proxyProbe.status)} size={12} />}
+                  >
+                    {proxyProbe.shortLabel}
+                  </Label>
+                </Flex>
+              )}
+              {analyticsProbe && (
+                <Flex alignItems="center" justifyContent="space-between" gap="spacing-2">
+                  <Text variant="caption-2" color="secondary">Analytics service</Text>
+                  <Label
+                    size="xs"
+                    theme={probeLabelTheme(analyticsProbe.status)}
+                    icon={<Icon data={probeLabelIcon(analyticsProbe.status)} size={12} />}
+                  >
+                    {analyticsProbe.shortLabel}
+                  </Label>
+                </Flex>
+              )}
+            </Flex>
+          )}
+          <Flex gap="spacing-2" wrap="wrap">
+            <Button
+              view="action"
+              size="m"
+              loading={saving}
+              disabled={saving}
+              onClick={() => void handleSaveConn()}
+            >
+              {saving ? 'Validating…' : 'Save & Test Connection'}
+            </Button>
+            {hasUnsavedChanges && (
+              <Button
+                view="outlined"
+                size="m"
+                disabled={saving}
+                onClick={handleResetActive}
+              >
+                Reset to active connection
+              </Button>
+            )}
           </Flex>
         </div>
 

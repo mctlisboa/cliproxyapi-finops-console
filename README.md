@@ -88,6 +88,7 @@ bash tests/compatibility/verify_upstream_compat.sh
 ## Documentation
 
 - [Installation & Deployment Guide](docs/installation/INSTALLATION.md)
+- [Sign-in & Connection Experience (UX-01 / UX-01.1)](docs/ux/UX-01-signin-experience.md)
 - [Operations, Backup, Upgrade & Rollback Guide](docs/operations/OPERATIONS_AND_ROLLBACK.md)
 - [Upstream Assessment & No-Fork Feasibility](docs/architecture/01-upstream-assessment.md)
 - [Feature Parity Matrix](docs/compatibility/02-feature-parity-matrix.md)

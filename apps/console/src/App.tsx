@@ -65,6 +65,8 @@ const ConsoleShell: React.FC = () => {
     setTheme,
     dataMode,
     accessMode,
+    analyticsDiscoveryPending,
+    backgroundAnalyticsError,
     authenticated,
     exitDemo,
     signOut,
@@ -335,10 +337,20 @@ const ConsoleShell: React.FC = () => {
             <main className="cpa-content">
               {accessMode === 'management_only' && (
                 <Alert
-                  theme="info"
+                  theme={backgroundAnalyticsError ? 'warning' : 'info'}
                   layout="horizontal"
-                  title="Connected in management-only mode"
-                  message="CLIProxyAPI management is active. To enable usage history, subscription tracking, and cost allocation, connect an Analytics Service in Settings."
+                  title={
+                    backgroundAnalyticsError
+                      ? 'Analytics authentication failed'
+                      : 'Connected in management-only mode'
+                  }
+                  message={
+                    backgroundAnalyticsError
+                      ? `${backgroundAnalyticsError} Update the analytics API token in Settings to enable full access.`
+                      : analyticsDiscoveryPending
+                      ? 'CLIProxyAPI management is active. Checking your analytics service in the background — full access will activate automatically once it connects.'
+                      : 'CLIProxyAPI management is active. To enable usage history, subscription tracking, and cost allocation, connect an Analytics Service in Settings.'
+                  }
                   actions={
                     <Alert.Action onClick={() => setRoute('settings')}>
                       Configure analytics
@@ -351,10 +363,10 @@ const ConsoleShell: React.FC = () => {
                   theme="info"
                   layout="horizontal"
                   title="Connected in analytics-only mode"
-                  message="Usage telemetry and FinOps reports are active. Proxy configuration and credential controls require signing in with a CLIProxyAPI management key."
+                  message="Usage telemetry and FinOps reports are active. Add your CLIProxyAPI management key in Settings to enable proxy management without signing out."
                   actions={
-                    <Alert.Action onClick={signOut}>
-                      Sign in with proxy key
+                    <Alert.Action onClick={() => setRoute('settings')}>
+                      Configure proxy
                     </Alert.Action>
                   }
                 />

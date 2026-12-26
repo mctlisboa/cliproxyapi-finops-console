@@ -215,9 +215,17 @@ export function discoverInitialConnection(): DiscoveredConnection {
   };
 }
 
-function createTimeoutFetch(timeoutMs: number): typeof fetch {
+function createTimeoutFetch(timeoutMs: number, externalSignal?: AbortSignal): typeof fetch {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
     try {
       return await globalThis.fetch(input, {
@@ -226,13 +234,31 @@ function createTimeoutFetch(timeoutMs: number): typeof fetch {
       });
     } finally {
       globalThis.clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   };
 }
 
-function isAbortOrTimeoutError(err: unknown): boolean {
+export function isAbortOrTimeoutError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   return err.name === 'AbortError' || err.name === 'TimeoutError' || /abort|timed out/i.test(err.message);
+}
+
+export interface ProbeOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+function normalizeProbeOptions(options?: number | ProbeOptions): { timeoutMs: number; signal?: AbortSignal } {
+  if (typeof options === 'number') {
+    return { timeoutMs: options };
+  }
+  return {
+    timeoutMs: options?.timeoutMs ?? 8000,
+    signal: options?.signal,
+  };
 }
 
 /**
@@ -242,8 +268,12 @@ function isAbortOrTimeoutError(err: unknown): boolean {
 export async function probeProxyService(
   baseUrl: string,
   managementKey: string,
-  timeoutMs = 8000
+  options?: number | ProbeOptions
 ): Promise<ProxyProbeResult> {
+  const { timeoutMs, signal } = normalizeProbeOptions(options);
+  if (signal?.aborted) {
+    throw new DOMException('Connection probe cancelled', 'AbortError');
+  }
   const clean = sanitizeHttpUrl(baseUrl);
   if (!clean) {
     return {
@@ -258,11 +288,14 @@ export async function probeProxyService(
   const adapter = new ManagementApiAdapter({
     baseUrl: clean,
     managementKey: managementKey.trim(),
-    fetchImpl: createTimeoutFetch(timeoutMs),
+    fetchImpl: createTimeoutFetch(timeoutMs, signal),
   });
 
   try {
     const caps = await adapter.detectCapabilities();
+    if (signal?.aborted) {
+      throw new DOMException('Connection probe cancelled', 'AbortError');
+    }
     if (caps.apiVersion === 'v8' || caps.apiVersion === 'v0') {
       return {
         status: 'connected',
@@ -289,6 +322,9 @@ export async function probeProxyService(
       capabilities: caps,
     };
   } catch (err) {
+    if (signal?.aborted) {
+      throw new DOMException('Connection probe cancelled', 'AbortError');
+    }
     if (err instanceof ManagementApiError) {
       if (err.status === 401 || err.status === 403) {
         return {
@@ -341,8 +377,12 @@ export async function probeProxyService(
 export async function probeAnalyticsService(
   baseUrl: string,
   apiToken: string,
-  timeoutMs = 8000
+  options?: number | ProbeOptions
 ): Promise<AnalyticsProbeResult> {
+  const { timeoutMs, signal } = normalizeProbeOptions(options);
+  if (signal?.aborted) {
+    throw new DOMException('Connection probe cancelled', 'AbortError');
+  }
   const clean = sanitizeHttpUrl(baseUrl);
   if (!clean) {
     return {
@@ -357,11 +397,14 @@ export async function probeAnalyticsService(
   const client = new AnalyticsClient({
     baseUrl: clean,
     apiToken: apiToken.trim(),
-    fetchImpl: createTimeoutFetch(timeoutMs),
+    fetchImpl: createTimeoutFetch(timeoutMs, signal),
   });
 
   try {
     const status = await client.getStatus();
+    if (signal?.aborted) {
+      throw new DOMException('Connection probe cancelled', 'AbortError');
+    }
     return {
       status: 'connected',
       shortLabel: 'Connected',
@@ -370,6 +413,9 @@ export async function probeAnalyticsService(
       health: status,
     };
   } catch (err) {
+    if (signal?.aborted) {
+      throw new DOMException('Connection probe cancelled', 'AbortError');
+    }
     if (isAbortOrTimeoutError(err)) {
       return {
         status: 'timeout',

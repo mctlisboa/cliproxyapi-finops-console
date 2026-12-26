@@ -163,6 +163,49 @@ class CDPClient {
     }
     await sleep(100);
   }
+  async setInputById(id, value) {
+    const ok = await this.eval(`(() => {
+      const el = document.getElementById(${JSON.stringify(id)});
+      if (!el) return false;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(el, ${JSON.stringify(value)});
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    assert.ok(ok, `Input #${id} not found`);
+    await sleep(80);
+  }
+  async pressEnter(elementId) {
+    const focused = await this.eval(`(() => {
+      const el = document.getElementById(${JSON.stringify(elementId)});
+      if (!el) return false;
+      el.focus();
+      return document.activeElement === el;
+    })()`);
+    assert.ok(focused, `Failed to focus #${elementId} before pressing Enter`);
+    await sleep(60);
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13,
+    });
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'char',
+      text: '\r',
+      unmodifiedText: '\r',
+    });
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13,
+    });
+    await sleep(200);
+  }
   close() {
     try { this.ws?.close(); } catch {}
   }
@@ -409,26 +452,38 @@ async function run() {
     cdp = new CDPClient(wsUrl);
     await cdp.connect();
 
-    // Navigate to Console Sign-In screen
+    // Navigate to Console Sign-In screen on a completely empty browser profile
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${CONSOLE_PORT}/` });
     await cdp.waitForText('Sign in to CLIProxyAPI');
 
-    // Fill live credentials directly in sessionStorage + reload via Sign-In form
-    console.log('[E2E 2/8] Signing in to live CLIProxyAPI + Analytics Service via Gravity UI...');
-    await cdp.eval(`(() => {
-      localStorage.setItem('cpa_console_conn', JSON.stringify({
-        proxyBaseUrl: 'http://127.0.0.1:${PROXY_PORT}',
-        analyticsBaseUrl: 'http://127.0.0.1:${ANALYTICS_PORT}',
-      }));
-      sessionStorage.setItem('cpa_mgmt_key', '${MGMT_KEY}');
-      sessionStorage.setItem('cpa_analytics_tok', '${TOKEN}');
-      sessionStorage.setItem('cpa_console_authed', '1');
-      sessionStorage.setItem('cpa_console_mode', 'live');
-    })()`);
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${CONSOLE_PORT}/?mode=live` });
+    const emptyStorage = await cdp.eval(`({ ls: localStorage.length, ss: sessionStorage.length })`);
+    assert.equal(emptyStorage.ls, 0, 'Expected clean empty localStorage profile');
+    assert.equal(emptyStorage.ss, 0, 'Expected clean empty sessionStorage profile');
+
+    // Genuine UI Sign-In from empty browser profile using real browser Enter-key submission
+    console.log('[E2E 2/8] Signing in to live CLIProxyAPI + Analytics Service via Gravity UI (empty profile + Enter key)...');
+    await cdp.clickText('Advanced connection settings');
+    await cdp.waitForText('CLIProxyAPI server URL');
+    await cdp.setInputById('cpa-adv-proxy-url', `http://127.0.0.1:${PROXY_PORT}`);
+    await cdp.setInputById('cpa-adv-analytics-url', `http://127.0.0.1:${ANALYTICS_PORT}`);
+    await cdp.setInputById('cpa-adv-analytics-token', TOKEN);
+    await cdp.setInputById('cpa-mgmt-key', MGMT_KEY);
+    await cdp.pressEnter('cpa-mgmt-key');
+
+    await cdp.waitForText('Full access');
     await cdp.waitForText('Operations Overview');
     // Verify missing collector heartbeat renders UNKNOWN (P1 honest health!)
     await cdp.waitForText('UNKNOWN');
+    // Verify secrets are kept in sessionStorage only and never written to localStorage
+    const storedAfterSignIn = await cdp.eval(`({
+      ls: localStorage.getItem('cpa_console_conn') || '',
+      authed: sessionStorage.getItem('cpa_console_authed'),
+      access: sessionStorage.getItem('cpa_console_access_mode'),
+    })`);
+    assert.equal(storedAfterSignIn.authed, '1');
+    assert.equal(storedAfterSignIn.access, 'full');
+    assert.ok(!storedAfterSignIn.ls.includes(MGMT_KEY), 'Management key must never be stored in localStorage');
+    assert.ok(!storedAfterSignIn.ls.includes(TOKEN), 'Analytics token must never be stored in localStorage');
 
     console.log('[E2E 3/8] Registering USD subscription with explicit Activation Date...');
     await cdp.clickText('Subscriptions');

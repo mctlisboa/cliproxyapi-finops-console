@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AnalyticsClient,
   ManagementApiAdapter,
@@ -38,8 +38,15 @@ import {
 
 import {
   discoverInitialConnection,
+  isAbortOrTimeoutError,
+  probeAnalyticsService,
+  probeProxyService,
+  sanitizeHttpUrl,
+  validateServerUrl,
   type AccessMode,
+  type AnalyticsProbeResult,
   type DiscoverySource,
+  type ProxyProbeResult,
   type StoredConnectionConfig,
 } from './connectionDiscovery';
 
@@ -219,6 +226,21 @@ export interface LiveSummaryPayload {
   }>;
 }
 
+export interface PendingAnalyticsDiscovery {
+  promise: Promise<AnalyticsProbeResult>;
+  controller: AbortController;
+}
+
+export interface ConnectionUpdateResult {
+  ok: boolean;
+  cancelled?: boolean;
+  accessMode: AccessMode;
+  message: string;
+  proxyProbe: ProxyProbeResult;
+  analyticsProbe: AnalyticsProbeResult;
+  technicalDetail?: string;
+}
+
 export interface ConsoleContextValue {
   route: ConsoleRoute;
   setRoute: (r: ConsoleRoute) => void;
@@ -235,6 +257,8 @@ export interface ConsoleContextValue {
   setDataMode: (m: DataMode) => void;
   accessMode: AccessMode;
   setAccessMode: (m: AccessMode) => void;
+  analyticsDiscoveryPending: boolean;
+  backgroundAnalyticsError: string | null;
   isReturningServer: boolean;
   hasConfiguredServer: boolean;
   discoverySource: DiscoverySource;
@@ -248,8 +272,13 @@ export interface ConsoleContextValue {
           accessMode?: Exclude<AccessMode, 'demo'>;
           initialCaps?: ManagementCapabilities | null;
           initialHealth?: AnalyticsHealthResponse | null;
+          pendingAnalytics?: PendingAnalyticsDiscovery;
         }
   ) => void;
+  updateLiveConnection: (
+    nextConn: ConnectionConfig,
+    options?: { rememberUrls?: boolean; signal?: AbortSignal }
+  ) => Promise<ConnectionUpdateResult>;
   enterSyntheticPreview: () => void;
   exitDemo: () => void;
   signOut: () => void;
@@ -373,7 +402,26 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [globalSearch, setGlobalSearch] = useState<string>('');
 
   const [connection, setConnectionState] = useState<ConnectionConfig>(initialConnBundle.conn);
+  const [isReturningServer, setIsReturningServer] = useState<boolean>(initialConnBundle.isReturningServer);
+  const [hasConfiguredServer, setHasConfiguredServer] = useState<boolean>(initialConnBundle.hasConfiguredServer);
   const [mgmtCaps, setMgmtCaps] = useState<ManagementCapabilities | null>(null);
+  const [analyticsDiscoveryPending, setAnalyticsDiscoveryPending] = useState<boolean>(false);
+  const [backgroundAnalyticsError, setBackgroundAnalyticsError] = useState<string | null>(null);
+
+  const sessionEpochRef = useRef<number>(1);
+  const sessionAbortRef = useRef<AbortController>(new AbortController());
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const bgAnalyticsAbortRef = useRef<AbortController | null>(null);
+  const settingsAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      sessionAbortRef.current.abort();
+      refreshAbortRef.current?.abort();
+      bgAnalyticsAbortRef.current?.abort();
+      settingsAbortRef.current?.abort();
+    };
+  }, []);
 
   const [syntheticSchedules, setSyntheticSchedules] = useState<PricingSchedule[]>(() => [...PRICING_SCHEDULES]);
   const [syntheticSubscriptions, setSyntheticSubscriptions] = useState<Subscription[]>(() => [...SUBSCRIPTIONS]);
@@ -403,21 +451,54 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
             serverName: next.serverName ?? '',
           })
         );
+        if (sanitizeHttpUrl(next.proxyBaseUrl)) {
+          setIsReturningServer(true);
+          setHasConfiguredServer(true);
+        }
       } else {
         window.localStorage.removeItem('cpa_console_conn');
+        setIsReturningServer(false);
       }
       window.sessionStorage.setItem('cpa_mgmt_key', next.proxyMgmtKey);
       window.sessionStorage.setItem('cpa_analytics_tok', next.analyticsToken);
     }
   }, []);
 
+  const createAbortableFetch = useCallback((extraSignal?: AbortSignal): typeof fetch => {
+    return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const sessionSignal = sessionAbortRef.current.signal;
+      if (sessionSignal.aborted || extraSignal?.aborted || init?.signal?.aborted) {
+        return Promise.reject(new DOMException('Request cancelled', 'AbortError'));
+      }
+      const signals: AbortSignal[] = [sessionSignal];
+      if (extraSignal) signals.push(extraSignal);
+      if (init?.signal) signals.push(init.signal);
+      if (signals.length === 1) {
+        return globalThis.fetch(input, { ...init, signal: sessionSignal });
+      }
+      const combined = new AbortController();
+      const onAbort = () => combined.abort();
+      for (const s of signals) {
+        s.addEventListener('abort', onAbort, { once: true });
+      }
+      return globalThis.fetch(input, { ...init, signal: combined.signal }).finally(() => {
+        for (const s of signals) {
+          s.removeEventListener('abort', onAbort);
+        }
+      });
+    };
+  }, []);
+
+  const sessionFetch = useMemo(() => createAbortableFetch(), [createAbortableFetch]);
+
   const mgmtAdapter = useMemo(
     () =>
       new ManagementApiAdapter({
         baseUrl: connection.proxyBaseUrl,
         managementKey: connection.proxyMgmtKey,
+        fetchImpl: sessionFetch,
       }),
-    [connection.proxyBaseUrl, connection.proxyMgmtKey]
+    [connection.proxyBaseUrl, connection.proxyMgmtKey, sessionFetch]
   );
 
   const analyticsClient = useMemo(
@@ -425,8 +506,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       new AnalyticsClient({
         baseUrl: connection.analyticsBaseUrl,
         apiToken: connection.analyticsToken,
+        fetchImpl: sessionFetch,
       }),
-    [connection.analyticsBaseUrl, connection.analyticsToken]
+    [connection.analyticsBaseUrl, connection.analyticsToken, sessionFetch]
   );
 
   const syntheticEvents = useMemo(() => getSyntheticEvents(syntheticSchedules), [syntheticSchedules]);
@@ -476,6 +558,23 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const refreshLive = useCallback(async () => {
     if (dataMode !== 'live') return;
+    refreshAbortRef.current?.abort();
+    const controller = new AbortController();
+    refreshAbortRef.current = controller;
+    const epochAtStart = sessionEpochRef.current;
+
+    const reqFetch = createAbortableFetch(controller.signal);
+    const reqAnalytics = new AnalyticsClient({
+      baseUrl: connection.analyticsBaseUrl,
+      apiToken: connection.analyticsToken,
+      fetchImpl: reqFetch,
+    });
+    const reqMgmt = new ManagementApiAdapter({
+      baseUrl: connection.proxyBaseUrl,
+      managementKey: connection.proxyMgmtKey,
+      fetchImpl: reqFetch,
+    });
+
     setLiveLoading(true);
     setLiveError(null);
 
@@ -483,8 +582,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       try {
         const { startMs, endMs } = dateRangeToMs(dateRange);
         const [status, summary, reqs, subs, accts, pricing, idents] = await Promise.all([
-          analyticsClient.getStatus(),
-          analyticsClient.getSummary({
+          reqAnalytics.getStatus(),
+          reqAnalytics.getSummary({
             startMs,
             endMs,
             providerId,
@@ -492,7 +591,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
             harnessId,
             allocationMethod,
           }),
-          analyticsClient.listRequests({
+          reqAnalytics.listRequests({
             startMs,
             endMs,
             limit: 100,
@@ -500,11 +599,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
             subscriptionId,
             harnessId,
           }),
-          analyticsClient.listSubscriptions(),
-          analyticsClient.listUpstreamAccounts(),
-          analyticsClient.listPricing(),
-          analyticsClient.listClientIdentities(),
+          reqAnalytics.listSubscriptions(),
+          reqAnalytics.listUpstreamAccounts(),
+          reqAnalytics.listPricing(),
+          reqAnalytics.listClientIdentities(),
         ]);
+        if (controller.signal.aborted || sessionEpochRef.current !== epochAtStart) {
+          return;
+        }
         setLiveHealth(status);
         setLiveSummary(summary as unknown as LiveSummaryPayload);
         setLiveRequests(reqs.events);
@@ -515,6 +617,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setLiveStale(false);
         setLiveLastUpdatedAt(Date.now());
       } catch (err) {
+        if (controller.signal.aborted || sessionEpochRef.current !== epochAtStart || isAbortOrTimeoutError(err)) {
+          return;
+        }
         setLiveError(err instanceof Error ? err.message : 'Unable to reach Analytics Service');
         setLiveStale(true);
       }
@@ -522,14 +627,35 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     if (connection.proxyMgmtKey && accessMode !== 'analytics_only') {
       try {
-        const caps = await mgmtAdapter.detectCapabilities();
+        const caps = await reqMgmt.detectCapabilities();
+        if (controller.signal.aborted || sessionEpochRef.current !== epochAtStart) {
+          return;
+        }
         setMgmtCaps(caps);
-      } catch {
+      } catch (err) {
+        if (controller.signal.aborted || sessionEpochRef.current !== epochAtStart || isAbortOrTimeoutError(err)) {
+          return;
+        }
         setMgmtCaps(null);
       }
     }
-    setLiveLoading(false);
-  }, [dataMode, accessMode, dateRange, providerId, subscriptionId, harnessId, allocationMethod, analyticsClient, mgmtAdapter, connection.proxyMgmtKey]);
+    if (!controller.signal.aborted && sessionEpochRef.current === epochAtStart) {
+      setLiveLoading(false);
+    }
+  }, [
+    dataMode,
+    accessMode,
+    dateRange,
+    providerId,
+    subscriptionId,
+    harnessId,
+    allocationMethod,
+    connection.analyticsBaseUrl,
+    connection.analyticsToken,
+    connection.proxyBaseUrl,
+    connection.proxyMgmtKey,
+    createAbortableFetch,
+  ]);
 
   useEffect(() => {
     if (authenticated && dataMode === 'live') {
@@ -559,14 +685,26 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
             accessMode?: Exclude<AccessMode, 'demo'>;
             initialCaps?: ManagementCapabilities | null;
             initialHealth?: AnalyticsHealthResponse | null;
+            pendingAnalytics?: PendingAnalyticsDiscovery;
           }
     ) => {
+      bgAnalyticsAbortRef.current?.abort();
+      bgAnalyticsAbortRef.current = null;
+      settingsAbortRef.current?.abort();
+      settingsAbortRef.current = null;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+
+      sessionEpochRef.current += 1;
+      const currentEpoch = sessionEpochRef.current;
+
       const rememberUrls = typeof options === 'boolean' ? options : (options?.rememberUrls ?? true);
       const nextAccess: Exclude<AccessMode, 'demo'> =
         typeof options === 'object' && options?.accessMode ? options.accessMode : 'full';
       setConnection(nextConn, rememberUrls);
       setDataMode('live');
       setAccessMode(nextAccess);
+      setBackgroundAnalyticsError(null);
       if (typeof options === 'object' && options?.initialCaps !== undefined) {
         setMgmtCaps(options.initialCaps);
       }
@@ -580,11 +718,265 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         window.sessionStorage.setItem('cpa_console_mode', 'live');
         window.sessionStorage.setItem('cpa_console_access_mode', nextAccess);
       }
+
+      const pending = typeof options === 'object' ? options?.pendingAnalytics : undefined;
+      if (pending && nextAccess === 'management_only') {
+        bgAnalyticsAbortRef.current = pending.controller;
+        setAnalyticsDiscoveryPending(true);
+        void pending.promise
+          .then((aRes) => {
+            if (sessionEpochRef.current !== currentEpoch || pending.controller.signal.aborted) {
+              return;
+            }
+            if (bgAnalyticsAbortRef.current === pending.controller) {
+              bgAnalyticsAbortRef.current = null;
+            }
+            setAnalyticsDiscoveryPending(false);
+            if (aRes.status === 'connected') {
+              setLiveHealth(aRes.health);
+              setBackgroundAnalyticsError(null);
+              setAccessMode('full');
+            } else if (aRes.status === 'auth_failed') {
+              setBackgroundAnalyticsError(aRes.userMessage);
+            }
+          })
+          .catch(() => {
+            if (sessionEpochRef.current !== currentEpoch) return;
+            if (bgAnalyticsAbortRef.current === pending.controller) {
+              bgAnalyticsAbortRef.current = null;
+            }
+            setAnalyticsDiscoveryPending(false);
+          });
+      } else {
+        setAnalyticsDiscoveryPending(false);
+      }
     },
     [setConnection, setDataMode, setAccessMode]
   );
 
+  const updateLiveConnection = useCallback(
+    async (
+      nextConn: ConnectionConfig,
+      options?: { rememberUrls?: boolean; signal?: AbortSignal }
+    ): Promise<ConnectionUpdateResult> => {
+      settingsAbortRef.current?.abort();
+      const controller = new AbortController();
+      settingsAbortRef.current = controller;
+      const epochAtStart = sessionEpochRef.current;
+
+      const onExternalAbort = () => controller.abort();
+      if (options?.signal) {
+        if (options.signal.aborted) {
+          controller.abort();
+        } else {
+          options.signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+
+      const notConfiguredProxy: ProxyProbeResult = {
+        status: 'not_configured',
+        shortLabel: 'Not configured',
+        userMessage: 'CLIProxyAPI management is not configured.',
+        technicalDetail: 'Proxy server URL or management key was omitted.',
+        capabilities: null,
+      };
+      const notConfiguredAnalytics: AnalyticsProbeResult = {
+        status: 'not_configured',
+        shortLabel: 'Not configured',
+        userMessage: 'Analytics service is not configured.',
+        technicalDetail: 'Analytics service URL was omitted.',
+        health: null,
+      };
+
+      const cleanProxyRaw = nextConn.proxyBaseUrl.trim();
+      const cleanMgmtKey = nextConn.proxyMgmtKey.trim();
+      const cleanAnalyticsRaw = nextConn.analyticsBaseUrl.trim();
+      const cleanAnalyticsTok = nextConn.analyticsToken.trim();
+
+      const pUrlErr = validateServerUrl(cleanProxyRaw, false);
+      const aUrlErr = validateServerUrl(cleanAnalyticsRaw, false);
+
+      try {
+        if (pUrlErr || aUrlErr) {
+          return {
+            ok: false,
+            accessMode,
+            message: pUrlErr ?? aUrlErr ?? 'Enter valid server addresses.',
+            proxyProbe: pUrlErr
+              ? {
+                  status: 'unreachable',
+                  shortLabel: 'Invalid URL',
+                  userMessage: pUrlErr,
+                  technicalDetail: pUrlErr,
+                  capabilities: null,
+                }
+              : notConfiguredProxy,
+            analyticsProbe: aUrlErr
+              ? {
+                  status: 'unavailable',
+                  shortLabel: 'Invalid URL',
+                  userMessage: aUrlErr,
+                  technicalDetail: aUrlErr,
+                  health: null,
+                }
+              : notConfiguredAnalytics,
+          };
+        }
+
+        const cleanProxyUrl = sanitizeHttpUrl(cleanProxyRaw) ?? '';
+        const cleanAnalyticsUrl = sanitizeHttpUrl(cleanAnalyticsRaw) ?? '';
+
+        const hasExistingMgmt = accessMode === 'full' || accessMode === 'management_only';
+        const proxyMissingKeyWhileConfigured = Boolean(cleanProxyUrl && !cleanMgmtKey && hasExistingMgmt);
+        const shouldProbeProxy = Boolean(cleanProxyUrl && cleanMgmtKey);
+        const shouldProbeAnalytics = Boolean(cleanAnalyticsUrl);
+
+        if (!shouldProbeProxy && !shouldProbeAnalytics) {
+          return {
+            ok: false,
+            accessMode,
+            message: 'Enter a valid proxy server with management key or an analytics service address. Previous working connection preserved.',
+            proxyProbe: notConfiguredProxy,
+            analyticsProbe: notConfiguredAnalytics,
+          };
+        }
+
+        const proxyPromise: Promise<ProxyProbeResult> = proxyMissingKeyWhileConfigured
+          ? Promise.resolve({
+              status: 'auth_failed',
+              shortLabel: 'Key required',
+              userMessage: 'Enter a CLIProxyAPI management key, or clear the proxy URL to switch to analytics-only mode.',
+              technicalDetail: 'Management key was cleared while a proxy URL remained configured.',
+              capabilities: null,
+            })
+          : shouldProbeProxy
+          ? probeProxyService(cleanProxyUrl, cleanMgmtKey, { signal: controller.signal })
+          : Promise.resolve(notConfiguredProxy);
+
+        const analyticsPromise: Promise<AnalyticsProbeResult> = shouldProbeAnalytics
+          ? probeAnalyticsService(cleanAnalyticsUrl, cleanAnalyticsTok, { signal: controller.signal })
+          : Promise.resolve(notConfiguredAnalytics);
+
+        const [pRes, aRes] = await Promise.all([proxyPromise, analyticsPromise]);
+
+        if (controller.signal.aborted || sessionEpochRef.current !== epochAtStart) {
+          return {
+            ok: false,
+            cancelled: true,
+            accessMode,
+            message: 'Connection validation cancelled.',
+            proxyProbe: pRes,
+            analyticsProbe: aRes,
+          };
+        }
+
+        const proxyOk = pRes.status === 'connected';
+        const analyticsOk = aRes.status === 'connected';
+        const proxyAttempted = pRes.status !== 'not_configured';
+        const analyticsAttempted = aRes.status !== 'not_configured';
+
+        if ((!proxyOk && !analyticsOk) || (proxyAttempted && !proxyOk) || (analyticsAttempted && !analyticsOk)) {
+          const failureMessages: string[] = [];
+          if (proxyAttempted && !proxyOk) failureMessages.push(pRes.userMessage);
+          if (analyticsAttempted && !analyticsOk) failureMessages.push(aRes.userMessage);
+          const technicalDetail = [
+            proxyAttempted ? pRes.technicalDetail : '',
+            analyticsAttempted ? aRes.technicalDetail : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          return {
+            ok: false,
+            accessMode,
+            message: `${failureMessages.join(' ')} Your previous working connection has been preserved.`,
+            proxyProbe: pRes,
+            analyticsProbe: aRes,
+            technicalDetail: technicalDetail || undefined,
+          };
+        }
+
+        const nextAccessMode: Exclude<AccessMode, 'demo'> =
+          proxyOk && analyticsOk ? 'full' : proxyOk ? 'management_only' : 'analytics_only';
+
+        const committedConn: ConnectionConfig = {
+          proxyBaseUrl: cleanProxyUrl || connection.proxyBaseUrl,
+          proxyMgmtKey: proxyOk ? cleanMgmtKey : '',
+          analyticsBaseUrl: cleanAnalyticsUrl,
+          analyticsToken: analyticsOk ? cleanAnalyticsTok : '',
+          serverName: nextConn.serverName?.trim() ?? connection.serverName ?? '',
+        };
+
+        bgAnalyticsAbortRef.current?.abort();
+        bgAnalyticsAbortRef.current = null;
+        setAnalyticsDiscoveryPending(false);
+        setBackgroundAnalyticsError(null);
+
+        setConnection(committedConn, options?.rememberUrls ?? true);
+        setDataMode('live');
+        setAccessMode(nextAccessMode);
+        setMgmtCaps(proxyOk ? pRes.capabilities : null);
+        setLiveHealth(analyticsOk ? aRes.health : null);
+        setLiveError(null);
+        setLiveStale(false);
+        setAuthenticated(true);
+        if (typeof window !== 'undefined') {
+          window.sessionStorage.setItem('cpa_console_authed', '1');
+          window.sessionStorage.setItem('cpa_console_mode', 'live');
+          window.sessionStorage.setItem('cpa_console_access_mode', nextAccessMode);
+        }
+
+        const modeLabel =
+          nextAccessMode === 'full'
+            ? 'Full access'
+            : nextAccessMode === 'management_only'
+            ? 'Management only'
+            : 'Analytics only';
+        return {
+          ok: true,
+          accessMode: nextAccessMode,
+          message: `Connection verified and updated — active mode is now ${modeLabel}.`,
+          proxyProbe: pRes,
+          analyticsProbe: aRes,
+        };
+      } catch (err) {
+        if (controller.signal.aborted || sessionEpochRef.current !== epochAtStart || isAbortOrTimeoutError(err)) {
+          return {
+            ok: false,
+            cancelled: true,
+            accessMode,
+            message: 'Connection validation cancelled.',
+            proxyProbe: notConfiguredProxy,
+            analyticsProbe: notConfiguredAnalytics,
+          };
+        }
+        return {
+          ok: false,
+          accessMode,
+          message: `${err instanceof Error ? err.message : 'Unable to validate connection.'} Your previous working connection has been preserved.`,
+          proxyProbe: notConfiguredProxy,
+          analyticsProbe: notConfiguredAnalytics,
+        };
+      } finally {
+        if (options?.signal) {
+          options.signal.removeEventListener('abort', onExternalAbort);
+        }
+        if (settingsAbortRef.current === controller) {
+          settingsAbortRef.current = null;
+        }
+      }
+    },
+    [accessMode, connection.proxyBaseUrl, connection.serverName, setAccessMode, setConnection, setDataMode]
+  );
+
   const enterSyntheticPreview = useCallback(() => {
+    bgAnalyticsAbortRef.current?.abort();
+    bgAnalyticsAbortRef.current = null;
+    settingsAbortRef.current?.abort();
+    settingsAbortRef.current = null;
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
+    setAnalyticsDiscoveryPending(false);
+    setBackgroundAnalyticsError(null);
     setDataMode('synthetic');
     setAccessMode('demo');
     setAuthenticated(true);
@@ -597,14 +989,32 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [setDataMode, setAccessMode]);
 
   const signOut = useCallback(() => {
+    sessionEpochRef.current += 1;
+    sessionAbortRef.current.abort();
+    sessionAbortRef.current = new AbortController();
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
+    bgAnalyticsAbortRef.current?.abort();
+    bgAnalyticsAbortRef.current = null;
+    settingsAbortRef.current?.abort();
+    settingsAbortRef.current = null;
+
     setAuthenticated(false);
+    setAnalyticsDiscoveryPending(false);
+    setBackgroundAnalyticsError(null);
     setMgmtCaps(null);
     setLiveSummary(null);
     setLiveHealth(null);
     setLiveRequests([]);
+    setLiveSubscriptions([]);
+    setLiveUpstreamAccounts([]);
+    setLivePricing([]);
+    setLiveIdentities([]);
     setLiveSSEEvents([]);
+    setLiveLoading(false);
     setLiveError(null);
     setLiveStale(false);
+    setLiveLastUpdatedAt(null);
     setConnectionState((prev) => ({ ...prev, proxyMgmtKey: '', analyticsToken: '' }));
     if (typeof window !== 'undefined') {
       window.sessionStorage.removeItem('cpa_console_authed');
@@ -654,11 +1064,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setDataMode,
     accessMode,
     setAccessMode,
-    isReturningServer: initialConnBundle.isReturningServer,
-    hasConfiguredServer: initialConnBundle.hasConfiguredServer,
+    analyticsDiscoveryPending,
+    backgroundAnalyticsError,
+    isReturningServer,
+    hasConfiguredServer,
     discoverySource: initialConnBundle.source,
     authenticated,
     signInLive,
+    updateLiveConnection,
     enterSyntheticPreview,
     exitDemo,
     signOut,
