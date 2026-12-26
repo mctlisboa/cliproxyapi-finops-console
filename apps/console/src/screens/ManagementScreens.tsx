@@ -1252,6 +1252,7 @@ export const SettingsScreen: React.FC = () => {
       proxyMgmtKey: mgmtKey,
       analyticsBaseUrl: analyticsUrl.trim(),
       analyticsToken: analyticsTok,
+      serverName: connection.serverName ?? '',
     });
     setStatus('Connection settings saved (tokens kept in sessionStorage only — never written to localStorage).');
     if (dataMode === 'live') {

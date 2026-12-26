@@ -411,7 +411,7 @@ async function run() {
 
     // Navigate to Console Sign-In screen
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${CONSOLE_PORT}/` });
-    await cdp.waitForText('Sign In to Console');
+    await cdp.waitForText('Sign in to CLIProxyAPI');
 
     // Fill live credentials directly in sessionStorage + reload via Sign-In form
     console.log('[E2E 2/8] Signing in to live CLIProxyAPI + Analytics Service via Gravity UI...');

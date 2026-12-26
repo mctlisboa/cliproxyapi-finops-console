@@ -36,6 +36,14 @@ import {
   type Subscription,
 } from '@cliproxy-finops/synthetic-data';
 
+import {
+  discoverInitialConnection,
+  type AccessMode,
+  type DiscoverySource,
+  type StoredConnectionConfig,
+} from './connectionDiscovery';
+
+export type { AccessMode, DiscoverySource };
 export type ConsoleRoute =
   | 'overview'
   | 'live'
@@ -59,12 +67,7 @@ export type OverviewLens = 'operations' | 'finops';
 export type DataMode = 'live' | 'synthetic';
 export type ThemeMode = 'dark' | 'light';
 
-export interface ConnectionConfig {
-  proxyBaseUrl: string;
-  proxyMgmtKey: string;
-  analyticsBaseUrl: string;
-  analyticsToken: string;
-}
+export type ConnectionConfig = StoredConnectionConfig;
 
 export interface LiveSummaryPayload {
   window?: {
@@ -230,9 +233,25 @@ export interface ConsoleContextValue {
   setOverviewLens: (l: OverviewLens) => void;
   dataMode: DataMode;
   setDataMode: (m: DataMode) => void;
+  accessMode: AccessMode;
+  setAccessMode: (m: AccessMode) => void;
+  isReturningServer: boolean;
+  hasConfiguredServer: boolean;
+  discoverySource: DiscoverySource;
   authenticated: boolean;
-  signInLive: (conn: ConnectionConfig, rememberUrls?: boolean) => void;
+  signInLive: (
+    conn: ConnectionConfig,
+    options?:
+      | boolean
+      | {
+          rememberUrls?: boolean;
+          accessMode?: Exclude<AccessMode, 'demo'>;
+          initialCaps?: ManagementCapabilities | null;
+          initialHealth?: AnalyticsHealthResponse | null;
+        }
+  ) => void;
   enterSyntheticPreview: () => void;
+  exitDemo: () => void;
   signOut: () => void;
 
   dateRange: DateRangePreset;
@@ -285,77 +304,6 @@ export interface ConsoleContextValue {
 
 const ConsoleContext = createContext<ConsoleContextValue | null>(null);
 
-function sanitizeHttpUrl(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  try {
-    const u = new URL(raw.trim());
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    return u.origin + u.pathname.replace(/\/+$/, '');
-  } catch {
-    return null;
-  }
-}
-
-function loadInitialConnection(): { conn: ConnectionConfig; queryOverrideDetected: boolean } {
-  const qs = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  let parsed: Partial<ConnectionConfig> = {};
-  if (typeof window !== 'undefined') {
-    try {
-      const saved = window.localStorage.getItem('cpa_console_conn');
-      if (saved) parsed = JSON.parse(saved) as Partial<ConnectionConfig>;
-    } catch {
-      parsed = {};
-    }
-  }
-
-  const savedProxy = sanitizeHttpUrl(parsed.proxyBaseUrl);
-  const savedAnalytics = sanitizeHttpUrl(parsed.analyticsBaseUrl);
-  const qsProxy = sanitizeHttpUrl(qs?.get('proxy'));
-  const qsAnalytics = sanitizeHttpUrl(qs?.get('analytics'));
-
-  const isLocalDev =
-    typeof window !== 'undefined' &&
-    (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
-
-  const defaultProxy =
-    typeof window !== 'undefined' && window.location.pathname.includes('management')
-      ? window.location.origin
-      : 'http://127.0.0.1:8317';
-
-  // When hosted behind Docker Nginx on a non-localhost origin, default Analytics to same-origin (/api/v1 proxy)
-  const defaultAnalytics =
-    typeof window !== 'undefined' && !isLocalDev && !window.location.pathname.includes('management')
-      ? window.location.origin
-      : 'http://127.0.0.1:8319';
-
-  const resolvedProxy = qsProxy ?? savedProxy ?? defaultProxy;
-  const resolvedAnalytics = qsAnalytics ?? savedAnalytics ?? defaultAnalytics;
-
-  // SECURITY (C4): Never attach stored sessionStorage Bearer tokens to a query-string URL that differs from the saved URL!
-  const proxyUrlChanged = Boolean(qsProxy && (!savedProxy || qsProxy !== savedProxy));
-  const analyticsUrlChanged = Boolean(qsAnalytics && (!savedAnalytics || qsAnalytics !== savedAnalytics));
-
-  let sessionKey = typeof window !== 'undefined' ? window.sessionStorage.getItem('cpa_mgmt_key') ?? '' : '';
-  let sessionTok = typeof window !== 'undefined' ? window.sessionStorage.getItem('cpa_analytics_tok') ?? '' : '';
-
-  if (proxyUrlChanged) {
-    sessionKey = '';
-  }
-  if (analyticsUrlChanged) {
-    sessionTok = '';
-  }
-
-  return {
-    conn: {
-      proxyBaseUrl: resolvedProxy,
-      proxyMgmtKey: sessionKey,
-      analyticsBaseUrl: resolvedAnalytics,
-      analyticsToken: sessionTok,
-    },
-    queryOverrideDetected: Boolean(qsProxy || qsAnalytics),
-  };
-}
-
 export function dateRangeToMs(preset: DateRangePreset): { startMs: number; endMs: number } {
   const days = presetToDays(preset);
   const endMs = Date.now();
@@ -368,6 +316,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const qsMode = qs?.get('mode');
   const savedMode =
     typeof window !== 'undefined' ? window.sessionStorage.getItem('cpa_console_mode') : null;
+  const savedAccess =
+    typeof window !== 'undefined' ? window.sessionStorage.getItem('cpa_console_access_mode') : null;
   const initialMode: DataMode =
     qsMode === 'live'
       ? 'live'
@@ -376,21 +326,37 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       : savedMode === 'live'
       ? 'live'
       : 'synthetic';
+  const initialAccessMode: AccessMode =
+    initialMode === 'synthetic'
+      ? 'demo'
+      : savedAccess === 'management_only' || savedAccess === 'analytics_only' || savedAccess === 'full'
+      ? savedAccess
+      : 'full';
   const hasSavedSession =
     typeof window !== 'undefined' && window.sessionStorage.getItem('cpa_console_authed') === '1';
 
-  const initialConnBundle = useMemo(() => loadInitialConnection(), []);
+  const initialConnBundle = useMemo(() => discoverInitialConnection(), []);
 
   const [authenticated, setAuthenticated] = useState<boolean>(
     qsMode === 'live' || qsMode === 'synthetic' || hasSavedSession
   );
-  const [route, setRoute] = useState<ConsoleRoute>('overview');
+  const [accessMode, setAccessModeState] = useState<AccessMode>(initialAccessMode);
+  const [route, setRoute] = useState<ConsoleRoute>(
+    initialAccessMode === 'management_only' ? 'providers' : 'overview'
+  );
   const [selectedSubscriptionId, setSelectedSubscriptionId] = useState<string | null>(null);
   const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(null);
 
   const [theme, setTheme] = useState<ThemeMode>('dark');
   const [overviewLens, setOverviewLens] = useState<OverviewLens>('operations');
   const [dataMode, setDataModeState] = useState<DataMode>(initialMode);
+
+  const setAccessMode = useCallback((m: AccessMode) => {
+    setAccessModeState(m);
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem('cpa_console_access_mode', m);
+    }
+  }, []);
 
   const setDataMode = useCallback((m: DataMode) => {
     setDataModeState(m);
@@ -431,7 +397,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (rememberUrls) {
         window.localStorage.setItem(
           'cpa_console_conn',
-          JSON.stringify({ proxyBaseUrl: next.proxyBaseUrl, analyticsBaseUrl: next.analyticsBaseUrl })
+          JSON.stringify({
+            proxyBaseUrl: next.proxyBaseUrl,
+            analyticsBaseUrl: next.analyticsBaseUrl,
+            serverName: next.serverName ?? '',
+          })
         );
       } else {
         window.localStorage.removeItem('cpa_console_conn');
@@ -508,48 +478,49 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (dataMode !== 'live') return;
     setLiveLoading(true);
     setLiveError(null);
-    try {
-      const { startMs, endMs } = dateRangeToMs(dateRange);
-      const [status, summary, reqs, subs, accts, pricing, idents] = await Promise.all([
-        analyticsClient.getStatus(),
-        analyticsClient.getSummary({
-          startMs,
-          endMs,
-          providerId,
-          subscriptionId,
-          harnessId,
-          allocationMethod,
-        }),
-        analyticsClient.listRequests({
-          startMs,
-          endMs,
-          limit: 100,
-          providerId,
-          subscriptionId,
-          harnessId,
-        }),
-        analyticsClient.listSubscriptions(),
-        analyticsClient.listUpstreamAccounts(),
-        analyticsClient.listPricing(),
-        analyticsClient.listClientIdentities(),
-      ]);
-      setLiveHealth(status);
-      setLiveSummary(summary as unknown as LiveSummaryPayload);
-      setLiveRequests(reqs.events);
-      setLiveSubscriptions(subs.subscriptions);
-      setLiveUpstreamAccounts(accts.accounts ?? []);
-      setLivePricing(pricing.schedules);
-      setLiveIdentities(idents.identities);
-      setLiveStale(false);
-      setLiveLastUpdatedAt(Date.now());
-    } catch (err) {
-      setLiveError(err instanceof Error ? err.message : 'Unable to reach Analytics Service');
-      setLiveStale(true);
-    } finally {
-      setLiveLoading(false);
+
+    if (accessMode !== 'management_only') {
+      try {
+        const { startMs, endMs } = dateRangeToMs(dateRange);
+        const [status, summary, reqs, subs, accts, pricing, idents] = await Promise.all([
+          analyticsClient.getStatus(),
+          analyticsClient.getSummary({
+            startMs,
+            endMs,
+            providerId,
+            subscriptionId,
+            harnessId,
+            allocationMethod,
+          }),
+          analyticsClient.listRequests({
+            startMs,
+            endMs,
+            limit: 100,
+            providerId,
+            subscriptionId,
+            harnessId,
+          }),
+          analyticsClient.listSubscriptions(),
+          analyticsClient.listUpstreamAccounts(),
+          analyticsClient.listPricing(),
+          analyticsClient.listClientIdentities(),
+        ]);
+        setLiveHealth(status);
+        setLiveSummary(summary as unknown as LiveSummaryPayload);
+        setLiveRequests(reqs.events);
+        setLiveSubscriptions(subs.subscriptions);
+        setLiveUpstreamAccounts(accts.accounts ?? []);
+        setLivePricing(pricing.schedules);
+        setLiveIdentities(idents.identities);
+        setLiveStale(false);
+        setLiveLastUpdatedAt(Date.now());
+      } catch (err) {
+        setLiveError(err instanceof Error ? err.message : 'Unable to reach Analytics Service');
+        setLiveStale(true);
+      }
     }
 
-    if (connection.proxyMgmtKey) {
+    if (connection.proxyMgmtKey && accessMode !== 'analytics_only') {
       try {
         const caps = await mgmtAdapter.detectCapabilities();
         setMgmtCaps(caps);
@@ -557,7 +528,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setMgmtCaps(null);
       }
     }
-  }, [dataMode, dateRange, providerId, subscriptionId, harnessId, allocationMethod, analyticsClient, mgmtAdapter, connection.proxyMgmtKey]);
+    setLiveLoading(false);
+  }, [dataMode, accessMode, dateRange, providerId, subscriptionId, harnessId, allocationMethod, analyticsClient, mgmtAdapter, connection.proxyMgmtKey]);
 
   useEffect(() => {
     if (authenticated && dataMode === 'live') {
@@ -566,7 +538,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [authenticated, dataMode, refreshLive]);
 
   useEffect(() => {
-    if (!authenticated || dataMode !== 'live') return;
+    if (!authenticated || dataMode !== 'live' || accessMode === 'management_only') return;
     try {
       const unsub = analyticsClient.subscribeLive((evt) => {
         setLiveSSEEvents((prev) => [evt, ...prev].slice(0, 60));
@@ -575,31 +547,54 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     } catch {
       return undefined;
     }
-  }, [authenticated, dataMode, analyticsClient]);
+  }, [authenticated, dataMode, accessMode, analyticsClient]);
 
   const signInLive = useCallback(
-    (nextConn: ConnectionConfig, rememberUrls = true) => {
+    (
+      nextConn: ConnectionConfig,
+      options?:
+        | boolean
+        | {
+            rememberUrls?: boolean;
+            accessMode?: Exclude<AccessMode, 'demo'>;
+            initialCaps?: ManagementCapabilities | null;
+            initialHealth?: AnalyticsHealthResponse | null;
+          }
+    ) => {
+      const rememberUrls = typeof options === 'boolean' ? options : (options?.rememberUrls ?? true);
+      const nextAccess: Exclude<AccessMode, 'demo'> =
+        typeof options === 'object' && options?.accessMode ? options.accessMode : 'full';
       setConnection(nextConn, rememberUrls);
       setDataMode('live');
+      setAccessMode(nextAccess);
+      if (typeof options === 'object' && options?.initialCaps !== undefined) {
+        setMgmtCaps(options.initialCaps);
+      }
+      if (typeof options === 'object' && options?.initialHealth !== undefined) {
+        setLiveHealth(options.initialHealth);
+      }
       setAuthenticated(true);
-      setRoute('overview');
+      setRoute(nextAccess === 'management_only' ? 'providers' : 'overview');
       if (typeof window !== 'undefined') {
         window.sessionStorage.setItem('cpa_console_authed', '1');
         window.sessionStorage.setItem('cpa_console_mode', 'live');
+        window.sessionStorage.setItem('cpa_console_access_mode', nextAccess);
       }
     },
-    [setConnection, setDataMode]
+    [setConnection, setDataMode, setAccessMode]
   );
 
   const enterSyntheticPreview = useCallback(() => {
     setDataMode('synthetic');
+    setAccessMode('demo');
     setAuthenticated(true);
     setRoute('overview');
     if (typeof window !== 'undefined') {
       window.sessionStorage.setItem('cpa_console_authed', '1');
       window.sessionStorage.setItem('cpa_console_mode', 'synthetic');
+      window.sessionStorage.setItem('cpa_console_access_mode', 'demo');
     }
-  }, [setDataMode]);
+  }, [setDataMode, setAccessMode]);
 
   const signOut = useCallback(() => {
     setAuthenticated(false);
@@ -608,14 +603,19 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setLiveHealth(null);
     setLiveRequests([]);
     setLiveSSEEvents([]);
+    setLiveError(null);
+    setLiveStale(false);
     setConnectionState((prev) => ({ ...prev, proxyMgmtKey: '', analyticsToken: '' }));
     if (typeof window !== 'undefined') {
       window.sessionStorage.removeItem('cpa_console_authed');
       window.sessionStorage.removeItem('cpa_console_mode');
+      window.sessionStorage.removeItem('cpa_console_access_mode');
       window.sessionStorage.removeItem('cpa_mgmt_key');
       window.sessionStorage.removeItem('cpa_analytics_tok');
     }
   }, []);
+
+  const exitDemo = signOut;
 
   const openSubscription = useCallback((id: string) => {
     setSelectedSubscriptionId(id);
@@ -652,9 +652,15 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setOverviewLens,
     dataMode,
     setDataMode,
+    accessMode,
+    setAccessMode,
+    isReturningServer: initialConnBundle.isReturningServer,
+    hasConfiguredServer: initialConnBundle.hasConfiguredServer,
+    discoverySource: initialConnBundle.source,
     authenticated,
     signInLive,
     enterSyntheticPreview,
+    exitDemo,
     signOut,
     dateRange,
     setDateRange,

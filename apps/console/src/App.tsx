@@ -64,8 +64,9 @@ const ConsoleShell: React.FC = () => {
     theme,
     setTheme,
     dataMode,
-    setDataMode,
+    accessMode,
     authenticated,
+    exitDemo,
     signOut,
     dateRange,
     setDateRange,
@@ -89,35 +90,57 @@ const ConsoleShell: React.FC = () => {
 
   const [compact, setCompact] = useState(false);
 
-  // Keyboard shortcut: press '/' to jump to Request Explorer search
+  const hasAnalytics = accessMode === 'full' || accessMode === 'analytics_only' || accessMode === 'demo';
+  const hasManagement = accessMode === 'full' || accessMode === 'management_only' || accessMode === 'demo';
+
+  // Keyboard shortcut: press '/' to jump to Request Explorer search (when analytics is active)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
+      if (
+        hasAnalytics &&
+        e.key === '/' &&
+        document.activeElement?.tagName !== 'INPUT' &&
+        document.activeElement?.tagName !== 'TEXTAREA'
+      ) {
         e.preventDefault();
         setRoute('requests');
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [setRoute]);
+  }, [setRoute, hasAnalytics]);
 
   const menuItems: MenuItem[] = [
-    { id: 'overview', title: 'Overview', icon: Pulse, current: route === 'overview', onItemClick: () => setRoute('overview') },
-    { id: 'live', title: 'Live Activity', icon: ChartAreaStacked, current: route === 'live', onItemClick: () => setRoute('live') },
-    { id: 'div-finops', type: 'divider', title: '' },
-    { id: 'subscriptions', title: 'Subscriptions', icon: CreditCard, current: route === 'subscriptions' || route === 'subscription-detail', onItemClick: () => setRoute('subscriptions') },
-    { id: 'harnesses', title: 'Harnesses & Projects', icon: Terminal, current: route === 'harnesses' || route === 'harness-detail', onItemClick: () => setRoute('harnesses') },
-    { id: 'financial', title: 'Financial Analytics', icon: CircleDollar, current: route === 'financial', onItemClick: () => setRoute('financial') },
-    { id: 'tokens', title: 'Token Analytics', icon: ChartColumn, current: route === 'tokens', onItemClick: () => setRoute('tokens') },
-    { id: 'models', title: 'Model Comparison', icon: Cpu, current: route === 'models', onItemClick: () => setRoute('models') },
-    { id: 'requests', title: 'Request Explorer', icon: Magnifier, current: route === 'requests', onItemClick: () => setRoute('requests') },
-    { id: 'div-mgmt', type: 'divider', title: '' },
-    { id: 'providers', title: 'Providers & Routing', icon: Server, current: route === 'providers', onItemClick: () => setRoute('providers') },
+    ...(hasAnalytics
+      ? [
+          { id: 'overview', title: 'Overview', icon: Pulse, current: route === 'overview', onItemClick: () => setRoute('overview') },
+          { id: 'live', title: 'Live Activity', icon: ChartAreaStacked, current: route === 'live', onItemClick: () => setRoute('live') },
+          { id: 'div-finops', type: 'divider' as const, title: '' },
+          { id: 'subscriptions', title: 'Subscriptions', icon: CreditCard, current: route === 'subscriptions' || route === 'subscription-detail', onItemClick: () => setRoute('subscriptions') },
+          { id: 'harnesses', title: 'Harnesses & Projects', icon: Terminal, current: route === 'harnesses' || route === 'harness-detail', onItemClick: () => setRoute('harnesses') },
+          { id: 'financial', title: 'Financial Analytics', icon: CircleDollar, current: route === 'financial', onItemClick: () => setRoute('financial') },
+          { id: 'tokens', title: 'Token Analytics', icon: ChartColumn, current: route === 'tokens', onItemClick: () => setRoute('tokens') },
+          { id: 'models', title: 'Model Comparison', icon: Cpu, current: route === 'models', onItemClick: () => setRoute('models') },
+          { id: 'requests', title: 'Request Explorer', icon: Magnifier, current: route === 'requests', onItemClick: () => setRoute('requests') },
+          { id: 'div-mgmt', type: 'divider' as const, title: '' },
+        ]
+      : []),
+    ...(hasManagement
+      ? [{ id: 'providers', title: 'Providers & Routing', icon: Server, current: route === 'providers', onItemClick: () => setRoute('providers') }]
+      : []),
     { id: 'credentials', title: 'Credentials & Keys', icon: Key, current: route === 'credentials', onItemClick: () => setRoute('credentials') },
-    { id: 'plugins', title: 'Plugins & Collector', icon: Puzzle, current: route === 'plugins', onItemClick: () => setRoute('plugins') },
-    { id: 'pricing', title: 'Pricing Catalogue', icon: TagDollar, current: route === 'pricing', onItemClick: () => setRoute('pricing') },
-    { id: 'config', title: 'Config YAML', icon: FileText, current: route === 'config', onItemClick: () => setRoute('config') },
-    { id: 'logs', title: 'Logs & Diagnostics', icon: ListUl, current: route === 'logs', onItemClick: () => setRoute('logs') },
+    ...(hasManagement
+      ? [{ id: 'plugins', title: 'Plugins & Collector', icon: Puzzle, current: route === 'plugins', onItemClick: () => setRoute('plugins') }]
+      : []),
+    ...(hasAnalytics
+      ? [{ id: 'pricing', title: 'Pricing Catalogue', icon: TagDollar, current: route === 'pricing', onItemClick: () => setRoute('pricing') }]
+      : []),
+    ...(hasManagement
+      ? [
+          { id: 'config', title: 'Config YAML', icon: FileText, current: route === 'config', onItemClick: () => setRoute('config') },
+          { id: 'logs', title: 'Logs & Diagnostics', icon: ListUl, current: route === 'logs', onItemClick: () => setRoute('logs') },
+        ]
+      : []),
     { id: 'settings', title: 'Settings & Backup', icon: Gear, current: route === 'settings', onItemClick: () => setRoute('settings') },
   ];
 
@@ -177,98 +200,115 @@ const ConsoleShell: React.FC = () => {
         logo={{
           text: 'CLIProxyAPI FinOps',
           icon: Pulse,
-          onClick: () => setRoute('overview'),
+          onClick: () => setRoute(hasAnalytics ? 'overview' : 'providers'),
         }}
         menuItems={menuItems}
         renderContent={() => (
           <div className="cpa-shell">
             <header className="cpa-topbar">
-              <Flex alignItems="center" gap="spacing-2" wrap="wrap">
-                <Select
-                  size="s"
-                  value={[dateRange]}
-                  onUpdate={(v) => setDateRange((v[0] ?? '30d') as DateRangePreset)}
-                  options={[
-                    { value: '7d', content: 'Last 7d' },
-                    { value: '14d', content: 'Last 14d' },
-                    { value: '30d', content: 'Last 30d' },
-                    { value: '60d', content: 'Last 60d' },
-                    { value: '90d', content: 'Last 90d' },
-                  ]}
-                />
-                <Select
-                  size="s"
-                  value={[providerId]}
-                  onUpdate={(v) => setProviderId(v[0] ?? 'all')}
-                  options={[
-                    { value: 'all', content: 'All Providers' },
-                    ...(dataMode === 'live' && liveSummary
-                      ? Array.from(
-                          new Set([
-                            ...(liveSummary.providers ?? []).map((p) => p.provider_id),
-                            ...liveSummary.models.map((m) => m.provider_id),
-                            ...liveSummary.subscriptions.map((s) => s.provider_id),
-                          ])
-                        ).map((pid) => ({
-                          value: pid,
-                          content: pid,
-                        }))
-                      : syntheticCatalog.providers.map((p) => ({ value: p.id, content: p.displayName }))),
-                  ]}
-                />
-                <Select
-                  size="s"
-                  value={[subscriptionId]}
-                  onUpdate={(v) => setSubscriptionId(v[0] ?? 'all')}
-                  options={[
-                    { value: 'all', content: 'All Subscriptions' },
-                    ...(dataMode === 'live'
-                      ? liveSubscriptions.map((s) => ({ value: s.id, content: s.name }))
-                      : syntheticSubscriptions.map((s) => ({ value: s.id, content: s.name }))),
-                  ]}
-                />
-                <Select
-                  size="s"
-                  value={[harnessId]}
-                  onUpdate={(v) => setHarnessId(v[0] ?? 'all')}
-                  options={[
-                    { value: 'all', content: 'All Harnesses' },
-                    ...(dataMode === 'live' && liveSummary
-                      ? Array.from(
-                          new Set([
-                            'claude-code',
-                            'codex-cli',
-                            'opencode',
-                            'cursor',
-                            'gemini-cli',
-                            'custom-agent',
-                            ...liveSummary.harnesses.map((h) => h.harness_id),
-                          ])
-                        ).map((hid) => ({ value: hid, content: hid }))
-                      : syntheticCatalog.harnesses.map((h) => ({ value: h.id, content: h.displayName }))),
-                  ]}
-                />
-                <Select
-                  size="s"
-                  value={[allocationMethod]}
-                  onUpdate={(v) => setAllocationMethod((v[0] ?? 'subscription_default') as AllocationMethod | 'subscription_default')}
-                  options={[
-                    { value: 'subscription_default', content: 'Alloc: API-Equiv (Default)' },
-                    { value: 'tokens', content: 'Alloc: Tokens' },
-                    { value: 'requests', content: 'Alloc: Requests' },
-                  ]}
-                />
-              </Flex>
+              {hasAnalytics ? (
+                <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+                  <Select
+                    size="s"
+                    value={[dateRange]}
+                    onUpdate={(v) => setDateRange((v[0] ?? '30d') as DateRangePreset)}
+                    options={[
+                      { value: '7d', content: 'Last 7d' },
+                      { value: '14d', content: 'Last 14d' },
+                      { value: '30d', content: 'Last 30d' },
+                      { value: '60d', content: 'Last 60d' },
+                      { value: '90d', content: 'Last 90d' },
+                    ]}
+                  />
+                  <Select
+                    size="s"
+                    value={[providerId]}
+                    onUpdate={(v) => setProviderId(v[0] ?? 'all')}
+                    options={[
+                      { value: 'all', content: 'All Providers' },
+                      ...(dataMode === 'live' && liveSummary
+                        ? Array.from(
+                            new Set([
+                              ...(liveSummary.providers ?? []).map((p) => p.provider_id),
+                              ...liveSummary.models.map((m) => m.provider_id),
+                              ...liveSummary.subscriptions.map((s) => s.provider_id),
+                            ])
+                          ).map((pid) => ({
+                            value: pid,
+                            content: pid,
+                          }))
+                        : syntheticCatalog.providers.map((p) => ({ value: p.id, content: p.displayName }))),
+                    ]}
+                  />
+                  <Select
+                    size="s"
+                    value={[subscriptionId]}
+                    onUpdate={(v) => setSubscriptionId(v[0] ?? 'all')}
+                    options={[
+                      { value: 'all', content: 'All Subscriptions' },
+                      ...(dataMode === 'live'
+                        ? liveSubscriptions.map((s) => ({ value: s.id, content: s.name }))
+                        : syntheticSubscriptions.map((s) => ({ value: s.id, content: s.name }))),
+                    ]}
+                  />
+                  <Select
+                    size="s"
+                    value={[harnessId]}
+                    onUpdate={(v) => setHarnessId(v[0] ?? 'all')}
+                    options={[
+                      { value: 'all', content: 'All Harnesses' },
+                      ...(dataMode === 'live' && liveSummary
+                        ? Array.from(
+                            new Set([
+                              'claude-code',
+                              'codex-cli',
+                              'opencode',
+                              'cursor',
+                              'gemini-cli',
+                              'custom-agent',
+                              ...liveSummary.harnesses.map((h) => h.harness_id),
+                            ])
+                          ).map((hid) => ({ value: hid, content: hid }))
+                        : syntheticCatalog.harnesses.map((h) => ({ value: h.id, content: h.displayName }))),
+                    ]}
+                  />
+                  <Select
+                    size="s"
+                    value={[allocationMethod]}
+                    onUpdate={(v) => setAllocationMethod((v[0] ?? 'subscription_default') as AllocationMethod | 'subscription_default')}
+                    options={[
+                      { value: 'subscription_default', content: 'Alloc: API-Equiv (Default)' },
+                      { value: 'tokens', content: 'Alloc: Tokens' },
+                      { value: 'requests', content: 'Alloc: Requests' },
+                    ]}
+                  />
+                </Flex>
+              ) : (
+                <Text variant="caption-2" color="secondary">
+                  Proxy management active · Connect analytics in Settings for usage &amp; FinOps
+                </Text>
+              )}
 
               <Flex alignItems="center" gap="spacing-2" wrap="wrap">
-                <Label
-                  theme={dataMode === 'live' ? 'success' : 'warning'}
-                  size="s"
-                  interactive
-                  onClick={() => setDataMode(dataMode === 'live' ? 'synthetic' : 'live')}
-                >
-                  {dataMode === 'live' ? 'LIVE TELEMETRY' : 'SYNTHETIC PREVIEW'}
-                </Label>
+                {accessMode === 'demo' ? (
+                  <>
+                    <Label theme="warning" size="s">Demo mode</Label>
+                    <Button view="outlined" size="s" onClick={exitDemo}>
+                      Exit demo
+                    </Button>
+                  </>
+                ) : (
+                  <Label
+                    theme={accessMode === 'full' ? 'success' : 'info'}
+                    size="s"
+                  >
+                    {accessMode === 'full'
+                      ? 'Full access'
+                      : accessMode === 'management_only'
+                      ? 'Management only'
+                      : 'Analytics only'}
+                  </Label>
+                )}
                 <Button
                   view="flat"
                   size="s"
@@ -278,20 +318,48 @@ const ConsoleShell: React.FC = () => {
                   <Icon data={theme === 'dark' ? Sun : Moon} size={15} />
                   <Text variant="caption-2">{theme === 'dark' ? 'Light' : 'Dark'}</Text>
                 </Button>
-                <Button
-                  view="flat"
-                  size="s"
-                  onClick={signOut}
-                  aria-label="Sign out"
-                >
-                  <Icon data={Lock} size={15} />
-                  <Text variant="caption-2">Sign Out</Text>
-                </Button>
+                {accessMode !== 'demo' && (
+                  <Button
+                    view="flat"
+                    size="s"
+                    onClick={signOut}
+                    aria-label="Sign out"
+                  >
+                    <Icon data={Lock} size={15} />
+                    <Text variant="caption-2">Sign Out</Text>
+                  </Button>
+                )}
               </Flex>
             </header>
 
             <main className="cpa-content">
-              {dataMode === 'live' && liveStale && liveSummary && (
+              {accessMode === 'management_only' && (
+                <Alert
+                  theme="info"
+                  layout="horizontal"
+                  title="Connected in management-only mode"
+                  message="CLIProxyAPI management is active. To enable usage history, subscription tracking, and cost allocation, connect an Analytics Service in Settings."
+                  actions={
+                    <Alert.Action onClick={() => setRoute('settings')}>
+                      Configure analytics
+                    </Alert.Action>
+                  }
+                />
+              )}
+              {accessMode === 'analytics_only' && (
+                <Alert
+                  theme="info"
+                  layout="horizontal"
+                  title="Connected in analytics-only mode"
+                  message="Usage telemetry and FinOps reports are active. Proxy configuration and credential controls require signing in with a CLIProxyAPI management key."
+                  actions={
+                    <Alert.Action onClick={signOut}>
+                      Sign in with proxy key
+                    </Alert.Action>
+                  }
+                />
+              )}
+              {dataMode === 'live' && accessMode !== 'management_only' && liveStale && liveSummary && (
                 <div style={{ marginBottom: 12 }}>
                   <Alert
                     theme="warning"
