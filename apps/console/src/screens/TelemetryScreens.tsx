@@ -168,7 +168,9 @@ export const SubscriptionsScreen: React.FC = () => {
   const [subName, setSubName] = useState('');
   const [subProvider, setSubProvider] = useState('claude');
   const [subPlan, setSubPlan] = useState('Claude Max 20x');
+  const [subCurrency, setSubCurrency] = useState('USD');
   const [subMonthlyUsd, setSubMonthlyUsd] = useState('200');
+  const [subActivatedDate, setSubActivatedDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -229,6 +231,12 @@ export const SubscriptionsScreen: React.FC = () => {
       setFormError('Monthly fee must be a non-negative number.');
       return;
     }
+    const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(subActivatedDate.trim());
+    if (!dm) {
+      setFormError('Activation date must use YYYY-MM-DD (UTC) format.');
+      return;
+    }
+    const activatedAtMs = Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]));
     setSaving(true);
     const id = `sub-${subName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36).slice(-4)}`;
     const feeMicros = Math.round(feeVal * 1_000_000);
@@ -240,11 +248,12 @@ export const SubscriptionsScreen: React.FC = () => {
           provider_id: subProvider,
           plan_name: subPlan.trim() || 'Custom Plan',
           billing_mode: 'fixed_recurring',
-          currency: 'USD',
+          currency: subCurrency,
           monthly_fee_micros: feeMicros,
           overage_micros: 0,
           billing_frequency: 'monthly',
-          billing_anchor_day: 1,
+          billing_anchor_day: Number(dm[3]),
+          activated_at_ms: activatedAtMs,
           cost_provenance: 'configured_recurring',
           allocation_method: 'api_equivalent',
           labels: {},
@@ -261,8 +270,8 @@ export const SubscriptionsScreen: React.FC = () => {
           monthlyFeeMicros: feeMicros,
           overageMicros: 0,
           billingFrequency: 'monthly',
-          billingAnchorDay: 1,
-          activatedAtMs: Date.now() - 30 * 86400_000,
+          billingAnchorDay: Number(dm[3]),
+          activatedAtMs,
           renewsAtMs: Date.now() + 15 * 86400_000,
           cancelledAtMs: null,
           costProvenance: 'configured_recurring',
@@ -409,7 +418,18 @@ export const SubscriptionsScreen: React.FC = () => {
               ]}
             />
             <TextInput label="Plan" value={subPlan} onUpdate={setSubPlan} />
-            <TextInput label="Monthly Fee (USD)" type="number" value={subMonthlyUsd} onUpdate={setSubMonthlyUsd} />
+            <Select
+              label="Billing Currency"
+              value={[subCurrency]}
+              onUpdate={(v) => setSubCurrency(v[0] ?? 'USD')}
+              options={[
+                { value: 'USD', content: 'USD ($)' },
+                { value: 'EUR', content: 'EUR (€)' },
+                { value: 'GBP', content: 'GBP (£)' },
+              ]}
+            />
+            <TextInput label={`Monthly Fee (${subCurrency})`} type="number" value={subMonthlyUsd} onUpdate={setSubMonthlyUsd} />
+            <TextInput label="Activation Date (UTC YYYY-MM-DD)" value={subActivatedDate} onUpdate={setSubActivatedDate} />
           </Flex>
         </Dialog.Body>
         <Dialog.Footer
@@ -453,6 +473,12 @@ export const SubscriptionDetailScreen: React.FC = () => {
   const [chargeNotes, setChargeNotes] = useState('');
   const [chargeError, setChargeError] = useState<string | null>(null);
   const [chargeNotice, setChargeNotice] = useState<string | null>(null);
+  const [confirmInvoiceOpen, setConfirmInvoiceOpen] = useState(false);
+  const [confirmInvoiceMonth, setConfirmInvoiceMonth] = useState(() => {
+    const d = new Date();
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  });
+  const [confirmInvoiceTotalUsd, setConfirmInvoiceTotalUsd] = useState('200.00');
 
   useEffect(() => {
     if (dataMode !== 'live' || !liveSub) {
@@ -490,20 +516,18 @@ export const SubscriptionDetailScreen: React.FC = () => {
     const mo = Number(m[2]) - 1;
     const pStart = Date.UTC(yr, mo, 1);
     const pEnd = Date.UTC(yr, mo + 1, 1);
-    const bpId = `bp-${liveSub.id}-${m[1]}-${m[2]}`;
     try {
-      await analyticsClient.upsertBillingPeriod({
-        id: bpId,
-        subscription_id: liveSub.id,
+      // P0.3 fix: Idempotent create-or-get NEVER overwrites existing base_fee_micros or confirmed_total_micros!
+      const bp = await analyticsClient.createBillingPeriod(liveSub.id, {
         period_start_ms: pStart,
         period_end_ms: pEnd,
-        status: 'closed',
+        status: 'open',
         currency: liveSub.currency ?? 'USD',
-        base_fee_micros: Math.round(amt * 1_000_000),
+        base_fee_micros: liveSub.prorated_fee_micros,
         overage_micros: 0,
         confirmed_total_micros: null,
       });
-      await analyticsClient.addSubscriptionCharge(bpId, {
+      await analyticsClient.addSubscriptionCharge(bp.id, {
         charge_type: chargeType,
         provenance: 'confirmed',
         currency: liveSub.currency ?? 'USD',
@@ -514,10 +538,44 @@ export const SubscriptionDetailScreen: React.FC = () => {
       const updated = await analyticsClient.listBillingPeriods(liveSub.id);
       setBillingPeriods(updated.billing_periods ?? []);
       await refreshLive();
-      setChargeNotice(`Recorded confirmed ${chargeType} (${chargeAmountUsd} ${liveSub.currency ?? 'USD'}) for ${chargeMonth}.`);
+      setChargeNotice(`Appended confirmed ${chargeType} (${chargeAmountUsd} ${liveSub.currency ?? 'USD'}) to ${chargeMonth} without overwriting prior charges.`);
       setChargeDialogOpen(false);
     } catch (err) {
       setChargeError(err instanceof Error ? err.message : 'Failed to record confirmed charge');
+    }
+  };
+
+  const handleConfirmInvoiceTotal = async () => {
+    if (!liveSub) return;
+    setChargeError(null);
+    const amt = Number(confirmInvoiceTotalUsd);
+    const m = /^(\d{4})-(\d{2})$/.exec(confirmInvoiceMonth.trim());
+    if (!m || !Number.isFinite(amt) || amt < 0) {
+      setChargeError('Provide valid YYYY-MM billing month and non-negative confirmed invoice total.');
+      return;
+    }
+    const yr = Number(m[1]);
+    const mo = Number(m[2]) - 1;
+    const pStart = Date.UTC(yr, mo, 1);
+    const pEnd = Date.UTC(yr, mo + 1, 1);
+    try {
+      const bp = await analyticsClient.createBillingPeriod(liveSub.id, {
+        period_start_ms: pStart,
+        period_end_ms: pEnd,
+        status: 'open',
+        currency: liveSub.currency ?? 'USD',
+        base_fee_micros: Math.round(amt * 1_000_000),
+        overage_micros: 0,
+        confirmed_total_micros: null,
+      });
+      await analyticsClient.confirmBillingPeriod(bp.id, Math.round(amt * 1_000_000), 'reconciled');
+      const updated = await analyticsClient.listBillingPeriods(liveSub.id);
+      setBillingPeriods(updated.billing_periods ?? []);
+      await refreshLive();
+      setChargeNotice(`Reconciled invoice total for ${confirmInvoiceMonth} at ${confirmInvoiceTotalUsd} ${liveSub.currency ?? 'USD'}.`);
+      setConfirmInvoiceOpen(false);
+    } catch (err) {
+      setChargeError(err instanceof Error ? err.message : 'Failed to confirm invoice total');
     }
   };
 
@@ -552,10 +610,15 @@ export const SubscriptionDetailScreen: React.FC = () => {
             <Text variant="header-2">{liveSub.name}</Text>
             <Label theme={liveSub.underutilized ? 'warning' : 'success'} size="s">{liveSub.plan_name}</Label>
           </Flex>
-          <Button view="outlined" size="m" onClick={() => setChargeDialogOpen(true)}>
-            <Icon data={Plus} size={14} />
-            Record Confirmed Charge
-          </Button>
+          <Flex gap="spacing-2">
+            <Button view="outlined" size="m" onClick={() => setConfirmInvoiceOpen(true)}>
+              Confirm Invoice Total
+            </Button>
+            <Button view="action" size="m" onClick={() => setChargeDialogOpen(true)}>
+              <Icon data={Plus} size={14} />
+              Append Charge / Adjustment
+            </Button>
+          </Flex>
         </Flex>
 
         {chargeNotice && <Alert theme="success" title={chargeNotice} />}
@@ -662,6 +725,23 @@ export const SubscriptionDetailScreen: React.FC = () => {
             ]}
           />
         </div>
+
+        <Dialog open={confirmInvoiceOpen} onOpenChange={(open) => !open && setConfirmInvoiceOpen(false)}>
+          <Dialog.Header caption={`Confirm Invoice Total — ${liveSub.name}`} />
+          <Dialog.Body>
+            <Flex direction="column" gap="spacing-3" style={{ minWidth: 340 }}>
+              {chargeError && <Alert theme="danger" title={chargeError} />}
+              <TextInput label="Billing Month (UTC YYYY-MM)" value={confirmInvoiceMonth} onUpdate={setConfirmInvoiceMonth} />
+              <TextInput label={`Confirmed Invoice Total (${liveSub.currency ?? 'USD'})`} type="number" value={confirmInvoiceTotalUsd} onUpdate={setConfirmInvoiceTotalUsd} />
+            </Flex>
+          </Dialog.Body>
+          <Dialog.Footer
+            onClickButtonCancel={() => setConfirmInvoiceOpen(false)}
+            onClickButtonApply={() => void handleConfirmInvoiceTotal()}
+            textButtonCancel="Cancel"
+            textButtonApply="Confirm & Reconcile"
+          />
+        </Dialog>
 
         <Dialog open={chargeDialogOpen} onOpenChange={(open) => !open && setChargeDialogOpen(false)}>
           <Dialog.Header caption={`Record Confirmed Billing Charge — ${liveSub.name}`} />

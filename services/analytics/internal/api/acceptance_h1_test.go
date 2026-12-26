@@ -36,10 +36,12 @@ type summaryResponse struct {
 		NetSavingsMicros          int64   `json:"net_savings_micros"`
 		P50LatencyMs              int64   `json:"p50_latency_ms"`
 		P95LatencyMs              int64   `json:"p95_latency_ms"`
-		CollectionCompletenessPct float64 `json:"collection_completeness_pct"`
-		FinancialReportingStatus  string  `json:"financial_reporting_status"`
-		MixedCurrencies           bool    `json:"mixed_currencies"`
+		CollectionCompletenessPct *float64 `json:"collection_completeness_pct"`
+		FinancialReportingStatus  string   `json:"financial_reporting_status"`
+		Currency                  string   `json:"currency"`
+		MixedCurrencies           bool     `json:"mixed_currencies"`
 	} `json:"overview"`
+	CurrencyTotals map[string]map[string]int64 `json:"currency_totals"`
 	Reconciliation struct {
 		ActualSpendMicros       int64 `json:"actual_spend_micros"`
 		AllocatedMicros         int64 `json:"allocated_micros"`
@@ -405,8 +407,9 @@ func TestH1_OneMillionEventsCompleteSummaryNoTruncation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
-	// Latency histogram per hour: 4500 reqs at 400ms, 500 reqs at 2000ms -> P50=400ms, P95=2000ms
-	histBytes, _ := json.Marshal(map[int64]int64{400: 4500, 2000: 500})
+	// Latency histogram per hour using production LatencyBucketKey upper bounds:
+	// 4500 reqs in <=500ms bucket, 500 reqs in <=2000ms bucket -> P50=500ms, P95=2000ms
+	histBytes, _ := json.Marshal(map[int64]int64{engine.LatencyBucketKey(400): 4500, engine.LatencyBucketKey(2000): 500})
 	for h := int64(0); h < 200; h++ {
 		bucket := start + h*3600*1000
 		if _, err := stmt.Exec(bucket, string(histBytes)); err != nil {
@@ -433,8 +436,8 @@ func TestH1_OneMillionEventsCompleteSummaryNoTruncation(t *testing.T) {
 	if sum.Overview.APIEquivMicros != 6_600_000_000 {
 		t.Fatalf("expected $6,600.00 (6,600,000,000 micros), got %d", sum.Overview.APIEquivMicros)
 	}
-	if sum.Overview.P50LatencyMs != 400 || sum.Overview.P95LatencyMs != 2000 {
-		t.Fatalf("expected histogram P50=400ms P95=2000ms across 1M events, got P50=%d P95=%d", sum.Overview.P50LatencyMs, sum.Overview.P95LatencyMs)
+	if sum.Overview.P50LatencyMs != 500 || sum.Overview.P95LatencyMs != 2000 {
+		t.Fatalf("expected histogram P50=500ms P95=2000ms across 1M events, got P50=%d P95=%d", sum.Overview.P50LatencyMs, sum.Overview.P95LatencyMs)
 	}
 	if len(sum.Providers) != 1 || sum.Providers[0].P95LatencyMs != 2000 {
 		t.Fatalf("expected true provider histogram P95=2000ms, got %+v", sum.Providers)
@@ -501,8 +504,8 @@ func TestH1_CollectionGapsHeaderQuotasAndGlobalRequestFilters(t *testing.T) {
 	if sum.Overview.FinancialReportingStatus != "incomplete" {
 		t.Fatalf("expected financial_reporting_status=incomplete when 20 events dropped, got %q", sum.Overview.FinancialReportingStatus)
 	}
-	if sum.Overview.CollectionCompletenessPct != 98.0 {
-		t.Fatalf("expected collection_completeness_pct=98.0, got %.2f", sum.Overview.CollectionCompletenessPct)
+	if sum.Overview.CollectionCompletenessPct == nil || *sum.Overview.CollectionCompletenessPct != 98.0 {
+		t.Fatalf("expected collection_completeness_pct=98.0, got %v", sum.Overview.CollectionCompletenessPct)
 	}
 	if len(sum.Subscriptions) != 1 || len(sum.Subscriptions[0].QuotaSnapshots) == 0 {
 		t.Fatalf("expected provider_reported quota snapshot captured from response headers, got %+v", sum.Subscriptions)

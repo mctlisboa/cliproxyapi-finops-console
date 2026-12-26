@@ -1,4 +1,5 @@
 import type {
+  AccountLinkPreviewResponse,
   AnalyticsHealthResponse,
   BillingPeriodDTO,
   ClientIdentityDTO,
@@ -92,8 +93,31 @@ export class AnalyticsClient {
     return this.req('GET', `/api/v1/subscriptions/${encodeURIComponent(subscriptionId)}/billing-periods`);
   }
 
+  /** Idempotent create-or-get billing period (never overwrites existing confirmed_total_micros). */
+  public createBillingPeriod(
+    subscriptionId: string,
+    bp: Omit<BillingPeriodDTO, 'id' | 'subscription_id'> & { id?: string }
+  ): Promise<BillingPeriodDTO> {
+    return this.req('POST', `/api/v1/subscriptions/${encodeURIComponent(subscriptionId)}/billing-periods`, bp);
+  }
+
   public upsertBillingPeriod(bp: BillingPeriodDTO): Promise<BillingPeriodDTO> {
     return this.req('PUT', `/api/v1/billing-periods/${encodeURIComponent(bp.id)}`, bp);
+  }
+
+  public listBillingPeriodCharges(billingPeriodId: string): Promise<{ charges: SubscriptionChargeDTO[] }> {
+    return this.req('GET', `/api/v1/billing-periods/${encodeURIComponent(billingPeriodId)}/charges`);
+  }
+
+  public confirmBillingPeriod(
+    billingPeriodId: string,
+    confirmedTotalMicros: number,
+    status: 'closed' | 'reconciled' = 'reconciled'
+  ): Promise<{ id: string; confirmed_total_micros: number; status: string }> {
+    return this.req('POST', `/api/v1/billing-periods/${encodeURIComponent(billingPeriodId)}/confirm`, {
+      confirmed_total_micros: confirmedTotalMicros,
+      status,
+    });
   }
 
   public addSubscriptionCharge(
@@ -115,10 +139,27 @@ export class AnalyticsClient {
     return this.req('PUT', `/api/v1/upstream-accounts/${encodeURIComponent(account.id)}`, account);
   }
 
+  public previewAccountSubscriptionLink(
+    accountId: string,
+    payload: {
+      subscription_id: string;
+      effective_mode?: 'now' | 'first_activity' | 'subscription_activation' | 'custom';
+      effective_from_ms?: number;
+      backfill_unlinked?: boolean;
+    }
+  ): Promise<AccountLinkPreviewResponse> {
+    return this.req(
+      'POST',
+      `/api/v1/upstream-accounts/${encodeURIComponent(accountId)}/subscription-link/preview`,
+      payload
+    );
+  }
+
   public linkAccountSubscription(
     accountId: string,
     payload: {
       subscription_id: string;
+      effective_mode?: 'now' | 'first_activity' | 'subscription_activation' | 'custom';
       effective_from_ms?: number;
       backfill_unlinked?: boolean;
     }

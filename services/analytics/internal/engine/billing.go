@@ -163,57 +163,40 @@ func prorateExactBig(amountMicros, overlapMs, cycleMs int64) int64 {
 
 type billingInterval struct{ start, end int64 }
 
-// ComputeSubscriptionExpenditure calculates exact calendar-accurate expenditure over [windowStartMs, windowEndMs]
-// honoring:
-//   1. Confirmed billing_periods & subscription_charges (never double-counted with recurring estimates)
-//   2. Exact UTC calendar billing cycles (28/29-day Feb, 30-day Apr, 31-day Jan — NEVER fixed 30d approximation!)
-//   3. Subscription activated_at and cancelled_at lifecycle bounds (0 accrual after cancellation!)
-func ComputeSubscriptionExpenditure(
+// BillingPeriodSlice represents one individual billing period clipped to [windowStartMs, windowEndMs).
+// Allocating costs independently per BillingPeriodSlice guarantees temporal consistency:
+// summary(Jan) + summary(Feb) == summary(Jan..Feb) for every subscription, harness, and project.
+type BillingPeriodSlice struct {
+	PeriodStartMs             int64 // Intersection start with reporting window
+	PeriodEndMs               int64 // Intersection end with reporting window
+	FullPeriodStartMs         int64
+	FullPeriodEndMs           int64
+	Currency                  string
+	ConfirmedMicros           int64
+	ConfiguredRecurringMicros int64
+	EstimatedPaygMicros       int64
+	TotalActualMicros         int64
+}
+
+// ResolveSubscriptionPeriodSlices decomposes [windowStartMs, windowEndMs) into disjoint
+// per-billing-period slices for a subscription so Hamilton allocation never crosses billing periods.
+func ResolveSubscriptionPeriodSlices(
 	sub SubscriptionBillingSpec,
 	periods []BillingPeriodRecord,
 	windowStartMs, windowEndMs int64,
-) SubscriptionExpenditureBreakdown {
+) []BillingPeriodSlice {
 	cur := sub.Currency
 	if cur == "" {
 		cur = "USD"
 	}
-	res := SubscriptionExpenditureBreakdown{Currency: cur}
 	if windowEndMs <= windowStartMs {
-		return res
-	}
-	if sub.BillingMode == "payg_metered" {
-		// Sum any confirmed PAYG invoice periods overlapping the window
-		for _, p := range periods {
-			ovStart := max64(p.PeriodStart, windowStartMs)
-			ovEnd := min64(p.PeriodEnd, windowEndMs)
-			if ovEnd <= ovStart {
-				continue
-			}
-			var total int64
-			if p.ConfirmedTotalMicros != nil {
-				total = *p.ConfirmedTotalMicros
-			} else if p.ConfirmedChargesSum != 0 {
-				total = p.ConfirmedChargesSum
-			}
-			res.ConfirmedMicros += prorateExactBig(total, ovEnd-ovStart, p.PeriodEnd-p.PeriodStart)
-		}
-		res.TotalActualMicros = res.ConfirmedMicros
-		return res
+		return nil
 	}
 
-	// Effective active window for recurring subscription (respecting activation and cancellation!)
-	effStart := windowStartMs
-	if sub.ActivatedAtMs > 0 && sub.ActivatedAtMs > effStart {
-		effStart = sub.ActivatedAtMs
-	}
-	effEnd := windowEndMs
-	if sub.CancelledAtMs != nil && *sub.CancelledAtMs < effEnd {
-		effEnd = *sub.CancelledAtMs
-	}
-
-	// Track intervals already covered by explicit persisted billing_periods so we never double count
+	var slices []BillingPeriodSlice
 	var covered []billingInterval
 
+	// 1. Explicit persisted billing_periods overlapping the window
 	for _, p := range periods {
 		ovStart := max64(p.PeriodStart, windowStartMs)
 		ovEnd := min64(p.PeriodEnd, windowEndMs)
@@ -226,18 +209,37 @@ func ComputeSubscriptionExpenditure(
 		}
 		covered = append(covered, billingInterval{start: ovStart, end: ovEnd})
 
+		sl := BillingPeriodSlice{
+			PeriodStartMs:     ovStart,
+			PeriodEndMs:       ovEnd,
+			FullPeriodStartMs: p.PeriodStart,
+			FullPeriodEndMs:   p.PeriodEnd,
+			Currency:          cur,
+		}
 		if p.ConfirmedTotalMicros != nil {
-			res.ConfirmedMicros += prorateExactBig(*p.ConfirmedTotalMicros, ovEnd-ovStart, cycleMs)
+			sl.ConfirmedMicros = prorateExactBig(*p.ConfirmedTotalMicros, ovEnd-ovStart, cycleMs)
 		} else if p.ConfirmedChargesSum != 0 {
-			res.ConfirmedMicros += prorateExactBig(p.ConfirmedChargesSum, ovEnd-ovStart, cycleMs)
-		} else {
-			res.ConfiguredRecurringMicros += prorateExactBig(p.BaseFeeMicros+p.OverageMicros, ovEnd-ovStart, cycleMs)
+			sl.ConfirmedMicros = prorateExactBig(p.ConfirmedChargesSum, ovEnd-ovStart, cycleMs)
+		} else if sub.BillingMode != "payg_metered" {
+			sl.ConfiguredRecurringMicros = prorateExactBig(p.BaseFeeMicros+p.OverageMicros, ovEnd-ovStart, cycleMs)
+		}
+		sl.TotalActualMicros = sl.ConfirmedMicros + sl.ConfiguredRecurringMicros
+		slices = append(slices, sl)
+	}
+
+	// 2. Uncovered portions of the subscription's active window decomposed by exact calendar cycles
+	effStart := windowStartMs
+	effEnd := windowEndMs
+	if sub.BillingMode != "payg_metered" {
+		if sub.ActivatedAtMs > 0 && sub.ActivatedAtMs > effStart {
+			effStart = sub.ActivatedAtMs
+		}
+		if sub.CancelledAtMs != nil && *sub.CancelledAtMs < effEnd {
+			effEnd = *sub.CancelledAtMs
 		}
 	}
 
-	// For any portion of [effStart, effEnd] NOT covered by an explicit billing_period record,
-	// accrue exact calendar billing cycles from the subscription's recurring_micros!
-	if effEnd > effStart && sub.RecurringMicros > 0 {
+	if effEnd > effStart {
 		cursor := time.UnixMilli(effStart).UTC()
 		endTime := time.UnixMilli(effEnd).UTC()
 		for cursor.Before(endTime) {
@@ -250,16 +252,81 @@ func ComputeSubscriptionExpenditure(
 			ovStart := max64(cStartMs, effStart)
 			ovEnd := min64(cEndMs, effEnd)
 			if ovEnd > ovStart {
-				uncoveredMs := subtractCoveredMs(ovStart, ovEnd, covered)
-				if uncoveredMs > 0 {
-					res.ConfiguredRecurringMicros += prorateExactBig(sub.RecurringMicros, uncoveredMs, cEndMs-cStartMs)
+				uncovered := subtractCoveredIntervals(ovStart, ovEnd, covered)
+				for _, seg := range uncovered {
+					var cfgMicros int64
+					if sub.BillingMode != "payg_metered" && sub.RecurringMicros > 0 {
+						cfgMicros = prorateExactBig(sub.RecurringMicros, seg.end-seg.start, cEndMs-cStartMs)
+					}
+					slices = append(slices, BillingPeriodSlice{
+						PeriodStartMs:             seg.start,
+						PeriodEndMs:               seg.end,
+						FullPeriodStartMs:         cStartMs,
+						FullPeriodEndMs:           cEndMs,
+						Currency:                  cur,
+						ConfiguredRecurringMicros: cfgMicros,
+						TotalActualMicros:         cfgMicros,
+					})
 				}
 			}
 			cursor = cEnd
 		}
 	}
 
-	res.TotalActualMicros = res.ConfirmedMicros + res.ConfiguredRecurringMicros + res.MeteredPaygMicros
+	sort.Slice(slices, func(i, j int) bool { return slices[i].PeriodStartMs < slices[j].PeriodStartMs })
+	return slices
+}
+
+func subtractCoveredIntervals(start, end int64, covered []billingInterval) []billingInterval {
+	if end <= start {
+		return nil
+	}
+	var segs []billingInterval
+	for _, c := range covered {
+		s := max64(c.start, start)
+		e := min64(c.end, end)
+		if e > s {
+			segs = append(segs, billingInterval{start: s, end: e})
+		}
+	}
+	if len(segs) == 0 {
+		return []billingInterval{{start: start, end: end}}
+	}
+	sort.Slice(segs, func(i, j int) bool { return segs[i].start < segs[j].start })
+	var out []billingInterval
+	cursor := start
+	for _, seg := range segs {
+		if seg.start > cursor {
+			out = append(out, billingInterval{start: cursor, end: seg.start})
+		}
+		if seg.end > cursor {
+			cursor = seg.end
+		}
+	}
+	if cursor < end {
+		out = append(out, billingInterval{start: cursor, end: end})
+	}
+	return out
+}
+
+// ComputeSubscriptionExpenditure calculates exact calendar-accurate expenditure over [windowStartMs, windowEndMs]
+// by summing ResolveSubscriptionPeriodSlices so period-level and window-level totals are always identical.
+func ComputeSubscriptionExpenditure(
+	sub SubscriptionBillingSpec,
+	periods []BillingPeriodRecord,
+	windowStartMs, windowEndMs int64,
+) SubscriptionExpenditureBreakdown {
+	cur := sub.Currency
+	if cur == "" {
+		cur = "USD"
+	}
+	res := SubscriptionExpenditureBreakdown{Currency: cur}
+	for _, sl := range ResolveSubscriptionPeriodSlices(sub, periods, windowStartMs, windowEndMs) {
+		res.ConfirmedMicros += sl.ConfirmedMicros
+		res.ConfiguredRecurringMicros += sl.ConfiguredRecurringMicros
+		res.MeteredPaygMicros += sl.EstimatedPaygMicros
+		res.TotalActualMicros += sl.TotalActualMicros
+	}
 	return res
 }
 

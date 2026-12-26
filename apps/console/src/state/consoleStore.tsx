@@ -10,6 +10,7 @@ import type {
   ManagementCapabilities,
   PricingScheduleDTO,
   QuotaSnapshotDTO,
+  RollupBackfillStatus,
   SubscriptionDTO,
   UpstreamAccountDTO,
 } from '@cliproxy-finops/analytics-contracts';
@@ -74,6 +75,7 @@ export interface LiveSummaryPayload {
     truncated: boolean;
   };
   overview: {
+    currency?: string;
     total_requests: number;
     successful_requests: number;
     failed_requests: number;
@@ -87,6 +89,7 @@ export interface LiveSummaryPayload {
     reasoning_tokens: number;
     confirmed_spend_micros?: number;
     configured_recurring_micros?: number;
+    estimated_payg_micros?: number;
     metered_payg_micros?: number;
     actual_spend_micros: number;
     api_equiv_micros: number;
@@ -95,16 +98,18 @@ export interface LiveSummaryPayload {
     p95_latency_ms: number;
     pricing_coverage_pct: number;
     attribution_coverage_pct: number;
-    collection_completeness_pct?: number;
+    collection_completeness_pct?: number | null;
     financial_reporting_status?: FinancialReportingStatus;
     mixed_currencies?: boolean;
   };
+  rollup_backfill?: RollupBackfillStatus;
   currency_totals?: Record<
     string,
     {
       actual_spend_micros?: number;
       confirmed_spend_micros?: number;
       configured_recurring_micros?: number;
+      estimated_payg_micros?: number;
       api_equiv_micros?: number;
     }
   >;

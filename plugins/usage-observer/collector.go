@@ -119,6 +119,8 @@ type Collector struct {
 	started    bool
 
 	accepted      atomic.Int64
+	persisted     atomic.Int64
+	rejected      atomic.Int64
 	dropped       atomic.Int64
 	sent          atomic.Int64
 	callbackCount atomic.Int64
@@ -230,22 +232,25 @@ func (c *Collector) HealthSnapshot() map[string]any {
 
 	accepted := c.accepted.Load()
 	sent := c.sent.Load()
+	persisted := c.persisted.Load()
+	rejected := c.rejected.Load()
 	dropped := c.dropped.Load()
 	received := accepted + dropped
 	pending := int64(qLen)
-	if accepted > sent {
-		if diff := accepted - sent; diff > pending {
+	if accepted > persisted+rejected {
+		if diff := accepted - (persisted + rejected); diff > pending {
 			pending = diff
 		}
 	}
 	completenessPct := 100.0
-	if received > 0 {
-		completenessPct = float64(int64(float64(accepted)*1000000.0/float64(received))) / 10000.0
+	denom := persisted + dropped + rejected + pending
+	if denom > 0 {
+		completenessPct = float64(int64(float64(persisted)*1000000.0/float64(denom))) / 10000.0
 	}
 	finStatus := "complete"
-	if dropped > 0 {
+	if dropped > 0 || rejected > 0 {
 		finStatus = "incomplete"
-	} else if status != "healthy" {
+	} else if status != "healthy" || pending > 0 {
 		finStatus = "degraded"
 	}
 
@@ -261,6 +266,8 @@ func (c *Collector) HealthSnapshot() map[string]any {
 		"max_spool_bytes":            int64(cfg.MaxSpoolMB) * 1024 * 1024,
 		"events_received":            received,
 		"events_accepted":            accepted,
+		"events_persisted":           persisted,
+		"events_rejected":            rejected,
 		"events_sent":                sent,
 		"events_pending":             pending,
 		"events_dropped":             dropped,
@@ -390,9 +397,20 @@ func (c *Collector) sendBatchWithTimeout(events []NormalizedEvent, timeout time.
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("analytics ingest HTTP %d", resp.StatusCode)
+	}
+	var ack struct {
+		Accepted     int64 `json:"accepted"`
+		Deduplicated int64 `json:"deduplicated"`
+		Rejected     int64 `json:"rejected"`
+	}
+	if json.Unmarshal(respBytes, &ack) == nil && (ack.Accepted > 0 || ack.Deduplicated > 0 || ack.Rejected > 0) {
+		c.persisted.Add(ack.Accepted + ack.Deduplicated)
+		c.rejected.Add(ack.Rejected)
+	} else {
+		c.persisted.Add(int64(len(events)))
 	}
 	return nil
 }
@@ -413,7 +431,11 @@ func (c *Collector) sendHeartbeat() {
 		"status":                     snap["status"],
 		"buffer_depth":               snap["buffer_depth"],
 		"spool_bytes":                snap["spool_bytes"],
+		"events_received":            snap["events_received"],
 		"events_accepted":            snap["events_accepted"],
+		"events_persisted":           snap["events_persisted"],
+		"events_rejected":            snap["events_rejected"],
+		"events_pending":             snap["events_pending"],
 		"events_dropped":             snap["events_dropped"],
 		"completeness_pct":           snap["completeness_pct"],
 		"financial_reporting_status": snap["financial_reporting_status"],

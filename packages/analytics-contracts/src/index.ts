@@ -101,7 +101,24 @@ export interface IngestUsageBatchResponse {
   rejected: number;
 }
 
-export type FinancialReportingStatus = 'complete' | 'incomplete' | 'degraded';
+export type FinancialReportingStatus =
+  | 'complete'
+  | 'incomplete'
+  | 'degraded'
+  | 'stale'
+  | 'unknown'
+  | 'migrating';
+
+export interface RollupBackfillStatus {
+  status: 'pending' | 'in_progress' | 'complete' | 'failed';
+  last_event_id: number;
+  total_raw_events: number;
+  processed_events: number;
+  min_raw_bucket_ms?: number | null;
+  started_at_ms?: number | null;
+  completed_at_ms?: number | null;
+  last_error?: string;
+}
 
 export interface CollectorHeartbeatRequest {
   proxy_instance_id: string;
@@ -110,7 +127,11 @@ export interface CollectorHeartbeatRequest {
   status: 'healthy' | 'degraded' | 'spooling' | 'error';
   buffer_depth: number;
   spool_bytes: number;
+  events_received?: number;
   events_accepted: number;
+  events_persisted?: number;
+  events_rejected?: number;
+  events_pending?: number;
   events_dropped: number;
   avg_callback_us?: number;
   last_error?: string;
@@ -125,8 +146,9 @@ export interface AnalyticsHealthResponse {
   db_size_bytes: number;
   total_events: number;
   last_ingested_at_ms: number | null;
-  collection_completeness_pct: number;
+  collection_completeness_pct: number | null;
   financial_reporting_status: FinancialReportingStatus;
+  rollup_backfill?: RollupBackfillStatus;
   collectors: Array<{
     proxy_instance_id: string;
     collector_kind: CollectionSource;
@@ -134,12 +156,28 @@ export interface AnalyticsHealthResponse {
     reported_at_ms: number;
     buffer_depth: number;
     spool_bytes: number;
+    events_received?: number;
     events_accepted: number;
+    events_persisted?: number;
+    events_rejected?: number;
+    events_pending?: number;
     events_dropped: number;
-    completeness_pct: number;
+    completeness_pct: number | null;
     financial_reporting_status: FinancialReportingStatus;
     last_error?: string;
   }>;
+}
+
+export interface AccountLinkPreviewResponse {
+  upstream_account_id: string;
+  subscription_id: string;
+  effective_from_ms: number;
+  affected_requests: number;
+  affected_tokens: number;
+  affected_api_equiv_micros: number;
+  earliest_event_ms: number | null;
+  latest_event_ms: number | null;
+  overlap_conflict: string;
 }
 
 export interface UpstreamAccountDTO {
@@ -172,7 +210,7 @@ export interface BillingPeriodDTO {
 export interface SubscriptionChargeDTO {
   id?: string;
   billing_period_id: string;
-  charge_type: 'base_fee' | 'overage' | 'credit' | 'tax' | 'payg_invoice';
+  charge_type: 'base_fee' | 'overage' | 'credit' | 'tax' | 'payg_invoice' | 'reversal';
   provenance: 'confirmed' | 'configured_estimate';
   currency: string;
   amount_micros: number;

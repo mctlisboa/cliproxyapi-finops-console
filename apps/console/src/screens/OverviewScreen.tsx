@@ -50,17 +50,22 @@ export const OverviewScreen: React.FC = () => {
         actualSpendMicros: ov.actual_spend_micros,
         confirmedSpendMicros: ov.confirmed_spend_micros ?? 0,
         configuredRecurringMicros: ov.configured_recurring_micros ?? 0,
-        meteredPaygMicros: ov.metered_payg_micros ?? 0,
+        meteredPaygMicros: ov.estimated_payg_micros ?? ov.metered_payg_micros ?? 0,
         apiEquivMicros: ov.api_equiv_micros,
         netSavingsMicros: ov.net_savings_micros,
         avgLatencyMs: ov.p50_latency_ms,
         p95LatencyMs: ov.p95_latency_ms,
         pricingCoveragePct: ov.pricing_coverage_pct,
         attributionCoveragePct: ov.attribution_coverage_pct,
-        completenessPct: ov.collection_completeness_pct ?? liveHealth?.collection_completeness_pct ?? 100,
+        completenessPct:
+          ov.collection_completeness_pct !== undefined
+            ? ov.collection_completeness_pct
+            : liveHealth?.collection_completeness_pct ?? null,
         financialReportingStatus:
-          ov.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? 'complete',
+          ov.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? 'unknown',
+        currency: ov.currency ?? 'USD',
         mixedCurrencies: Boolean(ov.mixed_currencies),
+        currencyTotals: liveSummary.currency_totals ?? {},
         reconciled: liveSummary.reconciliation.reconciled,
         residualMicros: liveSummary.reconciliation.residual_micros,
         underutilizedSubs: liveSummary.subscriptions.filter((s) => s.underutilized),
@@ -85,9 +90,11 @@ export const OverviewScreen: React.FC = () => {
       p95LatencyMs: ov.p95LatencyMs,
       pricingCoveragePct: ov.pricingCoveragePct,
       attributionCoveragePct: ov.attributionCoveragePct,
-      completenessPct: 100,
+      completenessPct: 100 as number | null,
       financialReportingStatus: 'complete' as const,
+      currency: 'USD',
       mixedCurrencies: false,
+      currencyTotals: {} as Record<string, { actual_spend_micros?: number; api_equiv_micros?: number }>,
       reconciled: syntheticSnapshot.reconciliation.reconciled,
       residualMicros: syntheticSnapshot.reconciliation.residualMicros,
       underutilizedSubs: syntheticSnapshot.subscriptions
@@ -290,8 +297,23 @@ export const OverviewScreen: React.FC = () => {
       {metrics.financialReportingStatus === 'incomplete' && (
         <Alert
           theme="danger"
-          title={`Financial Reporting Status: INCOMPLETE (${metrics.completenessPct.toFixed(2)}% collection completeness)`}
-          message="One or more telemetry collectors dropped events during buffer saturation or spool overflow. Reported spend allocations reflect only captured traffic."
+          title={`Financial Reporting Status: INCOMPLETE (${metrics.completenessPct == null ? 'unknown' : `${metrics.completenessPct.toFixed(2)}%`} persisted completeness)`}
+          message="One or more telemetry collectors dropped or rejected events. Reported spend allocations reflect only captured traffic."
+          actions={<Alert.Action onClick={() => setRoute('plugins')}>Inspect Collector Health</Alert.Action>}
+        />
+      )}
+
+      {(metrics.financialReportingStatus === 'unknown' || metrics.financialReportingStatus === 'stale' || metrics.financialReportingStatus === 'migrating') && (
+        <Alert
+          theme="warning"
+          title={`Collection Telemetry Status: ${metrics.financialReportingStatus.toUpperCase()}`}
+          message={
+            metrics.financialReportingStatus === 'migrating'
+              ? 'Historical hourly rollup backfill is in progress. Totals will reconcile once migration completes.'
+              : metrics.financialReportingStatus === 'stale'
+              ? 'No collector heartbeat received in the last 2 minutes. Verify the Usage Observer plugin or queue collector is running.'
+              : 'No telemetry collector heartbeat has been recorded yet. Completeness cannot be verified until a collector connects.'
+          }
           actions={<Alert.Action onClick={() => setRoute('plugins')}>Inspect Collector Health</Alert.Action>}
         />
       )}
@@ -299,8 +321,10 @@ export const OverviewScreen: React.FC = () => {
       {metrics.mixedCurrencies && (
         <Alert
           theme="warning"
-          title="Multiple Billing Currencies Active"
-          message="Your active subscriptions use different currencies. Review per-currency totals before comparing consolidated USD figures."
+          title="Multiple Billing Currencies Active — Consolidated USD Sum Disabled"
+          message={`Active subscriptions span multiple currencies: ${Object.entries(metrics.currencyTotals)
+            .map(([cur, vals]) => `${cur} ${((vals.actual_spend_micros ?? 0) / 1_000_000).toFixed(2)}`)
+            .join(' · ')}. Amounts are separated by currency without implicit FX conversion.`}
         />
       )}
 
@@ -360,14 +384,15 @@ export const OverviewScreen: React.FC = () => {
                   theme={
                     metrics.financialReportingStatus === 'incomplete'
                       ? 'danger'
-                      : metrics.financialReportingStatus === 'degraded'
-                      ? 'warning'
-                      : 'success'
+                      : metrics.financialReportingStatus === 'complete'
+                      ? 'success'
+                      : 'warning'
                   }
                   size="xs"
                   icon={<Icon data={metrics.financialReportingStatus === 'complete' ? CircleCheck : TriangleExclamation} size={12} />}
                 >
-                  {metrics.financialReportingStatus.toUpperCase()} · {metrics.completenessPct.toFixed(2)}%
+                  {metrics.financialReportingStatus.toUpperCase()}
+                  {metrics.completenessPct != null ? ` · ${metrics.completenessPct.toFixed(2)}%` : ''}
                 </Label>
               </Flex>
               <Text variant="caption-2" color="secondary">
@@ -496,12 +521,27 @@ export const OverviewScreen: React.FC = () => {
           <div className="cpa-hero-ledger">
             <div className="cpa-hero-cell">
               <Text variant="caption-2" color="secondary">ACTUAL EXPENDITURE</Text>
-              <Text variant="display-1" className="cpa-num">{formatMicrosUsd(metrics.actualSpendMicros)}</Text>
-              <Text variant="caption-2" color="secondary">
-                {dataMode === 'live'
-                  ? `Confirmed: ${formatMicrosUsd(metrics.confirmedSpendMicros)} · Recurring: ${formatMicrosUsd(metrics.configuredRecurringMicros)}`
-                  : 'Calendar billing ledger + metered PAYG'}
-              </Text>
+              {metrics.mixedCurrencies ? (
+                <Flex direction="column" gap="spacing-half">
+                  <Text variant="header-2" className="cpa-num">Mixed Currencies</Text>
+                  <Flex gap="spacing-1" wrap="wrap">
+                    {Object.entries(metrics.currencyTotals).map(([cur, vals]) => (
+                      <Label key={cur} theme="info" size="xs">
+                        {cur} {((vals.actual_spend_micros ?? 0) / 1_000_000).toFixed(2)}
+                      </Label>
+                    ))}
+                  </Flex>
+                </Flex>
+              ) : (
+                <>
+                  <Text variant="display-1" className="cpa-num">{formatMicrosUsd(metrics.actualSpendMicros)}</Text>
+                  <Text variant="caption-2" color="secondary">
+                    {dataMode === 'live'
+                      ? `Confirmed: ${formatMicrosUsd(metrics.confirmedSpendMicros)} · Recurring: ${formatMicrosUsd(metrics.configuredRecurringMicros)} · Est. PAYG: ${formatMicrosUsd(metrics.meteredPaygMicros)}`
+                      : 'Calendar billing ledger + metered PAYG'}
+                  </Text>
+                </>
+              )}
             </div>
             <div className="cpa-hero-cell">
               <Text variant="caption-2" color="secondary">API-EQUIVALENT VALUE</Text>
@@ -574,8 +614,23 @@ export const OverviewScreen: React.FC = () => {
                 {metrics.financialReportingStatus === 'incomplete' && (
         <Alert
           theme="danger"
-          title={`Financial Reporting Status: INCOMPLETE (${metrics.completenessPct.toFixed(2)}% collection completeness)`}
-          message="One or more telemetry collectors dropped events during buffer saturation or spool overflow. Reported spend allocations reflect only captured traffic."
+          title={`Financial Reporting Status: INCOMPLETE (${metrics.completenessPct == null ? 'unknown' : `${metrics.completenessPct.toFixed(2)}%`} persisted completeness)`}
+          message="One or more telemetry collectors dropped or rejected events. Reported spend allocations reflect only captured traffic."
+          actions={<Alert.Action onClick={() => setRoute('plugins')}>Inspect Collector Health</Alert.Action>}
+        />
+      )}
+
+      {(metrics.financialReportingStatus === 'unknown' || metrics.financialReportingStatus === 'stale' || metrics.financialReportingStatus === 'migrating') && (
+        <Alert
+          theme="warning"
+          title={`Collection Telemetry Status: ${metrics.financialReportingStatus.toUpperCase()}`}
+          message={
+            metrics.financialReportingStatus === 'migrating'
+              ? 'Historical hourly rollup backfill is in progress. Totals will reconcile once migration completes.'
+              : metrics.financialReportingStatus === 'stale'
+              ? 'No collector heartbeat received in the last 2 minutes. Verify the Usage Observer plugin or queue collector is running.'
+              : 'No telemetry collector heartbeat has been recorded yet. Completeness cannot be verified until a collector connects.'
+          }
           actions={<Alert.Action onClick={() => setRoute('plugins')}>Inspect Collector Health</Alert.Action>}
         />
       )}
@@ -583,8 +638,10 @@ export const OverviewScreen: React.FC = () => {
       {metrics.mixedCurrencies && (
         <Alert
           theme="warning"
-          title="Multiple Billing Currencies Active"
-          message="Your active subscriptions use different currencies. Review per-currency totals before comparing consolidated USD figures."
+          title="Multiple Billing Currencies Active — Consolidated USD Sum Disabled"
+          message={`Active subscriptions span multiple currencies: ${Object.entries(metrics.currencyTotals)
+            .map(([cur, vals]) => `${cur} ${((vals.actual_spend_micros ?? 0) / 1_000_000).toFixed(2)}`)
+            .join(' · ')}. Amounts are separated by currency without implicit FX conversion.`}
         />
       )}
 

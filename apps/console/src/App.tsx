@@ -71,9 +71,15 @@ const ConsoleShell: React.FC = () => {
     setDateRange,
     providerId,
     setProviderId,
+    subscriptionId,
+    setSubscriptionId,
+    harnessId,
+    setHarnessId,
     allocationMethod,
     setAllocationMethod,
     syntheticCatalog,
+    syntheticSubscriptions,
+    liveSubscriptions,
     liveSummary,
     liveStale,
     liveError,
@@ -208,6 +214,38 @@ const ConsoleShell: React.FC = () => {
                           content: pid,
                         }))
                       : syntheticCatalog.providers.map((p) => ({ value: p.id, content: p.displayName }))),
+                  ]}
+                />
+                <Select
+                  size="s"
+                  value={[subscriptionId]}
+                  onUpdate={(v) => setSubscriptionId(v[0] ?? 'all')}
+                  options={[
+                    { value: 'all', content: 'All Subscriptions' },
+                    ...(dataMode === 'live'
+                      ? liveSubscriptions.map((s) => ({ value: s.id, content: s.name }))
+                      : syntheticSubscriptions.map((s) => ({ value: s.id, content: s.name }))),
+                  ]}
+                />
+                <Select
+                  size="s"
+                  value={[harnessId]}
+                  onUpdate={(v) => setHarnessId(v[0] ?? 'all')}
+                  options={[
+                    { value: 'all', content: 'All Harnesses' },
+                    ...(dataMode === 'live' && liveSummary
+                      ? Array.from(
+                          new Set([
+                            'claude-code',
+                            'codex-cli',
+                            'opencode',
+                            'cursor',
+                            'gemini-cli',
+                            'custom-agent',
+                            ...liveSummary.harnesses.map((h) => h.harness_id),
+                          ])
+                        ).map((hid) => ({ value: hid, content: hid }))
+                      : syntheticCatalog.harnesses.map((h) => ({ value: h.id, content: h.displayName }))),
                   ]}
                 />
                 <Select

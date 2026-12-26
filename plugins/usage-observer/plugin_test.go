@@ -177,14 +177,25 @@ func TestCollectionCompletenessReportsIncompleteOnDrops(t *testing.T) {
 		})
 	}
 	snap := c.HealthSnapshot()
-	if snap["events_received"].(int64) != 80 || snap["events_accepted"].(int64) != 64 || snap["events_dropped"].(int64) != 16 {
-		t.Fatalf("unexpected drop counters: %+v", snap)
+	if snap["events_received"].(int64) != 80 || snap["events_accepted"].(int64) != 64 || snap["events_dropped"].(int64) != 16 || snap["events_pending"].(int64) != 64 {
+		t.Fatalf("unexpected drop/pending counters: %+v", snap)
 	}
-	if snap["completeness_pct"].(float64) != 80.0 {
-		t.Fatalf("expected 80.0%% completeness, got %v", snap["completeness_pct"])
+	// With 64 still pending (0 persisted) and 16 dropped, persisted completeness MUST be 0%, NOT 80%!
+	if snap["completeness_pct"].(float64) != 0.0 {
+		t.Fatalf("expected 0.0%% persisted completeness while 64 pending and 16 dropped, got %v", snap["completeness_pct"])
 	}
 	if snap["financial_reporting_status"] != "incomplete" {
 		t.Fatalf("expected financial_reporting_status=incomplete, got %v", snap["financial_reporting_status"])
+	}
+
+	// Simulate 64 persisted and 0 pending (draining queue) -> 64/(64+16) = 80.0% completeness, still incomplete
+	for len(c.queue) > 0 {
+		<-c.queue
+	}
+	c.persisted.Store(64)
+	snap2 := c.HealthSnapshot()
+	if snap2["completeness_pct"].(float64) != 80.0 || snap2["financial_reporting_status"] != "incomplete" {
+		t.Fatalf("expected 80.0%% completeness + incomplete after flush, got %+v", snap2)
 	}
 }
 

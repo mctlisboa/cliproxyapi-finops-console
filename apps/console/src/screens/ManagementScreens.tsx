@@ -23,8 +23,9 @@ import {
   ShieldCheck,
   TriangleExclamation,
 } from '@gravity-ui/icons';
+import type { AccountLinkPreviewResponse } from '@cliproxy-finops/analytics-contracts';
 import { ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
-import { formatMicrosUsd } from '@cliproxy-finops/pricing';
+import { formatCompactNumber, formatMicrosUsd } from '@cliproxy-finops/pricing';
 import { useConsole, type DataMode } from '../state/consoleStore';
 
 function redactRemoteManagement(rm: unknown): Record<string, unknown> | undefined {
@@ -202,12 +203,57 @@ export const CredentialsScreen: React.FC = () => {
     Array<{ name: string; label: string; providerId: string; authType: string; disabled: boolean; status: string }>
   >([]);
 
-  // H1.2 Account-to-Subscription linking dialog state
+  // H1.2 / P0.2 Account-to-Subscription linking dialog state with explicit effective mode & preview
   const [linkModalAcct, setLinkModalAcct] = useState<{ id: string; label: string; providerId: string } | null>(null);
   const [linkSubId, setLinkSubId] = useState('');
+  const [linkEffectiveMode, setLinkEffectiveMode] = useState<'first_activity' | 'now' | 'subscription_activation' | 'custom'>('first_activity');
+  const [linkCustomDate, setLinkCustomDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [linkBackfill, setLinkBackfill] = useState(true);
+  const [linkPreview, setLinkPreview] = useState<AccountLinkPreviewResponse | null>(null);
   const [linkError, setLinkError] = useState<string | null>(null);
   const [oauthUrl, setOauthUrl] = useState<string | null>(null);
+
+  const matchingProviderSubs = useMemo(() => {
+    if (!linkModalAcct) return liveSubscriptions;
+    return liveSubscriptions.filter(
+      (s) => s.provider_id.toLowerCase() === linkModalAcct.providerId.toLowerCase()
+    );
+  }, [linkModalAcct, liveSubscriptions]);
+
+  const computeLinkPayload = useCallback(() => {
+    let customMs: number | undefined;
+    if (linkEffectiveMode === 'custom') {
+      const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(linkCustomDate.trim());
+      if (dm) {
+        customMs = Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]));
+      }
+    }
+    return {
+      subscription_id: linkSubId,
+      effective_mode: linkEffectiveMode,
+      effective_from_ms: customMs,
+      backfill_unlinked: linkBackfill,
+    };
+  }, [linkSubId, linkEffectiveMode, linkCustomDate, linkBackfill]);
+
+  useEffect(() => {
+    if (!linkModalAcct || !linkSubId || dataMode !== 'live') {
+      setLinkPreview(null);
+      return;
+    }
+    let cancelled = false;
+    analyticsClient
+      .previewAccountSubscriptionLink(linkModalAcct.id, computeLinkPayload())
+      .then((p) => {
+        if (!cancelled) setLinkPreview(p);
+      })
+      .catch(() => {
+        if (!cancelled) setLinkPreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [linkModalAcct, linkSubId, dataMode, analyticsClient, computeLinkPayload]);
 
   const loadProxyCreds = useCallback(() => {
     if (dataMode !== 'live' || !mgmtCaps) {
@@ -266,16 +312,16 @@ export const CredentialsScreen: React.FC = () => {
 
   const handleSaveAccountLink = async () => {
     if (!linkModalAcct || !linkSubId) {
-      setLinkError('Please select a target subscription.');
+      setLinkError('Please select a matching-provider target subscription.');
+      return;
+    }
+    if (linkPreview?.overlap_conflict) {
+      setLinkError(linkPreview.overlap_conflict);
       return;
     }
     setLinkError(null);
     try {
-      const res = await analyticsClient.linkAccountSubscription(linkModalAcct.id, {
-        subscription_id: linkSubId,
-        effective_from_ms: Date.now(),
-        backfill_unlinked: linkBackfill,
-      });
+      const res = await analyticsClient.linkAccountSubscription(linkModalAcct.id, computeLinkPayload());
       await refreshLive();
       setNotice(
         `Linked account "${linkModalAcct.label}" to subscription "${linkSubId}"` +
@@ -425,8 +471,13 @@ export const CredentialsScreen: React.FC = () => {
                     size="xs"
                     onClick={(e) => {
                       e.stopPropagation();
+                      const firstMatch = liveSubscriptions.find(
+                        (s) => s.provider_id.toLowerCase() === r.provider_id.toLowerCase()
+                      );
                       setLinkModalAcct({ id: r.id, label: r.account_label, providerId: r.provider_id });
-                      setLinkSubId(r.active_subscription_id || liveSubscriptions[0]?.id || '');
+                      setLinkSubId(r.active_subscription_id || firstMatch?.id || '');
+                      setLinkEffectiveMode(r.active_subscription_id ? 'now' : 'first_activity');
+                      setLinkBackfill(!r.active_subscription_id);
                       setLinkError(null);
                     }}
                   >
@@ -517,25 +568,48 @@ export const CredentialsScreen: React.FC = () => {
       <Dialog open={Boolean(linkModalAcct)} onOpenChange={(open) => !open && setLinkModalAcct(null)}>
         <Dialog.Header caption={`Assign Account to Subscription — ${linkModalAcct?.label ?? ''}`} />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-3" style={{ minWidth: 360 }}>
+          <Flex direction="column" gap="spacing-3" style={{ minWidth: 400 }}>
             {linkError && <Alert theme="danger" title={linkError} />}
-            <Alert
-              theme="info"
-              title="Time-Windowed Attribution"
-              message="Prior subscription assignments are closed at the effective timestamp so historical billing periods remain unchanged."
-            />
+            {linkPreview?.overlap_conflict && (
+              <Alert theme="danger" title="Historical Assignment Overlap" message={linkPreview.overlap_conflict} />
+            )}
             <Select
-              label="Target Subscription"
+              label={`Target Subscription (${linkModalAcct?.providerId ?? ''} only)`}
               value={linkSubId ? [linkSubId] : []}
               onUpdate={(v) => setLinkSubId(v[0] ?? '')}
-              options={liveSubscriptions.map((s) => ({
+              options={matchingProviderSubs.map((s) => ({
                 value: s.id,
                 content: `${s.name} (${s.provider_id} · ${s.plan_name})`,
               }))}
             />
+            <Select
+              label="Effective From"
+              value={[linkEffectiveMode]}
+              onUpdate={(v) =>
+                setLinkEffectiveMode(
+                  (v[0] ?? 'first_activity') as 'first_activity' | 'now' | 'subscription_activation' | 'custom'
+                )
+              }
+              options={[
+                { value: 'first_activity', content: 'First observed activity (retrospective)' },
+                { value: 'now', content: 'Effective immediately (now)' },
+                { value: 'subscription_activation', content: 'Subscription activation date' },
+                { value: 'custom', content: 'Custom UTC date' },
+              ]}
+            />
+            {linkEffectiveMode === 'custom' && (
+              <TextInput label="Custom Effective Date (UTC YYYY-MM-DD)" value={linkCustomDate} onUpdate={setLinkCustomDate} />
+            )}
             <Checkbox checked={linkBackfill} onUpdate={setLinkBackfill}>
-              Backfill previously unlinked events for this account
+              Backfill unlinked historical events from effective timestamp
             </Checkbox>
+            {linkPreview && (
+              <Alert
+                theme="info"
+                title="Historical Backfill Preview"
+                message={`Effective ${new Date(linkPreview.effective_from_ms).toISOString().slice(0, 19).replace('T', ' ')} UTC · Affects ${formatCompactNumber(linkPreview.affected_requests)} unlinked requests · ${formatCompactNumber(linkPreview.affected_tokens)} tokens · ${formatMicrosUsd(linkPreview.affected_api_equiv_micros)} API-equivalent value.`}
+              />
+            )}
           </Flex>
         </Dialog.Body>
         <Dialog.Footer
@@ -645,25 +719,33 @@ export const PluginsScreen: React.FC = () => {
           <Text variant="caption-2" color="secondary">FINANCIAL REPORTING STATUS</Text>
           <Label
             theme={
-              String(pluginHealth?.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? 'complete') === 'incomplete'
+              String(pluginHealth?.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? (dataMode === 'live' ? 'unknown' : 'complete')) === 'incomplete'
                 ? 'danger'
-                : String(pluginHealth?.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? 'complete') === 'degraded'
-                ? 'warning'
-                : 'success'
+                : String(pluginHealth?.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? (dataMode === 'live' ? 'unknown' : 'complete')) === 'complete'
+                ? 'success'
+                : 'warning'
             }
             size="s"
             icon={<Icon data={ShieldCheck} size={14} />}
           >
-            {String(pluginHealth?.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? (dataMode === 'live' ? 'degraded' : 'complete')).toUpperCase()}
+            {String(pluginHealth?.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? (dataMode === 'live' ? 'unknown' : 'complete')).toUpperCase()}
           </Label>
           <Text variant="caption-2" color="secondary">
-            Completeness: {Number(pluginHealth?.completeness_pct ?? liveHealth?.collection_completeness_pct ?? 100).toFixed(4)}%
+            Persisted Completeness:{' '}
+            {pluginHealth?.completeness_pct != null
+              ? `${Number(pluginHealth.completeness_pct).toFixed(4)}%`
+              : liveHealth?.collection_completeness_pct != null
+              ? `${Number(liveHealth.collection_completeness_pct).toFixed(4)}%`
+              : 'Unknown'}
           </Text>
         </div>
         <div className="cpa-metric-cell">
-          <Text variant="caption-2" color="secondary">RING BUFFER DEPTH</Text>
+          <Text variant="caption-2" color="secondary">RING BUFFER / PENDING</Text>
           <Text variant="header-2" className="cpa-num">
             {String(pluginHealth?.buffer_depth ?? liveHealth?.collectors?.[0]?.buffer_depth ?? 0)} / {String(pluginHealth?.buffer_capacity ?? 16384)}
+          </Text>
+          <Text variant="caption-2" color="secondary">
+            Pending: {String(pluginHealth?.events_pending ?? liveHealth?.collectors?.[0]?.events_pending ?? 0)}
           </Text>
         </div>
         <div className="cpa-metric-cell">
@@ -673,12 +755,12 @@ export const PluginsScreen: React.FC = () => {
           </Text>
         </div>
         <div className="cpa-metric-cell">
-          <Text variant="caption-2" color="secondary">EVENTS DROPPED</Text>
+          <Text variant="caption-2" color="secondary">DROPPED / REJECTED</Text>
           <Text variant="header-2" className="cpa-num">
-            {String(pluginHealth?.events_dropped ?? liveHealth?.collectors?.[0]?.events_dropped ?? 0)}
+            {String(pluginHealth?.events_dropped ?? liveHealth?.collectors?.[0]?.events_dropped ?? 0)} / {String(pluginHealth?.events_rejected ?? liveHealth?.collectors?.[0]?.events_rejected ?? 0)}
           </Text>
           <Text variant="caption-2" color="secondary">
-            Accepted: {String(pluginHealth?.events_accepted ?? liveHealth?.collectors?.[0]?.events_accepted ?? 0)}
+            Persisted: {String(pluginHealth?.events_persisted ?? liveHealth?.collectors?.[0]?.events_persisted ?? liveHealth?.collectors?.[0]?.events_accepted ?? 0)}
           </Text>
         </div>
       </div>
