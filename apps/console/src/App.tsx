@@ -31,7 +31,13 @@ import {
   Terminal,
 } from '@gravity-ui/icons';
 import type { AllocationMethod, DateRangePreset } from '@cliproxy-finops/synthetic-data';
-import { ConsoleProvider, useConsole, type ConsoleRoute } from './state/consoleStore';
+import { StateNotice } from '@cliproxy-finops/ui';
+import {
+  ConsoleProvider,
+  isRouteAllowedForAccessMode,
+  useConsole,
+  type ConsoleRoute,
+} from './state/consoleStore';
 import { SignInScreen } from './screens/SignInScreen';
 import { OverviewScreen } from './screens/OverviewScreen';
 import {
@@ -67,6 +73,7 @@ const ConsoleShell: React.FC = () => {
     accessMode,
     analyticsDiscoveryPending,
     backgroundAnalyticsError,
+    connectionVersion,
     authenticated,
     exitDemo,
     signOut,
@@ -90,7 +97,18 @@ const ConsoleShell: React.FC = () => {
     refreshLive,
   } = useConsole();
 
-  const [compact, setCompact] = useState(false);
+  const [compact, setCompact] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth <= 900 : false
+  );
+
+  // Auto-collapse AsideHeader to compact icon rail on narrow/mobile viewports so content never gets squeezed
+  useEffect(() => {
+    const onResize = () => {
+      setCompact(window.innerWidth <= 900);
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const hasAnalytics = accessMode === 'full' || accessMode === 'analytics_only' || accessMode === 'demo';
   const hasManagement = accessMode === 'full' || accessMode === 'management_only' || accessMode === 'demo';
@@ -147,6 +165,21 @@ const ConsoleShell: React.FC = () => {
   ];
 
   const renderScreen = (r: ConsoleRoute) => {
+    if (!isRouteAllowedForAccessMode(r, accessMode)) {
+      return (
+        <StateNotice
+          kind="permission_denied"
+          title="Unavailable in Current Access Mode"
+          description={
+            accessMode === 'management_only'
+              ? 'This analytics view requires an active Analytics Service connection. Connect analytics in Settings to unlock full access.'
+              : 'This management view requires a CLIProxyAPI management key. Add it in Settings to unlock full access.'
+          }
+          actionLabel="Open Connection Settings"
+          onAction={() => setRoute('settings')}
+        />
+      );
+    }
     switch (r) {
       case 'overview':
         return <OverviewScreen />;
@@ -209,7 +242,7 @@ const ConsoleShell: React.FC = () => {
           <div className="cpa-shell">
             <header className="cpa-topbar">
               {hasAnalytics ? (
-                <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+                <Flex alignItems="center" gap="spacing-2" wrap="wrap" className="cpa-topbar-filters">
                   <Select
                     size="s"
                     value={[dateRange]}
@@ -291,7 +324,7 @@ const ConsoleShell: React.FC = () => {
                 </Text>
               )}
 
-              <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+              <Flex alignItems="center" gap="spacing-2" wrap="wrap" className="cpa-topbar-actions">
                 {accessMode === 'demo' ? (
                   <>
                     <Label theme="warning" size="s">Demo mode</Label>
@@ -381,7 +414,9 @@ const ConsoleShell: React.FC = () => {
                   />
                 </div>
               )}
-              {renderScreen(route)}
+              <div key={route === 'settings' ? 'settings' : connectionVersion}>
+                {renderScreen(route)}
+              </div>
             </main>
           </div>
         )}

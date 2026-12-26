@@ -70,6 +70,42 @@ export type ConsoleRoute =
   | 'logs'
   | 'settings';
 
+const ANALYTICS_ONLY_ROUTES: ReadonlySet<ConsoleRoute> = new Set([
+  'overview',
+  'live',
+  'subscriptions',
+  'subscription-detail',
+  'harnesses',
+  'harness-detail',
+  'financial',
+  'tokens',
+  'models',
+  'requests',
+  'pricing',
+]);
+
+const MANAGEMENT_ONLY_ROUTES: ReadonlySet<ConsoleRoute> = new Set([
+  'providers',
+  'plugins',
+  'config',
+  'logs',
+]);
+
+export function isRouteAllowedForAccessMode(route: ConsoleRoute, accessMode: AccessMode): boolean {
+  if (accessMode === 'full' || accessMode === 'demo') return true;
+  if (accessMode === 'management_only') {
+    return !ANALYTICS_ONLY_ROUTES.has(route);
+  }
+  if (accessMode === 'analytics_only') {
+    return !MANAGEMENT_ONLY_ROUTES.has(route);
+  }
+  return true;
+}
+
+export function defaultRouteForAccessMode(accessMode: AccessMode): ConsoleRoute {
+  return accessMode === 'management_only' ? 'providers' : 'overview';
+}
+
 export type OverviewLens = 'operations' | 'finops';
 export type DataMode = 'live' | 'synthetic';
 export type ThemeMode = 'dark' | 'light';
@@ -147,6 +183,8 @@ export interface LiveSummaryPayload {
     cached_tokens: number;
     total_tokens: number;
     api_equiv_micros: number;
+    actual_spend_micros?: number | null;
+    actual_spend_by_currency?: Record<string, number>;
   }>;
   providers?: Array<{
     provider_id: string;
@@ -171,6 +209,7 @@ export interface LiveSummaryPayload {
     configured_recurring_micros?: number;
     metered_payg_micros?: number;
     prorated_fee_micros: number;
+    unallocated_micros?: number;
     api_equiv_micros: number;
     net_savings_micros: number;
     break_even_ratio: number;
@@ -187,27 +226,55 @@ export interface LiveSummaryPayload {
       harness_id: string;
       allocated_micros: number;
       api_equiv_micros: number;
+      tokens?: number;
+      requests?: number;
       share_pct: number;
+      models?: Array<{
+        model_id: string;
+        requests: number;
+        tokens: number;
+        api_equiv_micros: number;
+      }>;
     }>;
     quota_snapshots?: QuotaSnapshotDTO[];
   }>;
   harnesses: Array<{
     harness_id: string;
+    currency?: string;
+    mixed_currencies?: boolean;
     requests: number;
     failed: number;
     total_tokens: number;
     cache_hit_pct?: number;
-    api_equiv_micros: number;
-    allocated_micros: number;
-    net_savings_micros: number;
-    share_basis_points: number;
+    api_equiv_micros: number | null;
+    allocated_micros: number | null;
+    net_savings_micros: number | null;
+    share_basis_points: number | null;
+    currency_totals?: Record<
+      string,
+      {
+        allocated_micros?: number;
+        api_equiv_micros?: number;
+        net_savings_micros?: number;
+      }
+    >;
   }>;
   projects?: Array<{
     project_id: string;
+    currency?: string;
+    mixed_currencies?: boolean;
     requests: number;
     total_tokens: number;
-    api_equiv_micros: number;
-    allocated_micros: number;
+    api_equiv_micros: number | null;
+    allocated_micros: number | null;
+    currency_totals?: Record<
+      string,
+      {
+        allocated_micros?: number;
+        api_equiv_micros?: number;
+        net_savings_micros?: number;
+      }
+    >;
   }>;
   models: Array<{
     provider_id: string;
@@ -259,6 +326,9 @@ export interface ConsoleContextValue {
   setAccessMode: (m: AccessMode) => void;
   analyticsDiscoveryPending: boolean;
   backgroundAnalyticsError: string | null;
+  rememberServer: boolean;
+  setRememberServer: (remember: boolean) => void;
+  connectionVersion: number;
   isReturningServer: boolean;
   hasConfiguredServer: boolean;
   discoverySource: DiscoverySource;
@@ -295,6 +365,7 @@ export interface ConsoleContextValue {
   setAllocationMethod: (a: AllocationMethod | 'subscription_default') => void;
   globalSearch: string;
   setGlobalSearch: (q: string) => void;
+  resetFilters: () => void;
 
   connection: ConnectionConfig;
   setConnection: (c: ConnectionConfig, rememberUrls?: boolean) => void;
@@ -370,8 +441,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     qsMode === 'live' || qsMode === 'synthetic' || hasSavedSession
   );
   const [accessMode, setAccessModeState] = useState<AccessMode>(initialAccessMode);
-  const [route, setRoute] = useState<ConsoleRoute>(
-    initialAccessMode === 'management_only' ? 'providers' : 'overview'
+  const [route, setRouteState] = useState<ConsoleRoute>(
+    defaultRouteForAccessMode(initialAccessMode)
   );
   const [selectedSubscriptionId, setSelectedSubscriptionId] = useState<string | null>(null);
   const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(null);
@@ -380,8 +451,20 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [overviewLens, setOverviewLens] = useState<OverviewLens>('operations');
   const [dataMode, setDataModeState] = useState<DataMode>(initialMode);
 
+  const setRoute = useCallback(
+    (next: ConsoleRoute) => {
+      if (!isRouteAllowedForAccessMode(next, accessMode)) {
+        setRouteState(defaultRouteForAccessMode(accessMode));
+        return;
+      }
+      setRouteState(next);
+    },
+    [accessMode]
+  );
+
   const setAccessMode = useCallback((m: AccessMode) => {
     setAccessModeState(m);
+    setRouteState((prev) => (isRouteAllowedForAccessMode(prev, m) ? prev : defaultRouteForAccessMode(m)));
     if (typeof window !== 'undefined') {
       window.sessionStorage.setItem('cpa_console_access_mode', m);
     }
@@ -401,7 +484,32 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [allocationMethod, setAllocationMethod] = useState<AllocationMethod | 'subscription_default'>('subscription_default');
   const [globalSearch, setGlobalSearch] = useState<string>('');
 
+  const resetFilters = useCallback(() => {
+    setProviderId('all');
+    setSubscriptionId('all');
+    setHarnessId('all');
+    setGlobalSearch('');
+  }, []);
+
   const [connection, setConnectionState] = useState<ConnectionConfig>(initialConnBundle.conn);
+  const [connectionVersion, setConnectionVersion] = useState<number>(1);
+  const [rememberServer, setRememberServerState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    const savedPref = window.sessionStorage.getItem('cpa_console_remember_server');
+    if (savedPref === '0') return false;
+    if (savedPref === '1') return true;
+    return true;
+  });
+  const setRememberServer = useCallback((remember: boolean) => {
+    setRememberServerState(remember);
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem('cpa_console_remember_server', remember ? '1' : '0');
+      if (!remember) {
+        window.localStorage.removeItem('cpa_console_conn');
+        setIsReturningServer(false);
+      }
+    }
+  }, []);
   const [isReturningServer, setIsReturningServer] = useState<boolean>(initialConnBundle.isReturningServer);
   const [hasConfiguredServer, setHasConfiguredServer] = useState<boolean>(initialConnBundle.hasConfiguredServer);
   const [mgmtCaps, setMgmtCaps] = useState<ManagementCapabilities | null>(null);
@@ -439,10 +547,34 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [liveStale, setLiveStale] = useState(false);
   const [liveLastUpdatedAt, setLiveLastUpdatedAt] = useState<number | null>(null);
 
-  const setConnection = useCallback((next: ConnectionConfig, rememberUrls = true) => {
+  const clearServerScopedData = useCallback(() => {
+    setLiveSummary(null);
+    setLiveHealth(null);
+    setLiveRequests([]);
+    setLiveSubscriptions([]);
+    setLiveUpstreamAccounts([]);
+    setLivePricing([]);
+    setLiveIdentities([]);
+    setLiveSSEEvents([]);
+    setLiveError(null);
+    setLiveStale(false);
+    setLiveLastUpdatedAt(null);
+    setSelectedSubscriptionId(null);
+    setSelectedHarnessId(null);
+    setProviderId('all');
+    setSubscriptionId('all');
+    setHarnessId('all');
+    setGlobalSearch('');
+    setConnectionVersion((v) => v + 1);
+  }, []);
+
+  const setConnection = useCallback((next: ConnectionConfig, rememberUrls?: boolean) => {
+    const shouldRemember = rememberUrls ?? rememberServer;
+    setRememberServerState(shouldRemember);
     setConnectionState(next);
     if (typeof window !== 'undefined') {
-      if (rememberUrls) {
+      window.sessionStorage.setItem('cpa_console_remember_server', shouldRemember ? '1' : '0');
+      if (shouldRemember) {
         window.localStorage.setItem(
           'cpa_console_conn',
           JSON.stringify({
@@ -462,7 +594,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       window.sessionStorage.setItem('cpa_mgmt_key', next.proxyMgmtKey);
       window.sessionStorage.setItem('cpa_analytics_tok', next.analyticsToken);
     }
-  }, []);
+  }, [rememberServer]);
 
   const createAbortableFetch = useCallback((extraSignal?: AbortSignal): typeof fetch => {
     return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -698,9 +830,17 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       sessionEpochRef.current += 1;
       const currentEpoch = sessionEpochRef.current;
 
-      const rememberUrls = typeof options === 'boolean' ? options : (options?.rememberUrls ?? true);
+      const rememberUrls = typeof options === 'boolean' ? options : (options?.rememberUrls ?? rememberServer);
       const nextAccess: Exclude<AccessMode, 'demo'> =
         typeof options === 'object' && options?.accessMode ? options.accessMode : 'full';
+      const serverChanged =
+        (sanitizeHttpUrl(nextConn.proxyBaseUrl) ?? nextConn.proxyBaseUrl.trim()) !==
+          (sanitizeHttpUrl(connection.proxyBaseUrl) ?? connection.proxyBaseUrl.trim()) ||
+        (sanitizeHttpUrl(nextConn.analyticsBaseUrl) ?? nextConn.analyticsBaseUrl.trim()) !==
+          (sanitizeHttpUrl(connection.analyticsBaseUrl) ?? connection.analyticsBaseUrl.trim());
+      if (serverChanged) {
+        clearServerScopedData();
+      }
       setConnection(nextConn, rememberUrls);
       setDataMode('live');
       setAccessMode(nextAccess);
@@ -712,7 +852,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setLiveHealth(options.initialHealth);
       }
       setAuthenticated(true);
-      setRoute(nextAccess === 'management_only' ? 'providers' : 'overview');
+      setRouteState(defaultRouteForAccessMode(nextAccess));
       if (typeof window !== 'undefined') {
         window.sessionStorage.setItem('cpa_console_authed', '1');
         window.sessionStorage.setItem('cpa_console_mode', 'live');
@@ -906,12 +1046,26 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
           serverName: nextConn.serverName?.trim() ?? connection.serverName ?? '',
         };
 
+        const serverChanged =
+          (sanitizeHttpUrl(committedConn.proxyBaseUrl) ?? committedConn.proxyBaseUrl.trim()) !==
+            (sanitizeHttpUrl(connection.proxyBaseUrl) ?? connection.proxyBaseUrl.trim()) ||
+          (sanitizeHttpUrl(committedConn.analyticsBaseUrl) ?? committedConn.analyticsBaseUrl.trim()) !==
+            (sanitizeHttpUrl(connection.analyticsBaseUrl) ?? connection.analyticsBaseUrl.trim());
+
         bgAnalyticsAbortRef.current?.abort();
         bgAnalyticsAbortRef.current = null;
+        refreshAbortRef.current?.abort();
+        refreshAbortRef.current = null;
         setAnalyticsDiscoveryPending(false);
         setBackgroundAnalyticsError(null);
 
-        setConnection(committedConn, options?.rememberUrls ?? true);
+        if (serverChanged) {
+          sessionEpochRef.current += 1;
+          clearServerScopedData();
+        }
+
+        const effectiveRemember = options?.rememberUrls ?? rememberServer;
+        setConnection(committedConn, effectiveRemember);
         setDataMode('live');
         setAccessMode(nextAccessMode);
         setMgmtCaps(proxyOk ? pRes.capabilities : null);
@@ -965,7 +1119,17 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
     },
-    [accessMode, connection.proxyBaseUrl, connection.serverName, setAccessMode, setConnection, setDataMode]
+    [
+      accessMode,
+      clearServerScopedData,
+      connection.analyticsBaseUrl,
+      connection.proxyBaseUrl,
+      connection.serverName,
+      rememberServer,
+      setAccessMode,
+      setConnection,
+      setDataMode,
+    ]
   );
 
   const enterSyntheticPreview = useCallback(() => {
@@ -1066,6 +1230,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setAccessMode,
     analyticsDiscoveryPending,
     backgroundAnalyticsError,
+    rememberServer,
+    setRememberServer,
+    connectionVersion,
     isReturningServer,
     hasConfiguredServer,
     discoverySource: initialConnBundle.source,
@@ -1087,6 +1254,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setAllocationMethod,
     globalSearch,
     setGlobalSearch,
+    resetFilters,
     connection,
     setConnection,
     mgmtAdapter,

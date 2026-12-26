@@ -186,6 +186,7 @@ export const ProvidersScreen: React.FC = () => {
 export const CredentialsScreen: React.FC = () => {
   const {
     dataMode,
+    accessMode,
     syntheticCatalog,
     liveIdentities,
     liveUpstreamAccounts,
@@ -195,6 +196,8 @@ export const CredentialsScreen: React.FC = () => {
     mgmtCaps,
     refreshLive,
   } = useConsole();
+  const hasAnalytics = accessMode !== 'management_only';
+  const hasManagement = accessMode !== 'analytics_only';
   const [dialogOpen, setDialogOpen] = useState(false);
   const [rawKey, setRawKey] = useState('');
   const [label, setLabel] = useState('');
@@ -418,10 +421,12 @@ export const CredentialsScreen: React.FC = () => {
             Zero raw client API keys or upstream OAuth tokens persisted in analytics storage
           </Text>
         </Flex>
-        <Button view="action" size="m" onClick={() => setDialogOpen(true)}>
-          <Icon data={Plus} size={14} />
-          Bind Client Key (HMAC)
-        </Button>
+        {hasAnalytics && (
+          <Button view="action" size="m" onClick={() => setDialogOpen(true)}>
+            <Icon data={Plus} size={14} />
+            Bind Client Key (HMAC)
+          </Button>
+        )}
       </Flex>
 
       {notice && <Alert theme="success" title={notice} />}
@@ -438,7 +443,7 @@ export const CredentialsScreen: React.FC = () => {
         />
       )}
 
-      {dataMode === 'live' && (
+      {dataMode === 'live' && hasAnalytics && (
         <div className="cpa-panel">
           <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
             <Flex direction="column" gap="spacing-half">
@@ -494,79 +499,83 @@ export const CredentialsScreen: React.FC = () => {
         </div>
       )}
 
-      <div className="cpa-panel">
-        <Text variant="subheader-2">Client Key HMAC Attribution Registry</Text>
-        <ConsoleTable
-          data={identities}
-          emptyMessage="No client key attribution rules configured."
-          columns={[
-            { id: 'label', name: 'Key Label', accessorKey: 'label' },
-            { id: 'hash', name: 'HMAC-SHA256 Digest', cell: (r) => <span className="cpa-mono">{r.hashPrefix}</span> },
-            { id: 'harness', name: 'Harness', accessorKey: 'harness' },
-            { id: 'proj', name: 'Project', accessorKey: 'project' },
-            { id: 'status', name: 'Status', cell: (r) => <Label theme="success" size="xs">{r.status}</Label> },
-          ]}
-        />
-      </div>
+      {hasAnalytics && (
+        <div className="cpa-panel">
+          <Text variant="subheader-2">Client Key HMAC Attribution Registry</Text>
+          <ConsoleTable
+            data={identities}
+            emptyMessage="No client key attribution rules configured."
+            columns={[
+              { id: 'label', name: 'Key Label', accessorKey: 'label' },
+              { id: 'hash', name: 'HMAC-SHA256 Digest', cell: (r) => <span className="cpa-mono">{r.hashPrefix}</span> },
+              { id: 'harness', name: 'Harness', accessorKey: 'harness' },
+              { id: 'proj', name: 'Project', accessorKey: 'project' },
+              { id: 'status', name: 'Status', cell: (r) => <Label theme="success" size="xs">{r.status}</Label> },
+            ]}
+          />
+        </div>
+      )}
 
-      <div className="cpa-panel">
-        <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
-          <Text variant="subheader-2">Upstream OAuth &amp; API Credential Files (CLIProxyAPI)</Text>
-          {dataMode === 'live' && mgmtCaps && (
-            <Flex gap="spacing-1">
-              <Button view="outlined" size="xs" onClick={() => void handleStartOAuth('anthropic')}>
-                + Claude OAuth
-              </Button>
-              <Button view="outlined" size="xs" onClick={() => void handleStartOAuth('codex')}>
-                + Codex OAuth
-              </Button>
-            </Flex>
-          )}
-        </Flex>
-        <ConsoleTable
-          data={accountRows}
-          emptyMessage={
-            dataMode === 'live'
-              ? 'Connect CLIProxyAPI Management Key in Sign In / Settings to inspect live upstream credentials.'
-              : 'No upstream accounts.'
-          }
-          columns={[
-            { id: 'label', name: 'Account Label', accessorKey: 'label' },
-            { id: 'prov', name: 'Provider', accessorKey: 'providerId' },
-            { id: 'type', name: 'Auth Type', cell: (r) => <Label theme="info" size="xs">{r.authType}</Label> },
-            {
-              id: 'status',
-              name: 'Health',
-              cell: (r) => (
-                <Label theme={r.status === 'active' ? 'success' : r.status === 'cooldown' ? 'warning' : 'danger'} size="xs">
-                  {r.status}
-                </Label>
-              ),
-            },
-            ...(dataMode === 'live' && mgmtCaps
-              ? [
-                  {
-                    id: 'toggle',
-                    name: 'Control',
-                    cell: (r: { name?: string; disabled?: boolean; label: string }) =>
-                      r.name ? (
-                        <Button
-                          view="outlined"
-                          size="xs"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleToggleCred(r.name!, Boolean(r.disabled));
-                          }}
-                        >
-                          {r.disabled ? 'Enable' : 'Disable'}
-                        </Button>
-                      ) : null,
-                  },
-                ]
-              : []),
-          ]}
-        />
-      </div>
+      {hasManagement && (
+        <div className="cpa-panel">
+          <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+            <Text variant="subheader-2">Upstream OAuth &amp; API Credential Files (CLIProxyAPI)</Text>
+            {dataMode === 'live' && mgmtCaps && (
+              <Flex gap="spacing-1">
+                <Button view="outlined" size="xs" onClick={() => void handleStartOAuth('anthropic')}>
+                  + Claude OAuth
+                </Button>
+                <Button view="outlined" size="xs" onClick={() => void handleStartOAuth('codex')}>
+                  + Codex OAuth
+                </Button>
+              </Flex>
+            )}
+          </Flex>
+          <ConsoleTable
+            data={accountRows}
+            emptyMessage={
+              dataMode === 'live'
+                ? 'Connect CLIProxyAPI Management Key in Sign In / Settings to inspect live upstream credentials.'
+                : 'No upstream accounts.'
+            }
+            columns={[
+              { id: 'label', name: 'Account Label', accessorKey: 'label' },
+              { id: 'prov', name: 'Provider', accessorKey: 'providerId' },
+              { id: 'type', name: 'Auth Type', cell: (r) => <Label theme="info" size="xs">{r.authType}</Label> },
+              {
+                id: 'status',
+                name: 'Health',
+                cell: (r) => (
+                  <Label theme={r.status === 'active' ? 'success' : r.status === 'cooldown' ? 'warning' : 'danger'} size="xs">
+                    {r.status}
+                  </Label>
+                ),
+              },
+              ...(dataMode === 'live' && mgmtCaps
+                ? [
+                    {
+                      id: 'toggle',
+                      name: 'Control',
+                      cell: (r: { name?: string; disabled?: boolean; label: string }) =>
+                        r.name ? (
+                          <Button
+                            view="outlined"
+                            size="xs"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleToggleCred(r.name!, Boolean(r.disabled));
+                            }}
+                          >
+                            {r.disabled ? 'Enable' : 'Disable'}
+                          </Button>
+                        ) : null,
+                    },
+                  ]
+                : []),
+            ]}
+          />
+        </div>
+      )}
 
       <Dialog open={Boolean(linkModalAcct)} onOpenChange={(open) => !open && setLinkModalAcct(null)}>
         <Dialog.Header caption={`Assign Account to Subscription — ${linkModalAcct?.label ?? ''}`} />
@@ -1263,6 +1272,8 @@ export const SettingsScreen: React.FC = () => {
     setAccessMode,
     dataMode,
     setDataMode,
+    rememberServer,
+    setRememberServer,
     updateLiveConnection,
     liveHealth,
     analyticsClient,
@@ -1271,6 +1282,7 @@ export const SettingsScreen: React.FC = () => {
   const [mgmtKey, setMgmtKey] = useState(connection.proxyMgmtKey);
   const [analyticsUrl, setAnalyticsUrl] = useState(connection.analyticsBaseUrl);
   const [analyticsTok, setAnalyticsTok] = useState(connection.analyticsToken);
+  const [rememberChoice, setRememberChoice] = useState(rememberServer);
   const [saving, setSaving] = useState(false);
   const [proxyProbe, setProxyProbe] = useState<ProxyProbeResult | null>(null);
   const [analyticsProbe, setAnalyticsProbe] = useState<AnalyticsProbeResult | null>(null);
@@ -1288,11 +1300,13 @@ export const SettingsScreen: React.FC = () => {
     setMgmtKey(connection.proxyMgmtKey);
     setAnalyticsUrl(connection.analyticsBaseUrl);
     setAnalyticsTok(connection.analyticsToken);
+    setRememberChoice(rememberServer);
   }, [
     connection.proxyBaseUrl,
     connection.proxyMgmtKey,
     connection.analyticsBaseUrl,
     connection.analyticsToken,
+    rememberServer,
   ]);
 
   useEffect(() => {
@@ -1345,7 +1359,7 @@ export const SettingsScreen: React.FC = () => {
           analyticsToken: analyticsTok.trim(),
           serverName: connection.serverName ?? '',
         },
-        { signal: controller.signal }
+        { rememberUrls: rememberChoice, signal: controller.signal }
       );
       if (attemptSeqRef.current !== attemptId || res.cancelled) {
         return;
@@ -1496,6 +1510,16 @@ export const SettingsScreen: React.FC = () => {
               invalidatePendingValidation();
             }}
           />
+          <Checkbox
+            size="m"
+            checked={rememberChoice}
+            onUpdate={(checked) => {
+              setRememberChoice(checked);
+              setRememberServer(checked);
+            }}
+          >
+            Remember this server (URLs only — secrets stay session-only)
+          </Checkbox>
           {(proxyProbe || analyticsProbe) && (
             <Flex direction="column" gap="spacing-2" className="cpa-service-status-list">
               {proxyProbe && (

@@ -104,16 +104,18 @@ export const ConsoleChart: React.FC<{
   empty?: boolean;
   loading?: boolean;
   emptyText?: string;
+  ariaLabel?: string;
 }> = ({
   data,
   height = 240,
   empty = false,
   loading = false,
   emptyText = 'No telemetry data in the selected range.',
+  ariaLabel = 'Telemetry chart',
 }) => {
   if (loading) {
     return (
-      <Flex alignItems="center" justifyContent="center" gap="spacing-2" style={{ height }}>
+      <Flex alignItems="center" justifyContent="center" gap="spacing-2" style={{ height }} role="status" aria-live="polite">
         <Loader size="s" />
         <Text variant="body-2" color="secondary">Rendering chart…</Text>
       </Flex>
@@ -127,7 +129,7 @@ export const ConsoleChart: React.FC<{
     );
   }
   return (
-    <div style={{ height, width: '100%', minWidth: 0 }}>
+    <div style={{ height, width: '100%', minWidth: 0 }} role="img" aria-label={ariaLabel} tabIndex={0}>
       <Chart data={data} />
     </div>
   );

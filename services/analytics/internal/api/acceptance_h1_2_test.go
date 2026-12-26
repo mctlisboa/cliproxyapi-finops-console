@@ -277,3 +277,140 @@ func TestH1_2_FilteredSubScopeConfirmedZeroPaygAndPartialPeriodStatus(t *testing
 		t.Fatalf("P1.3 REGRESSION: partial billing period Jan 1..Jan 8 must be provisional, got %q", partialSum.Window.AllocationStatus)
 	}
 }
+
+// UX-02 Regression Scenarios:
+// 1. P0: Harness and project monetary totals enforce currency isolation (null consolidated total + exact per-currency totals).
+// 2. P0: Daily actual expenditure is accrued across true calendar days (never divided evenly across only active traffic days).
+// 3. Matrix payload: subscriptions[].harness_allocations includes tokens, requests, models, and unallocated_micros on idle seats.
+func TestUX02_CurrencyIsolationCalendarDailyAndMatrixPayload(t *testing.T) {
+	_, _, ts, cfg := setupTestServer(t)
+
+	jan1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	jan5 := time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC).UnixMilli()
+	jan20 := time.Date(2026, 1, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	feb1 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+
+	// 1. USD subscription + EUR subscription + Idle USD subscription
+	doJSON(t, http.MethodPut, ts.URL+"/api/v1/subscriptions/sub-ux02-usd", api.SubscriptionDTO{
+		ID: "sub-ux02-usd", Name: "Claude Max USD", ProviderID: "claude", PlanName: "Max",
+		BillingMode: "fixed_recurring", Currency: "USD", MonthlyFeeMicros: 200_000_000, ActivatedAtMs: jan1, AllocationMethod: "tokens",
+	}, nil)
+	doJSON(t, http.MethodPut, ts.URL+"/api/v1/subscriptions/sub-ux02-eur", api.SubscriptionDTO{
+		ID: "sub-ux02-eur", Name: "Codex EUR", ProviderID: "codex", PlanName: "Pro",
+		BillingMode: "fixed_recurring", Currency: "EUR", MonthlyFeeMicros: 180_000_000, ActivatedAtMs: jan1, AllocationMethod: "tokens",
+	}, nil)
+	doJSON(t, http.MethodPut, ts.URL+"/api/v1/subscriptions/sub-ux02-idle", api.SubscriptionDTO{
+		ID: "sub-ux02-idle", Name: "Idle Seat", ProviderID: "claude", PlanName: "Pro",
+		BillingMode: "fixed_recurring", Currency: "USD", MonthlyFeeMicros: 20_000_000, ActivatedAtMs: jan1, AllocationMethod: "tokens",
+	}, nil)
+
+	kCC := engine.HMACKeyHash(cfg.HMACSalt, "sk-ux02-cc")
+	doJSON(t, http.MethodPut, ts.URL+"/api/v1/client-identities/ci-ux02-cc", api.ClientIdentityDTO{
+		ID: "ci-ux02-cc", ClientKeyHash: kCC, KeyLabel: "CC", HarnessID: "claude-code", ProjectID: "credvia", Status: "active",
+	}, nil)
+
+	// Ingest only 2 active days (Jan 5 and Jan 20)
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/ingest/usage-batch", api.IngestBatchRequest{
+		CollectorVersion: "1.0.0", ProxyInstanceID: "proxy-ux02", CollectionSource: "native_plugin",
+		Events: []api.IngestUsageEvent{
+			{RequestID: "ux02-1", RequestedAtMs: jan5, ProviderID: "claude", SubscriptionID: "sub-ux02-usd", ExecutedModel: "claude-sonnet-4-6", ClientKeyHash: kCC, InputTokens: 500_000, TotalTokens: 500_000, LatencyMs: 320},
+			{RequestID: "ux02-2", RequestedAtMs: jan20, ProviderID: "codex", SubscriptionID: "sub-ux02-eur", ExecutedModel: "gpt-5.3-codex", ClientKeyHash: kCC, InputTokens: 300_000, TotalTokens: 300_000, LatencyMs: 280},
+		},
+	}, nil)
+
+	type ux02Summary struct {
+		DailySeries []struct {
+			Date              string           `json:"date"`
+			Requests          int64            `json:"requests"`
+			ActualSpendMicros *int64           `json:"actual_spend_micros"`
+			ActualByCur       map[string]int64 `json:"actual_spend_by_currency"`
+		} `json:"daily_series"`
+		Subscriptions []struct {
+			ID                string `json:"id"`
+			UnallocatedMicros int64  `json:"unallocated_micros"`
+			HarnessAllocs     []struct {
+				HarnessID       string `json:"harness_id"`
+				AllocatedMicros int64  `json:"allocated_micros"`
+				Tokens          int64  `json:"tokens"`
+				Requests        int64  `json:"requests"`
+				Models          []struct {
+					ModelID  string `json:"model_id"`
+					Requests int64  `json:"requests"`
+					Tokens   int64  `json:"tokens"`
+				} `json:"models"`
+			} `json:"harness_allocations"`
+		} `json:"subscriptions"`
+		Harnesses []struct {
+			HarnessID       string                      `json:"harness_id"`
+			Currency        string                      `json:"currency"`
+			MixedCurrencies bool                        `json:"mixed_currencies"`
+			AllocatedMicros *int64                      `json:"allocated_micros"`
+			CurrencyTotals  map[string]map[string]int64 `json:"currency_totals"`
+		} `json:"harnesses"`
+		Projects []struct {
+			ProjectID       string                      `json:"project_id"`
+			Currency        string                      `json:"currency"`
+			MixedCurrencies bool                        `json:"mixed_currencies"`
+			AllocatedMicros *int64                      `json:"allocated_micros"`
+			CurrencyTotals  map[string]map[string]int64 `json:"currency_totals"`
+		} `json:"projects"`
+	}
+
+	// A. Mixed-currency query: harness & project MUST have null consolidated allocated_micros and exact USD/EUR maps!
+	var mix ux02Summary
+	doJSON(t, http.MethodGet, fmt.Sprintf("%s/api/v1/summary?start_ms=%d&end_ms=%d", ts.URL, jan1, feb1), nil, &mix)
+
+	if len(mix.Harnesses) != 1 || !mix.Harnesses[0].MixedCurrencies || mix.Harnesses[0].Currency != "MIXED" || mix.Harnesses[0].AllocatedMicros != nil {
+		t.Fatalf("UX-02 P0 REGRESSION: mixed-currency harness must isolate currencies with null allocated_micros, got %+v", mix.Harnesses)
+	}
+	if mix.Harnesses[0].CurrencyTotals["USD"]["allocated_micros"] != 200_000_000 || mix.Harnesses[0].CurrencyTotals["EUR"]["allocated_micros"] != 180_000_000 {
+		t.Fatalf("UX-02 P0 REGRESSION: unexpected harness currency_totals: %+v", mix.Harnesses[0].CurrencyTotals)
+	}
+	if len(mix.Projects) != 1 || !mix.Projects[0].MixedCurrencies || mix.Projects[0].Currency != "MIXED" || mix.Projects[0].AllocatedMicros != nil {
+		t.Fatalf("UX-02 P0 REGRESSION: mixed-currency project must isolate currencies with null allocated_micros, got %+v", mix.Projects)
+	}
+	if mix.Projects[0].CurrencyTotals["USD"]["allocated_micros"] != 200_000_000 || mix.Projects[0].CurrencyTotals["EUR"]["allocated_micros"] != 180_000_000 {
+		t.Fatalf("UX-02 P0 REGRESSION: unexpected project currency_totals: %+v", mix.Projects[0].CurrencyTotals)
+	}
+
+	// B. Verify matrix enrichment (tokens, requests, models, and unallocated_micros on idle seat)
+	var foundUSD, foundIdle bool
+	for _, s := range mix.Subscriptions {
+		if s.ID == "sub-ux02-usd" {
+			foundUSD = true
+			if len(s.HarnessAllocs) != 1 || s.HarnessAllocs[0].Tokens != 500_000 || s.HarnessAllocs[0].Requests != 1 || len(s.HarnessAllocs[0].Models) != 1 || s.HarnessAllocs[0].Models[0].ModelID != "claude-sonnet-4-6" {
+				t.Fatalf("UX-02 matrix payload missing tokens/requests/models on sub-ux02-usd: %+v", s.HarnessAllocs)
+			}
+		}
+		if s.ID == "sub-ux02-idle" {
+			foundIdle = true
+			if s.UnallocatedMicros != 20_000_000 {
+				t.Fatalf("UX-02 expected unallocated_micros=20000000 on idle seat, got %d", s.UnallocatedMicros)
+			}
+		}
+	}
+	if !foundUSD || !foundIdle {
+		t.Fatalf("expected both sub-ux02-usd and sub-ux02-idle in summary")
+	}
+
+	// C. Single-currency query (provider=claude -> USD only): verify calendar-accurate daily actual spend across all 31 days of January!
+	var usdOnly ux02Summary
+	doJSON(t, http.MethodGet, fmt.Sprintf("%s/api/v1/summary?start_ms=%d&end_ms=%d&provider_id=claude", ts.URL, jan1, feb1), nil, &usdOnly)
+	if len(usdOnly.DailySeries) != 31 {
+		t.Fatalf("UX-02 P0 REGRESSION: expected 31 calendar days in January daily_series (not just active traffic days), got %d", len(usdOnly.DailySeries))
+	}
+	var sumDailyActual int64
+	for _, d := range usdOnly.DailySeries {
+		if d.ActualSpendMicros == nil {
+			t.Fatalf("expected non-null actual_spend_micros on single-currency day %s", d.Date)
+		}
+		// $220 / 31 days ~= $7.10/day — must NEVER be $220 on a single active day!
+		if *d.ActualSpendMicros > 8_000_000 {
+			t.Fatalf("UX-02 P0 REGRESSION: day %s actual spend %d looks concentrated on active day instead of calendar-accrued", d.Date, *d.ActualSpendMicros)
+		}
+		sumDailyActual += *d.ActualSpendMicros
+	}
+	if sumDailyActual != 220_000_000 {
+		t.Fatalf("UX-02 P0 REGRESSION: sum of daily calendar actual spend (%d) must equal exact period spend (220000000)", sumDailyActual)
+	}
+}

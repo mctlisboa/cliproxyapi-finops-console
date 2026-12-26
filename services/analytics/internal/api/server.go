@@ -1340,6 +1340,18 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		harness string
 		project string
 	}
+	type subHarnessModelStat struct {
+		requests       int64
+		tokens         int64
+		apiEquivMicros int64
+	}
+	type subPeriodAlloc struct {
+		periodStartMs       int64
+		periodEndMs         int64
+		totalActualMicros   int64
+		matchedActualMicros int64
+		isPaygEstimated     bool
+	}
 	type subLedger struct {
 		dto                    SubscriptionDTO
 		exp                    engine.SubscriptionExpenditureBreakdown
@@ -1350,7 +1362,11 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		hpEstimatedPaygMicros  map[hpKey]int64
 		harnessAllocatedMicros map[string]int64
 		harnessApiEquiv        map[string]int64
+		harnessTokens          map[string]int64
+		harnessRequests        map[string]int64
+		harnessModels          map[string]map[string]*subHarnessModelStat
 		projectAllocatedMicros map[string]int64
+		periodAllocs           []subPeriodAlloc
 		unallocatedMicros      int64
 		unfilteredReqs         int64
 		unfilteredFailed       int64
@@ -1418,6 +1434,9 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			hpEstimatedPaygMicros:  map[hpKey]int64{},
 			harnessAllocatedMicros: map[string]int64{},
 			harnessApiEquiv:        map[string]int64{},
+			harnessTokens:          map[string]int64{},
+			harnessRequests:        map[string]int64{},
+			harnessModels:          map[string]map[string]*subHarnessModelStat{},
 			projectAllocatedMicros: map[string]int64{},
 			allocationStatus:       "finalised",
 		}
@@ -1436,6 +1455,23 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			sl.unfilteredApiEquiv += f.apiEquivMicros
 			sl.unfilteredUnpriced += f.unpriced
 			sl.harnessApiEquiv[f.harnessID] += f.apiEquivMicros
+			sl.harnessTokens[f.harnessID] += f.totalTokens
+			sl.harnessRequests[f.harnessID] += f.requests
+			if f.executedModel != "" {
+				hm := sl.harnessModels[f.harnessID]
+				if hm == nil {
+					hm = map[string]*subHarnessModelStat{}
+					sl.harnessModels[f.harnessID] = hm
+				}
+				ms := hm[f.executedModel]
+				if ms == nil {
+					ms = &subHarnessModelStat{}
+					hm[f.executedModel] = ms
+				}
+				ms.requests += f.requests
+				ms.tokens += f.totalTokens
+				ms.apiEquivMicros += f.apiEquivMicros
+			}
 		}
 
 		// Allocate independently INSIDE EACH BILLING PERIOD SLICE!
@@ -1477,8 +1513,16 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			sl.exp.MeteredPaygMicros += pSlice.EstimatedPaygMicros
 			sl.exp.TotalActualMicros += pSlice.TotalActualMicros
 
+			pAlloc := subPeriodAlloc{
+				periodStartMs:     pSlice.PeriodStartMs,
+				periodEndMs:       pSlice.PeriodEndMs,
+				totalActualMicros: pSlice.TotalActualMicros,
+				isPaygEstimated:   sub.BillingMode == "payg_metered" && !pSlice.HasConfirmedInvoice,
+			}
+
 			if len(hpWeights) == 0 {
 				sl.unallocatedMicros += pSlice.TotalActualMicros
+				sl.periodAllocs = append(sl.periodAllocs, pAlloc)
 				continue
 			}
 
@@ -1492,12 +1536,25 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 				inputs = append(inputs, engine.AllocationInput{Key: sk, Weight: w})
 			}
 
+			matchesConsumer := func(k hpKey) bool {
+				if harnessFilter != "" && harnessFilter != "all" && k.harness != harnessFilter {
+					return false
+				}
+				if projectFilter != "" && projectFilter != "all" && k.project != projectFilter {
+					return false
+				}
+				return true
+			}
+
 			for _, a := range engine.AllocateHamilton(pSlice.ConfirmedMicros, inputs) {
 				k := keyLookup[a.Key]
 				sl.hpConfirmedMicros[k] += a.AllocatedMicros
 				sl.hpAllocatedMicros[k] += a.AllocatedMicros
 				sl.harnessAllocatedMicros[k.harness] += a.AllocatedMicros
 				sl.projectAllocatedMicros[k.project] += a.AllocatedMicros
+				if matchesConsumer(k) {
+					pAlloc.matchedActualMicros += a.AllocatedMicros
+				}
 			}
 			for _, a := range engine.AllocateHamilton(pSlice.ConfiguredRecurringMicros, inputs) {
 				k := keyLookup[a.Key]
@@ -1505,6 +1562,9 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 				sl.hpAllocatedMicros[k] += a.AllocatedMicros
 				sl.harnessAllocatedMicros[k.harness] += a.AllocatedMicros
 				sl.projectAllocatedMicros[k.project] += a.AllocatedMicros
+				if matchesConsumer(k) {
+					pAlloc.matchedActualMicros += a.AllocatedMicros
+				}
 			}
 			for _, a := range engine.AllocateHamilton(pSlice.EstimatedPaygMicros, inputs) {
 				k := keyLookup[a.Key]
@@ -1512,7 +1572,11 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 				sl.hpAllocatedMicros[k] += a.AllocatedMicros
 				sl.harnessAllocatedMicros[k.harness] += a.AllocatedMicros
 				sl.projectAllocatedMicros[k.project] += a.AllocatedMicros
+				if matchesConsumer(k) {
+					pAlloc.matchedActualMicros += a.AllocatedMicros
+				}
 			}
+			sl.periodAllocs = append(sl.periodAllocs, pAlloc)
 		}
 
 		ledgers[sub.ID] = sl
@@ -1535,24 +1599,35 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 
 	// --- PHASE B: APPLY REPORTING FILTERS WITHOUT RE-ALLOCATING SUBSCRIPTIONS ---
 	type dayAgg struct {
-		Date                  string `json:"date"`
-		Requests              int64  `json:"requests"`
-		Failed                int64  `json:"failed"`
-		RateLimited           int64  `json:"rate_limited"`
-		InputUncachedTokens   int64  `json:"input_uncached_tokens"`
-		CacheReadTokens       int64  `json:"cache_read_tokens"`
-		CacheWriteTokens      int64  `json:"cache_write_tokens"`
-		OutputNonReasonTokens int64  `json:"output_non_reason_tokens"`
-		ReasoningTokens       int64  `json:"reasoning_tokens"`
-		CachedTokens          int64  `json:"cached_tokens"`
-		TotalTokens           int64  `json:"total_tokens"`
-		APIEquivMicros        int64  `json:"api_equiv_micros"`
+		Date                  string           `json:"date"`
+		Requests              int64            `json:"requests"`
+		Failed                int64            `json:"failed"`
+		RateLimited           int64            `json:"rate_limited"`
+		InputUncachedTokens   int64            `json:"input_uncached_tokens"`
+		CacheReadTokens       int64            `json:"cache_read_tokens"`
+		CacheWriteTokens      int64            `json:"cache_write_tokens"`
+		OutputNonReasonTokens int64            `json:"output_non_reason_tokens"`
+		ReasoningTokens       int64            `json:"reasoning_tokens"`
+		CachedTokens          int64            `json:"cached_tokens"`
+		TotalTokens           int64            `json:"total_tokens"`
+		APIEquivMicros        int64            `json:"api_equiv_micros"`
+		ActualSpendMicros     *int64           `json:"actual_spend_micros"`
+		ActualSpendByCurrency map[string]int64 `json:"actual_spend_by_currency,omitempty"`
+	}
+	type subHarnessModelSlice struct {
+		ModelID        string `json:"model_id"`
+		Requests       int64  `json:"requests"`
+		Tokens         int64  `json:"tokens"`
+		APIEquivMicros int64  `json:"api_equiv_micros"`
 	}
 	type subHarnessSlice struct {
-		HarnessID       string  `json:"harness_id"`
-		AllocatedMicros int64   `json:"allocated_micros"`
-		APIEquivMicros  int64   `json:"api_equiv_micros"`
-		SharePct        float64 `json:"share_pct"`
+		HarnessID       string                 `json:"harness_id"`
+		AllocatedMicros int64                  `json:"allocated_micros"`
+		APIEquivMicros  int64                  `json:"api_equiv_micros"`
+		Tokens          int64                  `json:"tokens"`
+		Requests        int64                  `json:"requests"`
+		SharePct        float64                `json:"share_pct"`
+		Models          []subHarnessModelSlice `json:"models,omitempty"`
 	}
 	type subAgg struct {
 		ID                              string             `json:"id"`
@@ -1568,6 +1643,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		ConfiguredRecurringMicros       int64              `json:"configured_recurring_micros"`
 		MeteredPaygMicros               int64              `json:"metered_payg_micros"`
 		ProratedFeeMicros               int64              `json:"prorated_fee_micros"`
+		UnallocatedMicros               int64              `json:"unallocated_micros"`
 		APIEquivMicros                  int64              `json:"api_equiv_micros"`
 		NetSavingsMicros                int64              `json:"net_savings_micros"`
 		BreakEvenRatio                  float64            `json:"break_even_ratio"`
@@ -1584,24 +1660,38 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		QuotaSnapshots                  []QuotaSnapshotDTO `json:"quota_snapshots"`
 	}
 	type harnessAgg struct {
-		HarnessID        string  `json:"harness_id"`
-		Requests         int64   `json:"requests"`
-		Failed           int64   `json:"failed"`
-		TotalTokens      int64   `json:"total_tokens"`
-		CacheReadTokens  int64   `json:"cache_read_tokens"`
-		InputTotalTokens int64   `json:"input_total_tokens"`
-		CacheHitPct      float64 `json:"cache_hit_pct"`
-		APIEquivMicros   int64   `json:"api_equiv_micros"`
-		AllocatedMicros  int64   `json:"allocated_micros"`
-		NetSavingsMicros int64   `json:"net_savings_micros"`
-		ShareBasisPoints int     `json:"share_basis_points"`
+		HarnessID        string                      `json:"harness_id"`
+		Currency         string                      `json:"currency"`
+		MixedCurrencies  bool                        `json:"mixed_currencies"`
+		Requests         int64                       `json:"requests"`
+		Failed           int64                       `json:"failed"`
+		TotalTokens      int64                       `json:"total_tokens"`
+		CacheReadTokens  int64                       `json:"cache_read_tokens"`
+		InputTotalTokens int64                       `json:"input_total_tokens"`
+		CacheHitPct      float64                     `json:"cache_hit_pct"`
+		APIEquivMicros   *int64                      `json:"api_equiv_micros"`
+		AllocatedMicros  *int64                      `json:"allocated_micros"`
+		NetSavingsMicros *int64                      `json:"net_savings_micros"`
+		ShareBasisPoints *int                        `json:"share_basis_points"`
+		CurrencyTotals   map[string]map[string]int64 `json:"currency_totals,omitempty"`
+		rawAPIEquiv      int64
+		rawAllocated     int64
+		allocByCur       map[string]int64
+		apiEquivByCur    map[string]int64
 	}
 	type projectAgg struct {
-		ProjectID       string `json:"project_id"`
-		Requests        int64  `json:"requests"`
-		TotalTokens     int64  `json:"total_tokens"`
-		APIEquivMicros  int64  `json:"api_equiv_micros"`
-		AllocatedMicros int64  `json:"allocated_micros"`
+		ProjectID       string                      `json:"project_id"`
+		Currency        string                      `json:"currency"`
+		MixedCurrencies bool                        `json:"mixed_currencies"`
+		Requests        int64                       `json:"requests"`
+		TotalTokens     int64                       `json:"total_tokens"`
+		APIEquivMicros  *int64                      `json:"api_equiv_micros"`
+		AllocatedMicros *int64                      `json:"allocated_micros"`
+		CurrencyTotals  map[string]map[string]int64 `json:"currency_totals,omitempty"`
+		rawAPIEquiv     int64
+		rawAllocated    int64
+		allocByCur      map[string]int64
+		apiEquivByCur   map[string]int64
 	}
 	type providerAgg struct {
 		ProviderID     string          `json:"provider_id"`
@@ -1707,7 +1797,11 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 
 		h, ok := harnessStats[f.harnessID]
 		if !ok {
-			h = &harnessAgg{HarnessID: f.harnessID}
+			h = &harnessAgg{
+				HarnessID:     f.harnessID,
+				allocByCur:    map[string]int64{},
+				apiEquivByCur: map[string]int64{},
+			}
 			harnessStats[f.harnessID] = h
 		}
 		h.Requests += f.requests
@@ -1715,16 +1809,30 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		h.TotalTokens += f.totalTokens
 		h.CacheReadTokens += f.cacheRead
 		h.InputTotalTokens += f.inputUncached + f.cacheRead
-		h.APIEquivMicros += f.apiEquivMicros
+		h.rawAPIEquiv += f.apiEquivMicros
+		fCur := f.currency
+		if fCur == "" {
+			fCur = "USD"
+		}
+		if f.apiEquivMicros != 0 {
+			h.apiEquivByCur[fCur] += f.apiEquivMicros
+		}
 
 		p, ok := projectStats[f.projectID]
 		if !ok {
-			p = &projectAgg{ProjectID: f.projectID}
+			p = &projectAgg{
+				ProjectID:     f.projectID,
+				allocByCur:    map[string]int64{},
+				apiEquivByCur: map[string]int64{},
+			}
 			projectStats[f.projectID] = p
 		}
 		p.Requests += f.requests
 		p.TotalTokens += f.totalTokens
-		p.APIEquivMicros += f.apiEquivMicros
+		p.rawAPIEquiv += f.apiEquivMicros
+		if f.apiEquivMicros != 0 {
+			p.apiEquivByCur[fCur] += f.apiEquivMicros
+		}
 
 		pa, ok := providerStats[f.providerID]
 		if !ok {
@@ -1758,13 +1866,31 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Track calendar-accurate daily actual expenditure by currency (never dividing by active traffic days!)
+	dayActualByCur := map[string]map[string]int64{}
+	addDayActual := func(dayKey, cur string, amt int64) {
+		if amt == 0 {
+			return
+		}
+		if cur == "" {
+			cur = "USD"
+		}
+		if dayActualByCur[dayKey] == nil {
+			dayActualByCur[dayKey] = map[string]int64{}
+		}
+		dayActualByCur[dayKey][cur] += amt
+		if _, exists := days[dayKey]; !exists {
+			days[dayKey] = &dayAgg{Date: dayKey}
+		}
+	}
+
 	// Attach pre-computed (unfiltered!) allocations onto filtered harnesses, projects, and subscriptions
 	var (
-		displayActualMicros      int64
-		displayConfirmedMicros   int64
-		displayConfiguredMicros  int64
-		displayMeteredMicros     int64
-		filteredAllocatedMicros  int64
+		displayActualMicros     int64
+		displayConfirmedMicros  int64
+		displayConfiguredMicros int64
+		displayMeteredMicros    int64
+		filteredAllocatedMicros int64
 	)
 
 	subList := make([]*subAgg, 0, len(ledgers))
@@ -1776,8 +1902,13 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		subCur := sl.dto.Currency
+		if subCur == "" {
+			subCur = "USD"
+		}
+
 		// Populate harness & project allocated cost from Phase A joint (harness, project) allocations
-		// Invariant under single OR combined harness + project filters!
+		// Invariant under single OR combined harness + project filters, with strict per-currency isolation!
 		var matchedSubActual, matchedSubConfirmed, matchedSubConfigured, matchedSubPayg int64
 		for k, allocAmt := range sl.hpAllocatedMicros {
 			if harnessFilter != "" && harnessFilter != "all" && k.harness != harnessFilter {
@@ -1787,10 +1918,12 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if hs, ok := harnessStats[k.harness]; ok {
-				hs.AllocatedMicros += allocAmt
+				hs.rawAllocated += allocAmt
+				hs.allocByCur[subCur] += allocAmt
 			}
 			if ps, ok := projectStats[k.project]; ok {
-				ps.AllocatedMicros += allocAmt
+				ps.rawAllocated += allocAmt
+				ps.allocByCur[subCur] += allocAmt
 			}
 			filteredAllocatedMicros += allocAmt
 			matchedSubActual += allocAmt
@@ -1799,20 +1932,59 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			matchedSubPayg += sl.hpEstimatedPaygMicros[k]
 		}
 
-		slices := make([]subHarnessSlice, 0, len(sl.harnessAllocatedMicros))
-		for hk, allocAmt := range sl.harnessAllocatedMicros {
+		// Collect all harnesses that touched this subscription (allocated OR observed usage)
+		seenSubHarnesses := map[string]struct{}{}
+		for hk := range sl.harnessAllocatedMicros {
+			seenSubHarnesses[hk] = struct{}{}
+		}
+		for hk := range sl.harnessTokens {
+			seenSubHarnesses[hk] = struct{}{}
+		}
+
+		slices := make([]subHarnessSlice, 0, len(seenSubHarnesses))
+		for hk := range seenSubHarnesses {
+			allocAmt := sl.harnessAllocatedMicros[hk]
 			sharePct := 0.0
 			if sl.exp.TotalActualMicros > 0 {
 				sharePct = math.Round(float64(allocAmt)*1000.0/float64(sl.exp.TotalActualMicros)) / 10.0
+			}
+			var modelSlices []subHarnessModelSlice
+			if hm := sl.harnessModels[hk]; len(hm) > 0 {
+				modelSlices = make([]subHarnessModelSlice, 0, len(hm))
+				for mid, ms := range hm {
+					modelSlices = append(modelSlices, subHarnessModelSlice{
+						ModelID:        mid,
+						Requests:       ms.requests,
+						Tokens:         ms.tokens,
+						APIEquivMicros: ms.apiEquivMicros,
+					})
+				}
+				sort.Slice(modelSlices, func(i, j int) bool {
+					if modelSlices[i].APIEquivMicros != modelSlices[j].APIEquivMicros {
+						return modelSlices[i].APIEquivMicros > modelSlices[j].APIEquivMicros
+					}
+					return modelSlices[i].Tokens > modelSlices[j].Tokens
+				})
+				if len(modelSlices) > 8 {
+					modelSlices = modelSlices[:8]
+				}
 			}
 			slices = append(slices, subHarnessSlice{
 				HarnessID:       hk,
 				AllocatedMicros: allocAmt,
 				APIEquivMicros:  sl.harnessApiEquiv[hk],
+				Tokens:          sl.harnessTokens[hk],
+				Requests:        sl.harnessRequests[hk],
 				SharePct:        sharePct,
+				Models:          modelSlices,
 			})
 		}
-		sort.Slice(slices, func(i, j int) bool { return slices[i].AllocatedMicros > slices[j].AllocatedMicros })
+		sort.Slice(slices, func(i, j int) bool {
+			if slices[i].AllocatedMicros != slices[j].AllocatedMicros {
+				return slices[i].AllocatedMicros > slices[j].AllocatedMicros
+			}
+			return slices[i].Tokens > slices[j].Tokens
+		})
 
 		subActual := sl.exp.TotalActualMicros
 		subConfirmed := sl.exp.ConfirmedMicros
@@ -1831,14 +2003,72 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// Populate calendar-accurate daily actual spend for this subscription
+		for _, pa := range sl.periodAllocs {
+			sliceAmt := pa.totalActualMicros
+			if consumerFiltered {
+				sliceAmt = pa.matchedActualMicros
+			}
+			if sliceAmt == 0 {
+				continue
+			}
+			if pa.isPaygEstimated {
+				// Estimated PAYG accrues on the exact UTC days where PAYG traffic occurred
+				for _, f := range factsBySub[sl.dto.ID] {
+					if f.bucketStartMs < pa.periodStartMs || f.bucketStartMs >= pa.periodEndMs {
+						continue
+					}
+					if harnessFilter != "" && harnessFilter != "all" && f.harnessID != harnessFilter {
+						continue
+					}
+					if projectFilter != "" && projectFilter != "all" && f.projectID != projectFilter {
+						continue
+					}
+					addDayActual(f.dayKey, subCur, f.apiEquivMicros)
+				}
+				continue
+			}
+			ovStart := pa.periodStartMs
+			if startMs > ovStart {
+				ovStart = startMs
+			}
+			ovEnd := pa.periodEndMs
+			if endMs < ovEnd {
+				ovEnd = endMs
+			}
+			if ovEnd <= ovStart {
+				continue
+			}
+			const dayMs = int64(24 * time.Hour / time.Millisecond)
+			firstDay := (ovStart / dayMs) * dayMs
+			var calDays []string
+			for curMs := firstDay; curMs < ovEnd && len(calDays) < 400; curMs += dayMs {
+				calDays = append(calDays, time.UnixMilli(curMs).UTC().Format("2006-01-02"))
+			}
+			if len(calDays) == 0 {
+				continue
+			}
+			base := sliceAmt / int64(len(calDays))
+			rem := sliceAmt % int64(len(calDays))
+			for idx, dk := range calDays {
+				amt := base
+				if int64(idx) < rem {
+					amt++
+				} else if rem < 0 && int64(idx) < -rem {
+					amt--
+				}
+				addDayActual(dk, subCur, amt)
+			}
+		}
+
 		displayActualMicros += subActual
 		displayConfirmedMicros += subConfirmed
 		displayConfiguredMicros += subConfigured
 		displayMeteredMicros += subMetered
-		addCurrency(sl.dto.Currency, "actual_spend_micros", subActual)
-		addCurrency(sl.dto.Currency, "confirmed_spend_micros", subConfirmed)
-		addCurrency(sl.dto.Currency, "configured_recurring_micros", subConfigured)
-		addCurrency(sl.dto.Currency, "estimated_payg_micros", subMetered)
+		addCurrency(subCur, "actual_spend_micros", subActual)
+		addCurrency(subCur, "confirmed_spend_micros", subConfirmed)
+		addCurrency(subCur, "configured_recurring_micros", subConfigured)
+		addCurrency(subCur, "estimated_payg_micros", subMetered)
 
 		// P1.1 fix: Keep selected-scope subscription metrics consistent under consumer filters,
 		// while exposing explicit whole-subscription context fields alongside them!
@@ -1874,7 +2104,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			ProviderID:                    sl.dto.ProviderID,
 			PlanName:                      sl.dto.PlanName,
 			BillingMode:                   sl.dto.BillingMode,
-			Currency:                      sl.dto.Currency,
+			Currency:                      subCur,
 			CostProvenance:                sl.dto.CostProvenance,
 			AllocationMethodUsed:          sl.allocMethodUsed,
 			AllocationStatus:              sl.allocationStatus,
@@ -1882,6 +2112,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			ConfiguredRecurringMicros:     subConfigured,
 			MeteredPaygMicros:             subMetered,
 			ProratedFeeMicros:             subActual,
+			UnallocatedMicros:             sl.unallocatedMicros,
 			APIEquivMicros:                scopeApiEquiv,
 			NetSavingsMicros:              scopeApiEquiv - subActual,
 			BreakEvenRatio:                breakEven,
@@ -1900,28 +2131,113 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(subList, func(i, j int) bool { return subList[i].APIEquivMicros > subList[j].APIEquivMicros })
 
+	// Determine fleet mixed-currency flag early so harness/project/daily aggregations enforce strict currency isolation!
+	fleetMixedCurrencies := len(currencyTotals) > 1
+	int64Ptr := func(v int64) *int64 { x := v; return &x }
+	intPtr := func(v int) *int { x := v; return &x }
+
 	harnessList := make([]*harnessAgg, 0, len(harnessStats))
 	bpInputs := make([]engine.AllocationInput, 0, len(harnessStats))
 	for _, h := range harnessStats {
-		h.NetSavingsMicros = h.APIEquivMicros - h.AllocatedMicros
 		if h.InputTotalTokens > 0 {
 			h.CacheHitPct = math.Round(float64(h.CacheReadTokens)*1000.0/float64(h.InputTotalTokens)) / 10.0
 		}
-		bpInputs = append(bpInputs, engine.AllocationInput{Key: h.HarnessID, Weight: h.AllocatedMicros})
+		// Build per-currency isolated totals for this harness
+		curSet := map[string]struct{}{}
+		for c := range h.allocByCur {
+			curSet[c] = struct{}{}
+		}
+		for c := range h.apiEquivByCur {
+			curSet[c] = struct{}{}
+		}
+		h.CurrencyTotals = make(map[string]map[string]int64, len(curSet))
+		for c := range curSet {
+			al := h.allocByCur[c]
+			eq := h.apiEquivByCur[c]
+			h.CurrencyTotals[c] = map[string]int64{
+				"allocated_micros":   al,
+				"api_equiv_micros":   eq,
+				"net_savings_micros": eq - al,
+			}
+		}
+		if len(curSet) > 1 {
+			h.MixedCurrencies = true
+			h.Currency = "MIXED"
+			// Never combine incompatible currencies into a single numeric total!
+			h.AllocatedMicros = nil
+			h.APIEquivMicros = nil
+			h.NetSavingsMicros = nil
+			h.ShareBasisPoints = nil
+		} else {
+			h.MixedCurrencies = false
+			h.Currency = "USD"
+			for c := range curSet {
+				h.Currency = c
+			}
+			h.AllocatedMicros = int64Ptr(h.rawAllocated)
+			h.APIEquivMicros = int64Ptr(h.rawAPIEquiv)
+			h.NetSavingsMicros = int64Ptr(h.rawAPIEquiv - h.rawAllocated)
+		}
+		if !fleetMixedCurrencies {
+			bpInputs = append(bpInputs, engine.AllocationInput{Key: h.HarnessID, Weight: h.rawAllocated})
+		}
 		harnessList = append(harnessList, h)
 	}
-	for _, bpRow := range engine.AllocateHamilton(filteredAllocatedMicros, bpInputs) {
-		if hs, ok := harnessStats[bpRow.Key]; ok {
-			hs.ShareBasisPoints = bpRow.ShareBasisPoints
+	if !fleetMixedCurrencies {
+		for _, bpRow := range engine.AllocateHamilton(filteredAllocatedMicros, bpInputs) {
+			if hs, ok := harnessStats[bpRow.Key]; ok {
+				hs.ShareBasisPoints = intPtr(bpRow.ShareBasisPoints)
+			}
 		}
 	}
-	sort.Slice(harnessList, func(i, j int) bool { return harnessList[i].AllocatedMicros > harnessList[j].AllocatedMicros })
+	sort.Slice(harnessList, func(i, j int) bool {
+		if !fleetMixedCurrencies && harnessList[i].rawAllocated != harnessList[j].rawAllocated {
+			return harnessList[i].rawAllocated > harnessList[j].rawAllocated
+		}
+		return harnessList[i].TotalTokens > harnessList[j].TotalTokens
+	})
 
 	projectList := make([]*projectAgg, 0, len(projectStats))
 	for _, p := range projectStats {
+		curSet := map[string]struct{}{}
+		for c := range p.allocByCur {
+			curSet[c] = struct{}{}
+		}
+		for c := range p.apiEquivByCur {
+			curSet[c] = struct{}{}
+		}
+		p.CurrencyTotals = make(map[string]map[string]int64, len(curSet))
+		for c := range curSet {
+			al := p.allocByCur[c]
+			eq := p.apiEquivByCur[c]
+			p.CurrencyTotals[c] = map[string]int64{
+				"allocated_micros":   al,
+				"api_equiv_micros":   eq,
+				"net_savings_micros": eq - al,
+			}
+		}
+		if len(curSet) > 1 {
+			p.MixedCurrencies = true
+			p.Currency = "MIXED"
+			p.AllocatedMicros = nil
+			p.APIEquivMicros = nil
+		} else {
+			p.MixedCurrencies = false
+			p.Currency = "USD"
+			for c := range curSet {
+				p.Currency = c
+			}
+			p.AllocatedMicros = int64Ptr(p.rawAllocated)
+			p.APIEquivMicros = int64Ptr(p.rawAPIEquiv)
+		}
 		projectList = append(projectList, p)
 	}
-	sort.Slice(projectList, func(i, j int) bool { return projectList[i].AllocatedMicros > projectList[j].AllocatedMicros })
+	sort.Slice(projectList, func(i, j int) bool {
+		if !fleetMixedCurrencies && projectList[i].rawAllocated != projectList[j].rawAllocated {
+			return projectList[i].rawAllocated > projectList[j].rawAllocated
+		}
+		return projectList[i].TotalTokens > projectList[j].TotalTokens
+	})
 
 	providerList := make([]*providerAgg, 0, len(providerStats))
 	for _, pa := range providerStats {
@@ -1944,6 +2260,19 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 
 	dayList := make([]*dayAgg, 0, len(days))
 	for _, d := range days {
+		byCur := dayActualByCur[d.Date]
+		if len(byCur) > 0 {
+			d.ActualSpendByCurrency = byCur
+		}
+		if !fleetMixedCurrencies {
+			var sum int64
+			for _, v := range byCur {
+				sum += v
+			}
+			d.ActualSpendMicros = int64Ptr(sum)
+		} else {
+			d.ActualSpendMicros = nil
+		}
 		dayList = append(dayList, d)
 	}
 	sort.Slice(dayList, func(i, j int) bool { return dayList[i].Date < dayList[j].Date })

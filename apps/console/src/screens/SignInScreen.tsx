@@ -80,6 +80,8 @@ export const SignInScreen: React.FC = () => {
     theme,
     setTheme,
     connection,
+    rememberServer,
+    setRememberServer,
     hasConfiguredServer,
     isReturningServer,
     signInLive,
@@ -92,7 +94,6 @@ export const SignInScreen: React.FC = () => {
 
   const [mgmtKey, setMgmtKey] = useState(connection.proxyMgmtKey);
   const [showMgmtKey, setShowMgmtKey] = useState(false);
-  const [rememberServer, setRememberServer] = useState(true);
 
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [analyticsUrl, setAnalyticsUrl] = useState(connection.analyticsBaseUrl);
@@ -502,8 +503,10 @@ export const SignInScreen: React.FC = () => {
       }
 
       // Case 6: Proxy failed and Analytics also failed / not available
+      // Simplified non-redundant feedback for invalid management key:
+      // Concise inline field error + clean alert without repeating the same sentence twice.
       if (pRes?.status === 'auth_failed') {
-        setMgmtKeyError('Check your management key and try again.');
+        setMgmtKeyError('Invalid management key.');
       }
       const details = [pRes?.technicalDetail, aRes?.technicalDetail].filter(Boolean).join(' ');
       setAuthBanner({
@@ -516,7 +519,10 @@ export const SignInScreen: React.FC = () => {
             : pRes?.status === 'timeout'
             ? 'Connection timed out'
             : 'Unable to connect',
-        message: pRes?.userMessage ?? 'Could not connect to the selected server.',
+        message:
+          pRes?.status === 'auth_failed'
+            ? 'Verify the management key configured for this server and try again.'
+            : pRes?.userMessage ?? 'Could not connect to the selected server.',
         technicalDetail: details || undefined,
         recoverable: pRes?.status === 'unreachable' || pRes?.status === 'timeout',
       });

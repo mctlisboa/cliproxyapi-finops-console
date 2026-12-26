@@ -33,18 +33,29 @@ export const LiveActivityScreen: React.FC = () => {
   const { dataMode, liveSSEEvents, syntheticSnapshot, syntheticSchedules } = useConsole();
   const [paused, setPaused] = useState(false);
   const [simTicks, setSimTicks] = useState<Array<Record<string, unknown>>>([]);
+  const [bufferedCount, setBufferedCount] = useState(0);
   const frozenLiveRef = useRef<Array<Record<string, unknown>>>([]);
+  const liveCountAtPauseRef = useRef<number>(0);
 
   useEffect(() => {
     if (!paused) {
       frozenLiveRef.current = liveSSEEvents;
+      liveCountAtPauseRef.current = liveSSEEvents.length;
+      setBufferedCount(0);
+    } else if (dataMode === 'live') {
+      const delta = Math.max(0, liveSSEEvents.length - liveCountAtPauseRef.current);
+      if (delta > 0) setBufferedCount(delta);
     }
-  }, [paused, liveSSEEvents]);
+  }, [paused, liveSSEEvents, dataMode]);
 
   useEffect(() => {
-    if (dataMode !== 'synthetic' || paused) return;
+    if (dataMode !== 'synthetic') return;
     let seq = 1;
     const timer = window.setInterval(() => {
+      if (paused) {
+        setBufferedCount((c) => c + 1);
+        return;
+      }
       const ev = generateLiveTickEvent(seq++, Date.now(), syntheticSchedules);
       setSimTicks((prev) =>
         [
@@ -95,14 +106,23 @@ export const LiveActivityScreen: React.FC = () => {
     <Flex direction="column" gap="spacing-3">
       <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
         <Flex direction="column" gap="spacing-half">
-          <Text variant="header-2">Live Activity Stream</Text>
+          <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+            <Text variant="header-2">Live Activity Stream</Text>
+            <Label size="xs" theme={paused ? 'warning' : 'success'}>
+              {paused
+                ? bufferedCount > 0
+                  ? `Paused · ${bufferedCount} buffered`
+                  : 'Paused'
+                : 'Streaming'}
+            </Label>
+          </Flex>
           <Text variant="body-1" color="secondary">
             {dataMode === 'live'
               ? 'Connected to Analytics Service Server-Sent Events (/api/v1/stream/live)'
               : 'Simulated live request completion feed (zero production proxy traffic consumed)'}
           </Text>
         </Flex>
-        <Button view="outlined" size="m" onClick={() => setPaused((p) => !p)}>
+        <Button view="outlined" size="m" onClick={() => setPaused((p) => !p)} aria-pressed={paused}>
           <Icon data={paused ? Play : Pause} size={14} />
           {paused ? 'Resume Stream' : 'Pause Stream'}
         </Button>
@@ -451,18 +471,27 @@ export const SubscriptionDetailScreen: React.FC = () => {
     dataMode,
     selectedSubscriptionId,
     liveSummary,
+    liveSubscriptions,
     syntheticSnapshot,
+    syntheticSubscriptions,
     analyticsClient,
     refreshLive,
+    resetFilters,
     setRoute,
     openHarness,
   } = useConsole();
 
+  // P0 Fix: NEVER silently fall back to subscriptions[0] when a specific selectedSubscriptionId is hidden by filters!
   const liveSub =
     dataMode === 'live'
-      ? liveSummary?.subscriptions.find((s) => s.id === selectedSubscriptionId) ??
-        liveSummary?.subscriptions[0] ??
-        null
+      ? selectedSubscriptionId
+        ? liveSummary?.subscriptions.find((s) => s.id === selectedSubscriptionId) ?? null
+        : liveSummary?.subscriptions[0] ?? null
+      : null;
+
+  const hiddenLiveSub =
+    dataMode === 'live' && selectedSubscriptionId && !liveSub
+      ? liveSubscriptions.find((s) => s.id === selectedSubscriptionId) ?? null
       : null;
 
   const [billingPeriods, setBillingPeriods] = useState<BillingPeriodDTO[]>([]);
@@ -543,7 +572,9 @@ export const SubscriptionDetailScreen: React.FC = () => {
       const updated = await analyticsClient.listBillingPeriods(liveSub.id);
       setBillingPeriods(updated.billing_periods ?? []);
       await refreshLive();
-      setChargeNotice(`Appended confirmed ${chargeType} (${chargeAmountUsd} ${liveSub.currency ?? 'USD'}) to ${chargeMonth} without overwriting prior charges.`);
+      setChargeNotice(
+        `Appended confirmed ${chargeType} (${formatMicrosCurrency(Math.round(amt * 1_000_000), liveSub.currency ?? 'USD')}) to ${chargeMonth} without overwriting prior charges.`
+      );
       setChargeDialogOpen(false);
       // Mint fresh idempotency key ONLY after confirmed success so retries reuse the same key!
       setChargeIdempotencyKey(`chg-ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
@@ -579,7 +610,9 @@ export const SubscriptionDetailScreen: React.FC = () => {
       const updated = await analyticsClient.listBillingPeriods(liveSub.id);
       setBillingPeriods(updated.billing_periods ?? []);
       await refreshLive();
-      setChargeNotice(`Reconciled invoice total for ${confirmInvoiceMonth} at ${confirmInvoiceTotalUsd} ${liveSub.currency ?? 'USD'}.`);
+      setChargeNotice(
+        `Reconciled invoice total for ${confirmInvoiceMonth} at ${formatMicrosCurrency(Math.round(amt * 1_000_000), liveSub.currency ?? 'USD')}.`
+      );
       setConfirmInvoiceOpen(false);
     } catch (err) {
       setChargeError(err instanceof Error ? err.message : 'Failed to confirm invoice total');
@@ -588,6 +621,29 @@ export const SubscriptionDetailScreen: React.FC = () => {
 
   if (dataMode === 'live') {
     if (!liveSub) {
+      if (hiddenLiveSub) {
+        return (
+          <Flex direction="column" gap="spacing-3">
+            <Flex alignItems="center" gap="spacing-2">
+              <Button view="flat" size="m" onClick={() => setRoute('subscriptions')}>
+                <Icon data={ChevronLeft} size={16} />
+                Subscriptions
+              </Button>
+              <Text variant="header-2">{hiddenLiveSub.name}</Text>
+              <Label theme="warning" size="s">Hidden by Filters</Label>
+            </Flex>
+            <StateNotice
+              kind="partial"
+              title={`Subscription "${hiddenLiveSub.name}" is excluded by the active dashboard filters`}
+              description="Billing actions are locked while this subscription is filtered out so invoices and charges can never be applied to a different subscription."
+              actionLabel="Reset Filters to View Subscription"
+              onAction={resetFilters}
+              secondaryActionLabel="Back to Subscriptions"
+              onSecondaryAction={() => setRoute('subscriptions')}
+            />
+          </Flex>
+        );
+      }
       return (
         <StateNotice
           kind="empty"
@@ -707,8 +763,8 @@ export const SubscriptionDetailScreen: React.FC = () => {
               columns={[
                 { id: 'label', name: 'Harness', accessorKey: 'label' },
                 { id: 'share', name: 'Share', cell: (r) => <span className="cpa-mono">{formatPercent(r.sharePct)}</span> },
-                { id: 'alloc', name: 'Allocated', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.allocatedMicros)}</span> },
-                { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span> },
+                { id: 'alloc', name: 'Allocated', cell: (r) => <span className="cpa-mono">{formatMicrosCurrency(r.allocatedMicros, liveSub.currency)}</span> },
+                { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosCurrency(r.apiEquivMicros, liveSub.currency)}</span> },
               ]}
             />
           </div>
@@ -777,8 +833,8 @@ export const SubscriptionDetailScreen: React.FC = () => {
                   { value: 'credit', content: 'Billing Credit (negative amount)' },
                 ]}
               />
-              <TextInput label="Confirmed Amount (USD)" type="number" value={chargeAmountUsd} onUpdate={setChargeAmountUsd} />
-              <TextInput label="Invoice Notes" placeholder="e.g. Stripe INV-2026-02" value={chargeNotes} onUpdate={setChargeNotes} />
+              <TextInput label={`Confirmed Amount (${liveSub.currency ?? 'USD'})`} type="number" value={chargeAmountUsd} onUpdate={setChargeAmountUsd} />
+              <TextInput label="Invoice Notes" placeholder={`e.g. Invoice ref (${liveSub.currency ?? 'USD'})`} value={chargeNotes} onUpdate={setChargeNotes} />
             </Flex>
           </Dialog.Body>
           <Dialog.Footer
@@ -792,10 +848,40 @@ export const SubscriptionDetailScreen: React.FC = () => {
     );
   }
 
-  const sub =
-    syntheticSnapshot.subscriptions.find((s) => s.subscription.id === selectedSubscriptionId) ??
-    syntheticSnapshot.subscriptions[0];
-  if (!sub) return <StateNotice kind="empty" title="No Subscription Selected" description="Select a subscription to inspect." />;
+  // P0 Fix: NEVER silently fall back to syntheticSnapshot.subscriptions[0] when selectedSubscriptionId is filtered out!
+  const sub = selectedSubscriptionId
+    ? syntheticSnapshot.subscriptions.find((s) => s.subscription.id === selectedSubscriptionId) ?? null
+    : syntheticSnapshot.subscriptions[0] ?? null;
+
+  if (!sub) {
+    const hiddenSyntheticSub = selectedSubscriptionId
+      ? syntheticSubscriptions.find((s) => s.id === selectedSubscriptionId) ?? null
+      : null;
+    if (hiddenSyntheticSub) {
+      return (
+        <Flex direction="column" gap="spacing-3">
+          <Flex alignItems="center" gap="spacing-2">
+            <Button view="flat" size="m" onClick={() => setRoute('subscriptions')}>
+              <Icon data={ChevronLeft} size={16} />
+              Subscriptions
+            </Button>
+            <Text variant="header-2">{hiddenSyntheticSub.name}</Text>
+            <Label theme="warning" size="s">Hidden by Filters</Label>
+          </Flex>
+          <StateNotice
+            kind="partial"
+            title={`Subscription "${hiddenSyntheticSub.name}" is excluded by the active dashboard filters`}
+            description="Reset the topbar provider or subscription filter to inspect this subscription."
+            actionLabel="Reset Filters to View Subscription"
+            onAction={resetFilters}
+            secondaryActionLabel="Back to Subscriptions"
+            onSecondaryAction={() => setRoute('subscriptions')}
+          />
+        </Flex>
+      );
+    }
+    return <StateNotice kind="empty" title="No Subscription Selected" description="Select a subscription to inspect." actionLabel="Back to Subscriptions" onAction={() => setRoute('subscriptions')} />;
+  }
 
   return (
     <Flex direction="column" gap="spacing-3">
@@ -879,6 +965,41 @@ export const SubscriptionDetailScreen: React.FC = () => {
   );
 };
 
+function renderIsolatedMoney(
+  mixed: boolean,
+  micros: number | null | undefined,
+  currency: string,
+  currencyTotals: Record<string, { allocated_micros?: number; api_equiv_micros?: number; net_savings_micros?: number }> | undefined,
+  field: 'allocated_micros' | 'api_equiv_micros' | 'net_savings_micros',
+  signed = false
+): React.ReactNode {
+  if (mixed && currencyTotals && Object.keys(currencyTotals).length > 0) {
+    return (
+      <Flex gap="spacing-1" wrap="wrap">
+        {Object.entries(currencyTotals).map(([cur, vals]) => {
+          const v = vals[field] ?? 0;
+          return (
+            <Label key={cur} size="xs" theme={signed ? (v >= 0 ? 'success' : 'danger') : 'info'}>
+              {signed && v >= 0 ? '+' : ''}
+              {formatMicrosCurrency(v, cur)}
+            </Label>
+          );
+        })}
+      </Flex>
+    );
+  }
+  if (micros == null) return <span className="cpa-mono">—</span>;
+  if (signed) {
+    return (
+      <Text variant="body-1" className="cpa-mono" color={micros >= 0 ? 'positive' : 'danger'}>
+        {micros >= 0 ? '+' : ''}
+        {formatMicrosCurrency(micros, currency)}
+      </Text>
+    );
+  }
+  return <span className="cpa-mono">{formatMicrosCurrency(micros, currency)}</span>;
+}
+
 export const HarnessesScreen: React.FC = () => {
   const { dataMode, syntheticSnapshot, liveSummary, openHarness } = useConsole();
   const [tab, setTab] = useState('harnesses');
@@ -888,24 +1009,30 @@ export const HarnessesScreen: React.FC = () => {
       return (liveSummary?.harnesses ?? []).map((h) => ({
         id: h.harness_id,
         name: h.harness_id,
+        currency: h.currency ?? 'USD',
+        mixed: Boolean(h.mixed_currencies),
+        currencyTotals: h.currency_totals,
         requests: h.requests,
         tokens: h.total_tokens,
         allocatedMicros: h.allocated_micros,
         apiEquivMicros: h.api_equiv_micros,
         savingsMicros: h.net_savings_micros,
-        sharePct: h.share_basis_points / 100,
+        sharePct: h.share_basis_points != null ? h.share_basis_points / 100 : null,
       }));
     }
     const totAlloc = syntheticSnapshot.harnesses.reduce((a, b) => a + b.allocatedActualMicros, 0);
     return syntheticSnapshot.harnesses.map((h) => ({
       id: h.harness.id,
       name: h.harness.displayName,
+      currency: 'USD',
+      mixed: false,
+      currencyTotals: undefined,
       requests: h.requests,
       tokens: h.totalTokens,
-      allocatedMicros: h.allocatedActualMicros,
-      apiEquivMicros: h.apiEquivMicros,
-      savingsMicros: h.estimatedSavingsMicros,
-      sharePct: totAlloc > 0 ? (h.allocatedActualMicros / totAlloc) * 100 : 0,
+      allocatedMicros: h.allocatedActualMicros as number | null,
+      apiEquivMicros: h.apiEquivMicros as number | null,
+      savingsMicros: h.estimatedSavingsMicros as number | null,
+      sharePct: (totAlloc > 0 ? (h.allocatedActualMicros / totAlloc) * 100 : 0) as number | null,
     }));
   }, [dataMode, liveSummary, syntheticSnapshot]);
 
@@ -914,6 +1041,9 @@ export const HarnessesScreen: React.FC = () => {
       return (liveSummary?.projects ?? []).map((p) => ({
         name: p.project_id,
         team: '—',
+        currency: p.currency ?? 'USD',
+        mixed: Boolean(p.mixed_currencies),
+        currencyTotals: p.currency_totals,
         requests: p.requests,
         allocatedMicros: p.allocated_micros,
         apiEquivMicros: p.api_equiv_micros,
@@ -923,9 +1053,12 @@ export const HarnessesScreen: React.FC = () => {
     return syntheticSnapshot.projects.map((r) => ({
       name: r.project.displayName,
       team: `${r.project.team} · ${r.project.costCentre}`,
+      currency: 'USD',
+      mixed: false,
+      currencyTotals: undefined,
       requests: r.requests,
-      allocatedMicros: r.allocatedActualMicros,
-      apiEquivMicros: r.apiEquivMicros,
+      allocatedMicros: r.allocatedActualMicros as number | null,
+      apiEquivMicros: r.apiEquivMicros as number | null,
       budgetPct: r.budgetUtilizationPct,
     }));
   }, [dataMode, liveSummary, syntheticSnapshot]);
@@ -977,17 +1110,13 @@ export const HarnessesScreen: React.FC = () => {
                 { id: 'name', name: 'Harness', accessorKey: 'name' },
                 { id: 'reqs', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
                 { id: 'toks', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.tokens)}</span> },
-                { id: 'share', name: 'Cost Share', cell: (r) => <span className="cpa-mono">{formatPercent(r.sharePct)}</span> },
-                { id: 'alloc', name: 'Allocated Actual', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.allocatedMicros)}</span> },
-                { id: 'equiv', name: 'API-Equivalent', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span> },
+                { id: 'share', name: 'Cost Share', cell: (r) => <span className="cpa-mono">{r.sharePct == null ? 'Per-FX' : formatPercent(r.sharePct)}</span> },
+                { id: 'alloc', name: 'Allocated Actual', cell: (r) => renderIsolatedMoney(r.mixed, r.allocatedMicros, r.currency, r.currencyTotals, 'allocated_micros') },
+                { id: 'equiv', name: 'API-Equivalent', cell: (r) => renderIsolatedMoney(r.mixed, r.apiEquivMicros, r.currency, r.currencyTotals, 'api_equiv_micros') },
                 {
                   id: 'savings',
                   name: 'Net Savings',
-                  cell: (r) => (
-                    <Text variant="body-1" className="cpa-mono" color={r.savingsMicros >= 0 ? 'positive' : 'danger'}>
-                      {r.savingsMicros >= 0 ? '+' : ''}{formatMicrosUsd(r.savingsMicros)}
-                    </Text>
-                  ),
+                  cell: (r) => renderIsolatedMoney(r.mixed, r.savingsMicros, r.currency, r.currencyTotals, 'net_savings_micros', true),
                 },
               ]}
             />
@@ -1018,8 +1147,8 @@ export const HarnessesScreen: React.FC = () => {
                 { id: 'proj', name: 'Project', accessorKey: 'name' },
                 { id: 'team', name: 'Team / Cost Centre', accessorKey: 'team' },
                 { id: 'reqs', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
-                { id: 'alloc', name: 'Allocated Actual', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.allocatedMicros)}</span> },
-                { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivMicros)}</span> },
+                { id: 'alloc', name: 'Allocated Actual', cell: (r) => renderIsolatedMoney(r.mixed, r.allocatedMicros, r.currency, r.currencyTotals, 'allocated_micros') },
+                { id: 'equiv', name: 'API-Equiv', cell: (r) => renderIsolatedMoney(r.mixed, r.apiEquivMicros, r.currency, r.currencyTotals, 'api_equiv_micros') },
                 {
                   id: 'budget',
                   name: 'Budget Util.',
@@ -1066,20 +1195,22 @@ export const HarnessesScreen: React.FC = () => {
 };
 
 export const HarnessDetailScreen: React.FC = () => {
-  const { dataMode, selectedHarnessId, liveSummary, syntheticSnapshot, setRoute } = useConsole();
+  const { dataMode, selectedHarnessId, liveSummary, syntheticSnapshot, resetFilters, setRoute } = useConsole();
 
   if (dataMode === 'live') {
-    const lh =
-      liveSummary?.harnesses.find((x) => x.harness_id === selectedHarnessId) ??
-      liveSummary?.harnesses[0];
+    const lh = selectedHarnessId
+      ? liveSummary?.harnesses.find((x) => x.harness_id === selectedHarnessId) ?? null
+      : liveSummary?.harnesses[0] ?? null;
     if (!lh) {
       return (
         <StateNotice
-          kind="empty"
-          title="Harness Not Found"
-          description="No live telemetry found for this harness in the active window."
-          actionLabel="Back to Harnesses"
-          onAction={() => setRoute('harnesses')}
+          kind={selectedHarnessId ? 'partial' : 'empty'}
+          title={selectedHarnessId ? `Harness "${selectedHarnessId}" is not in the active filter scope` : 'Harness Not Found'}
+          description="No live telemetry matches this harness under the current filters."
+          actionLabel={selectedHarnessId ? 'Reset Filters' : 'Back to Harnesses'}
+          onAction={selectedHarnessId ? resetFilters : () => setRoute('harnesses')}
+          secondaryActionLabel={selectedHarnessId ? 'Back to Harnesses' : undefined}
+          onSecondaryAction={selectedHarnessId ? () => setRoute('harnesses') : undefined}
         />
       );
     }
@@ -1092,15 +1223,20 @@ export const HarnessDetailScreen: React.FC = () => {
           </Button>
           <Text variant="header-2">{lh.harness_id}</Text>
           <Label theme="info" size="s">{lh.harness_id === 'unattributed' ? 'unattributed' : 'explicit'}</Label>
+          {lh.mixed_currencies && <Label theme="warning" size="s">Mixed Currencies</Label>}
         </Flex>
         <div className="cpa-metric-strip">
           <div className="cpa-metric-cell">
             <Text variant="caption-2" color="secondary">ALLOCATED ACTUAL</Text>
-            <Text variant="header-2" className="cpa-num">{formatMicrosUsd(lh.allocated_micros)}</Text>
+            <div style={{ marginTop: 4 }}>
+              {renderIsolatedMoney(Boolean(lh.mixed_currencies), lh.allocated_micros, lh.currency ?? 'USD', lh.currency_totals, 'allocated_micros')}
+            </div>
           </div>
           <div className="cpa-metric-cell">
             <Text variant="caption-2" color="secondary">API-EQUIVALENT</Text>
-            <Text variant="header-2" className="cpa-num">{formatMicrosUsd(lh.api_equiv_micros)}</Text>
+            <div style={{ marginTop: 4 }}>
+              {renderIsolatedMoney(Boolean(lh.mixed_currencies), lh.api_equiv_micros, lh.currency ?? 'USD', lh.currency_totals, 'api_equiv_micros')}
+            </div>
           </div>
           <div className="cpa-metric-cell">
             <Text variant="caption-2" color="secondary">CACHE EFFICIENCY</Text>
@@ -1115,10 +1251,22 @@ export const HarnessDetailScreen: React.FC = () => {
     );
   }
 
-  const h =
-    syntheticSnapshot.harnesses.find((x) => x.harness.id === selectedHarnessId) ??
-    syntheticSnapshot.harnesses[0];
-  if (!h) return <StateNotice kind="empty" title="No Harness Selected" description="Select a harness to inspect." />;
+  const h = selectedHarnessId
+    ? syntheticSnapshot.harnesses.find((x) => x.harness.id === selectedHarnessId) ?? null
+    : syntheticSnapshot.harnesses[0] ?? null;
+  if (!h) {
+    return (
+      <StateNotice
+        kind={selectedHarnessId ? 'partial' : 'empty'}
+        title={selectedHarnessId ? `Harness "${selectedHarnessId}" is excluded by active filters` : 'No Harness Selected'}
+        description="Reset active dashboard filters or choose another harness."
+        actionLabel={selectedHarnessId ? 'Reset Filters' : 'Back to Harnesses'}
+        onAction={selectedHarnessId ? resetFilters : () => setRoute('harnesses')}
+        secondaryActionLabel={selectedHarnessId ? 'Back to Harnesses' : undefined}
+        onSecondaryAction={selectedHarnessId ? () => setRoute('harnesses') : undefined}
+      />
+    );
+  }
 
   const modelChart = {
     series: {

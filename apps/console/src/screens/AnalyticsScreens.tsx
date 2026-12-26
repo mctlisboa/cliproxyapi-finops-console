@@ -8,7 +8,7 @@ import {
   Text,
   TextInput,
 } from '@gravity-ui/uikit';
-import { Xmark } from '@gravity-ui/icons';
+import { ChevronLeft, ChevronRight, Xmark } from '@gravity-ui/icons';
 import { ConsoleChart, ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
 import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import { computeAnalyticsSnapshot, getSyntheticEvents } from '@cliproxy-finops/synthetic-data';
@@ -21,10 +21,13 @@ export const FinancialAnalyticsScreen: React.FC = () => {
     if (dataMode === 'live') {
       return (liveSummary?.harnesses ?? []).map((h) => ({
         harness: h.harness_id,
+        currency: h.currency ?? 'USD',
+        mixed: Boolean(h.mixed_currencies),
+        currencyTotals: h.currency_totals,
         apiEquivWeightMicros: h.allocated_micros,
         tokenWeightMicros: h.allocated_micros,
         requestWeightMicros: h.allocated_micros,
-        deltaTokVsApiMicros: 0,
+        deltaTokVsApiMicros: 0 as number | null,
       }));
     }
     const events = getSyntheticEvents(syntheticSchedules);
@@ -39,22 +42,27 @@ export const FinancialAnalyticsScreen: React.FC = () => {
       const tokAlloc = tokMatch?.allocatedActualMicros ?? 0;
       return {
         harness: h.harness.displayName,
-        apiEquivWeightMicros: h.allocatedActualMicros,
-        tokenWeightMicros: tokAlloc,
-        requestWeightMicros: reqMatch?.allocatedActualMicros ?? 0,
-        deltaTokVsApiMicros: tokAlloc - h.allocatedActualMicros,
+        currency: 'USD',
+        mixed: false,
+        currencyTotals: undefined as Record<string, { allocated_micros?: number }> | undefined,
+        apiEquivWeightMicros: h.allocatedActualMicros as number | null,
+        tokenWeightMicros: tokAlloc as number | null,
+        requestWeightMicros: (reqMatch?.allocatedActualMicros ?? 0) as number | null,
+        deltaTokVsApiMicros: (tokAlloc - h.allocatedActualMicros) as number | null,
       };
     });
   }, [dataMode, liveSummary, syntheticSnapshot.filter, syntheticSchedules, syntheticSubscriptions]);
 
+  // P0 Fix: Use true calendar-accrued daily actual spend (NEVER divide period total across active traffic days!)
   const daily = useMemo(() => {
     if (dataMode === 'live') {
+      if (liveSummary?.overview.mixed_currencies) return [];
       const ds = liveSummary?.daily_series ?? [];
-      const perDayActual = ds.length > 0 ? (liveSummary?.overview.actual_spend_micros ?? 0) / ds.length : 0;
       return ds.map((d) => ({
         dayKey: d.date,
         apiUsd: Math.round(d.api_equiv_micros / 10_000) / 100,
-        actualUsd: Math.round(perDayActual / 10_000) / 100,
+        actualUsd:
+          d.actual_spend_micros != null ? Math.round(d.actual_spend_micros / 10_000) / 100 : null,
       }));
     }
     return syntheticSnapshot.dailySeries.map((d) => ({
@@ -63,6 +71,8 @@ export const FinancialAnalyticsScreen: React.FC = () => {
       actualUsd: Math.round(d.actualExpenditureMicros / 10_000) / 100,
     }));
   }, [dataMode, liveSummary, syntheticSnapshot]);
+
+  const hasCalendarActual = useMemo(() => daily.some((d) => d.actualUsd !== null), [daily]);
 
   const kpis = useMemo(() => {
     if (dataMode === 'live') {
@@ -94,8 +104,16 @@ export const FinancialAnalyticsScreen: React.FC = () => {
   const forecastChart = {
     series: {
       data: [
-        { type: 'bar-x' as const, name: 'Daily API-Equivalent ($)', data: daily.map((d) => ({ x: d.dayKey, y: d.apiUsd })) },
-        { type: 'line' as const, name: 'Daily Actual Prorated ($)', data: daily.map((d) => ({ x: d.dayKey, y: d.actualUsd })) },
+        { type: 'bar-x' as const, name: `Daily API-Equivalent (${kpis.currency})`, data: daily.map((d) => ({ x: d.dayKey, y: d.apiUsd })) },
+        ...(hasCalendarActual
+          ? [
+              {
+                type: 'line' as const,
+                name: `Daily Calendar-Accrued Spend (${kpis.currency})`,
+                data: daily.map((d) => ({ x: d.dayKey, y: d.actualUsd ?? 0 })),
+              },
+            ]
+          : []),
       ],
     },
     xAxis: { type: 'category' as const, categories: daily.map((d) => d.dayKey) },
@@ -138,9 +156,19 @@ export const FinancialAnalyticsScreen: React.FC = () => {
       </div>
 
       <div className="cpa-panel">
-        <Text variant="subheader-2">Daily Actual vs API-Equivalent Expenditure</Text>
-        {daily.length > 0 ? (
-          <ConsoleChart data={forecastChart} height={240} />
+        <Text variant="subheader-2">Daily Calendar-Accrued Spend vs API-Equivalent Value</Text>
+        {kpis.mixed ? (
+          <StateNotice
+            kind="partial"
+            title="Consolidated Daily Spend Chart Disabled for Mixed Currencies"
+            description="Filter to a single provider or subscription currency to plot daily expenditure trends without mixing incompatible FX units."
+          />
+        ) : daily.length > 0 ? (
+          <ConsoleChart
+            data={forecastChart}
+            height={240}
+            ariaLabel="Daily calendar-accrued expenditure versus API-equivalent value"
+          />
         ) : (
           <StateNotice kind="empty" title="No Priced Daily Spend Yet" description="Ingest usage events to visualize daily expenditure vs API-equivalent value." />
         )}
@@ -157,17 +185,32 @@ export const FinancialAnalyticsScreen: React.FC = () => {
           emptyMessage="No harness allocations in this window."
           columns={[
             { id: 'harness', name: 'Harness', accessorKey: 'harness' },
-            { id: 'api', name: 'Active Allocation', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.apiEquivWeightMicros)}</span> },
+            {
+              id: 'api',
+              name: 'Active Allocation',
+              cell: (r) =>
+                r.mixed && r.currencyTotals ? (
+                  <Flex gap="spacing-1" wrap="wrap">
+                    {Object.entries(r.currencyTotals).map(([cur, vals]) => (
+                      <Label key={cur} size="xs" theme="info">
+                        {formatMicrosCurrency(vals.allocated_micros ?? 0, cur)}
+                      </Label>
+                    ))}
+                  </Flex>
+                ) : (
+                  <span className="cpa-mono">{formatMicrosCurrency(r.apiEquivWeightMicros, r.currency)}</span>
+                ),
+            },
             ...(dataMode === 'synthetic'
               ? [
-                  { id: 'tok', name: 'Token Weighted', cell: (r: typeof sensitivityRows[number]) => <span className="cpa-mono">{formatMicrosUsd(r.tokenWeightMicros)}</span> },
-                  { id: 'req', name: 'Request Weighted', cell: (r: typeof sensitivityRows[number]) => <span className="cpa-mono">{formatMicrosUsd(r.requestWeightMicros)}</span> },
+                  { id: 'tok', name: 'Token Weighted', cell: (r: typeof sensitivityRows[number]) => <span className="cpa-mono">{formatMicrosCurrency(r.tokenWeightMicros, r.currency)}</span> },
+                  { id: 'req', name: 'Request Weighted', cell: (r: typeof sensitivityRows[number]) => <span className="cpa-mono">{formatMicrosCurrency(r.requestWeightMicros, r.currency)}</span> },
                   {
                     id: 'delta',
                     name: 'Delta (Token vs API-Equiv)',
                     cell: (r: typeof sensitivityRows[number]) => (
-                      <Text variant="body-1" className="cpa-mono" color={r.deltaTokVsApiMicros >= 0 ? 'warning' : 'positive'}>
-                        {r.deltaTokVsApiMicros >= 0 ? '+' : ''}{formatMicrosUsd(r.deltaTokVsApiMicros)}
+                      <Text variant="body-1" className="cpa-mono" color={(r.deltaTokVsApiMicros ?? 0) >= 0 ? 'warning' : 'positive'}>
+                        {(r.deltaTokVsApiMicros ?? 0) >= 0 ? '+' : ''}{formatMicrosCurrency(r.deltaTokVsApiMicros, r.currency)}
                       </Text>
                     ),
                   },
@@ -356,6 +399,8 @@ export const ModelComparisonScreen: React.FC = () => {
   );
 };
 
+const REQUESTS_PAGE_SIZE = 50;
+
 export const RequestExplorerScreen: React.FC = () => {
   const {
     dataMode,
@@ -370,24 +415,42 @@ export const RequestExplorerScreen: React.FC = () => {
   } = useConsole();
   const [query, setQuery] = useState(globalSearch);
   const [statusFilter, setStatusFilter] = useState('all');
+  const [page, setPage] = useState(0);
+  const [loadingPage, setLoadingPage] = useState(false);
   const [selected, setSelected] = useState<Record<string, unknown> | null>(null);
   const [serverRows, setServerRows] = useState<Array<Record<string, unknown>> | null>(null);
   const [serverTotal, setServerTotal] = useState<number>(0);
 
-  // Server-side filtered query in Live Mode inheriting all global dashboard filters
+  // Reset pagination whenever filters or search change
+  useEffect(() => {
+    setPage(0);
+  }, [dataMode, dateRange, providerId, subscriptionId, harnessId, query, statusFilter]);
+
+  // Escape closes forensic drawer
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelected(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selected]);
+
+  // P1 Fix: Server-side paginated query in Live Mode inheriting all global dashboard filters
   useEffect(() => {
     if (dataMode !== 'live') {
       setServerRows(null);
       return;
     }
     let cancelled = false;
+    setLoadingPage(true);
     const { startMs, endMs } = dateRangeToMs(dateRange);
     analyticsClient
       .listRequests({
         startMs,
         endMs: endMs + 60_000,
-        limit: 100,
-        offset: 0,
+        limit: REQUESTS_PAGE_SIZE,
+        offset: page * REQUESTS_PAGE_SIZE,
         query: query.trim() || undefined,
         status: statusFilter,
         providerId,
@@ -402,60 +465,69 @@ export const RequestExplorerScreen: React.FC = () => {
       })
       .catch(() => {
         if (!cancelled) setServerRows(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPage(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [dataMode, dateRange, providerId, subscriptionId, harnessId, analyticsClient, query, statusFilter]);
+  }, [dataMode, dateRange, providerId, subscriptionId, harnessId, analyticsClient, query, statusFilter, page]);
 
-  const normalizedRows = useMemo(() => {
+  const { pageRows, totalMatching } = useMemo(() => {
     if (dataMode === 'live') {
-      return serverRows ?? liveRequests;
+      const rows = serverRows ?? liveRequests;
+      return { pageRows: rows, totalMatching: serverTotal || rows.length };
     }
-    const raw: Array<Record<string, unknown>> = syntheticSnapshot.filteredEvents
-      .slice(-150)
-      .reverse()
-      .map((e) => ({
-        request_id: e.requestId,
-        trace_id: e.traceId,
-        requested_at_ms: e.requestedAtMs,
-        collection_source: e.collectionSource,
-        provider_id: e.providerId,
-        executed_model: e.executedModel,
-        requested_alias: e.requestedAlias,
-        is_substituted: e.isSubstituted,
-        harness_id: e.harnessId,
-        project_id: e.projectId,
-        attribution_status: e.attributionStatus,
-        latency_ms: e.latencyMs,
-        ttft_ms: e.ttftMs,
-        failed: e.failed,
-        http_status: e.httpStatus,
-        failure_category: e.failureCategory,
-        input_uncached_tokens: e.inputUncachedTokens,
-        cache_read_tokens: e.cacheReadTokens,
-        output_non_reason_tokens: e.outputNonReasonTokens,
-        reasoning_tokens: e.reasoningTokens,
-        total_tokens: e.totalTokens,
-        pricing_status: e.pricingStatus,
-        api_equiv_micros: e.apiEquivMicros,
-        safe_headers: e.safeHeaders,
-      }));
-
     const q = (query || globalSearch).trim().toLowerCase();
-    return raw.filter((r) => {
-      if (statusFilter === 'failed' && !r.failed) return false;
-      if (statusFilter === 'rate_limited' && Number(r.http_status) !== 429) return false;
-      if (statusFilter === 'unpriced' && r.pricing_status !== 'unpriced_model') return false;
-      if (!q) return true;
-      return (
-        String(r.request_id ?? '').toLowerCase().includes(q) ||
-        String(r.executed_model ?? '').toLowerCase().includes(q) ||
-        String(r.provider_id ?? '').toLowerCase().includes(q) ||
-        String(r.harness_id ?? '').toLowerCase().includes(q)
-      );
-    });
-  }, [dataMode, serverRows, liveRequests, syntheticSnapshot.filteredEvents, query, globalSearch, statusFilter]);
+    const matched = syntheticSnapshot.filteredEvents
+      .filter((e) => {
+        if (statusFilter === 'failed' && !e.failed) return false;
+        if (statusFilter === 'rate_limited' && e.httpStatus !== 429) return false;
+        if (statusFilter === 'unpriced' && e.pricingStatus !== 'unpriced_model') return false;
+        if (!q) return true;
+        return (
+          e.requestId.toLowerCase().includes(q) ||
+          e.executedModel.toLowerCase().includes(q) ||
+          e.providerId.toLowerCase().includes(q) ||
+          e.harnessId.toLowerCase().includes(q)
+        );
+      })
+      .reverse();
+
+    const start = page * REQUESTS_PAGE_SIZE;
+    const slice = matched.slice(start, start + REQUESTS_PAGE_SIZE).map((e) => ({
+      request_id: e.requestId,
+      trace_id: e.traceId,
+      requested_at_ms: e.requestedAtMs,
+      collection_source: e.collectionSource,
+      provider_id: e.providerId,
+      executed_model: e.executedModel,
+      requested_alias: e.requestedAlias,
+      is_substituted: e.isSubstituted,
+      harness_id: e.harnessId,
+      project_id: e.projectId,
+      attribution_status: e.attributionStatus,
+      latency_ms: e.latencyMs,
+      ttft_ms: e.ttftMs,
+      failed: e.failed,
+      http_status: e.httpStatus,
+      failure_category: e.failureCategory,
+      input_uncached_tokens: e.inputUncachedTokens,
+      cache_read_tokens: e.cacheReadTokens,
+      output_non_reason_tokens: e.outputNonReasonTokens,
+      reasoning_tokens: e.reasoningTokens,
+      total_tokens: e.totalTokens,
+      pricing_status: e.pricingStatus,
+      api_equiv_micros: e.apiEquivMicros,
+      safe_headers: e.safeHeaders,
+    }));
+    return { pageRows: slice, totalMatching: matched.length };
+  }, [dataMode, serverRows, serverTotal, liveRequests, syntheticSnapshot.filteredEvents, query, globalSearch, statusFilter, page]);
+
+  const totalPages = Math.max(1, Math.ceil(totalMatching / REQUESTS_PAGE_SIZE));
+  const rangeStart = totalMatching === 0 ? 0 : page * REQUESTS_PAGE_SIZE + 1;
+  const rangeEnd = Math.min(totalMatching, page * REQUESTS_PAGE_SIZE + pageRows.length);
 
   return (
     <Flex direction="column" gap="spacing-3">
@@ -463,15 +535,15 @@ export const RequestExplorerScreen: React.FC = () => {
         <Flex direction="column" gap="spacing-half">
           <Text variant="header-2">Request Explorer</Text>
           <Text variant="body-1" color="secondary">
-            Zero-prompt, zero-secret metadata forensics{dataMode === 'live' && serverTotal > 0 ? ` · ${serverTotal} matching requests` : ''} · Click any row for forensic detail
+            Zero-prompt, zero-secret metadata forensics · {formatCompactNumber(totalMatching)} matching requests · Click any row for forensic detail
           </Text>
         </Flex>
-        <Flex alignItems="center" gap="spacing-2">
+        <Flex alignItems="center" gap="spacing-2" wrap="wrap">
           <TextInput
             placeholder="Filter by request ID, model, harness..."
             value={query}
             onUpdate={setQuery}
-            style={{ width: 260 }}
+            style={{ width: 260, maxWidth: '100%' }}
           />
           <Select
             value={[statusFilter]}
@@ -488,7 +560,8 @@ export const RequestExplorerScreen: React.FC = () => {
 
       <div className="cpa-panel">
         <ConsoleTable
-          data={normalizedRows}
+          data={pageRows}
+          loading={loadingPage && pageRows.length === 0}
           onRowClick={(row) => setSelected(row)}
           emptyMessage="No requests match your current filter."
           columns={[
@@ -524,10 +597,41 @@ export const RequestExplorerScreen: React.FC = () => {
             },
           ]}
         />
+        <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2" className="cpa-pagination-bar">
+          <Text variant="caption-2" color="secondary" className="cpa-mono">
+            Showing {rangeStart}–{rangeEnd} of {totalMatching} (Page {page + 1} of {totalPages})
+          </Text>
+          <Flex alignItems="center" gap="spacing-2">
+            <Button
+              view="outlined"
+              size="s"
+              disabled={page <= 0 || loadingPage}
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+            >
+              <Icon data={ChevronLeft} size={14} />
+              Previous
+            </Button>
+            <Button
+              view="outlined"
+              size="s"
+              disabled={page + 1 >= totalPages || loadingPage}
+              onClick={() => setPage((p) => p + 1)}
+            >
+              Next
+              <Icon data={ChevronRight} size={14} />
+            </Button>
+          </Flex>
+        </Flex>
       </div>
 
       {selected && (
-        <div className="cpa-drawer-overlay" onClick={() => setSelected(null)}>
+        <div
+          className="cpa-drawer-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Request forensic detail"
+          onClick={() => setSelected(null)}
+        >
           <div className="cpa-drawer" onClick={(e) => e.stopPropagation()}>
             <div className="cpa-drawer-header">
               <Flex direction="column" gap="spacing-half">
