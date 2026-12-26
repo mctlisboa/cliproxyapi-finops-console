@@ -228,22 +228,46 @@ func (c *Collector) HealthSnapshot() map[string]any {
 		avgUs = float64(c.callbackNsSum.Load()) / float64(cnt) / 1000.0
 	}
 
+	accepted := c.accepted.Load()
+	sent := c.sent.Load()
+	dropped := c.dropped.Load()
+	received := accepted + dropped
+	pending := int64(qLen)
+	if accepted > sent {
+		if diff := accepted - sent; diff > pending {
+			pending = diff
+		}
+	}
+	completenessPct := 100.0
+	if received > 0 {
+		completenessPct = float64(int64(float64(accepted)*1000000.0/float64(received))) / 10000.0
+	}
+	finStatus := "complete"
+	if dropped > 0 {
+		finStatus = "incomplete"
+	} else if status != "healthy" {
+		finStatus = "degraded"
+	}
+
 	return map[string]any{
-		"plugin":             "finops-usage-observer",
-		"version":            PluginVersion,
-		"status":             status,
-		"proxy_instance_id":  cfg.ProxyInstanceID,
-		"analytics_endpoint": cfg.AnalyticsEndpoint,
-		"buffer_depth":       qLen,
-		"buffer_capacity":    qCap,
-		"spool_bytes":        spoolBytes,
-		"max_spool_bytes":    int64(cfg.MaxSpoolMB) * 1024 * 1024,
-		"events_accepted":    c.accepted.Load(),
-		"events_sent":        c.sent.Load(),
-		"events_dropped":     c.dropped.Load(),
-		"avg_callback_us":    avgUs,
-		"last_error":         lastErr,
-		"lossless_guarantee": true,
+		"plugin":                     "finops-usage-observer",
+		"version":                    PluginVersion,
+		"status":                     status,
+		"proxy_instance_id":          cfg.ProxyInstanceID,
+		"analytics_endpoint":         cfg.AnalyticsEndpoint,
+		"buffer_depth":               qLen,
+		"buffer_capacity":            qCap,
+		"spool_bytes":                spoolBytes,
+		"max_spool_bytes":            int64(cfg.MaxSpoolMB) * 1024 * 1024,
+		"events_received":            received,
+		"events_accepted":            accepted,
+		"events_sent":                sent,
+		"events_pending":             pending,
+		"events_dropped":             dropped,
+		"completeness_pct":           completenessPct,
+		"financial_reporting_status": finStatus,
+		"avg_callback_us":            avgUs,
+		"last_error":                 lastErr,
 	}
 }
 
@@ -383,17 +407,18 @@ func (c *Collector) sendHeartbeat() {
 	}
 	snap := c.HealthSnapshot()
 	payload, err := json.Marshal(map[string]any{
-		"proxy_instance_id":  snap["proxy_instance_id"],
-		"collector_kind":     "native_plugin",
-		"collector_version":  PluginVersion,
-		"status":             snap["status"],
-		"buffer_depth":       snap["buffer_depth"],
-		"spool_bytes":        snap["spool_bytes"],
-		"events_accepted":    snap["events_accepted"],
-		"events_dropped":     snap["events_dropped"],
-		"avg_callback_us":    snap["avg_callback_us"],
-		"last_error":         snap["last_error"],
-		"lossless_guarantee": true,
+		"proxy_instance_id":          snap["proxy_instance_id"],
+		"collector_kind":             "native_plugin",
+		"collector_version":          PluginVersion,
+		"status":                     snap["status"],
+		"buffer_depth":               snap["buffer_depth"],
+		"spool_bytes":                snap["spool_bytes"],
+		"events_accepted":            snap["events_accepted"],
+		"events_dropped":             snap["events_dropped"],
+		"completeness_pct":           snap["completeness_pct"],
+		"financial_reporting_status": snap["financial_reporting_status"],
+		"avg_callback_us":            snap["avg_callback_us"],
+		"last_error":                 snap["last_error"],
 	})
 	if err != nil {
 		return

@@ -48,12 +48,19 @@ export const OverviewScreen: React.FC = () => {
         cachedTokens: ov.cache_read_tokens,
         reasoningTokens: ov.reasoning_tokens,
         actualSpendMicros: ov.actual_spend_micros,
+        confirmedSpendMicros: ov.confirmed_spend_micros ?? 0,
+        configuredRecurringMicros: ov.configured_recurring_micros ?? 0,
+        meteredPaygMicros: ov.metered_payg_micros ?? 0,
         apiEquivMicros: ov.api_equiv_micros,
         netSavingsMicros: ov.net_savings_micros,
         avgLatencyMs: ov.p50_latency_ms,
         p95LatencyMs: ov.p95_latency_ms,
         pricingCoveragePct: ov.pricing_coverage_pct,
         attributionCoveragePct: ov.attribution_coverage_pct,
+        completenessPct: ov.collection_completeness_pct ?? liveHealth?.collection_completeness_pct ?? 100,
+        financialReportingStatus:
+          ov.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? 'complete',
+        mixedCurrencies: Boolean(ov.mixed_currencies),
         reconciled: liveSummary.reconciliation.reconciled,
         residualMicros: liveSummary.reconciliation.residual_micros,
         underutilizedSubs: liveSummary.subscriptions.filter((s) => s.underutilized),
@@ -69,12 +76,18 @@ export const OverviewScreen: React.FC = () => {
       cachedTokens: ov.cacheReadTokens,
       reasoningTokens: ov.reasoningTokens,
       actualSpendMicros: ov.actualExpenditureMicros,
+      confirmedSpendMicros: 0,
+      configuredRecurringMicros: ov.actualExpenditureMicros,
+      meteredPaygMicros: 0,
       apiEquivMicros: ov.apiEquivMicros,
       netSavingsMicros: ov.estimatedSavingsMicros,
       avgLatencyMs: ov.avgLatencyMs,
       p95LatencyMs: ov.p95LatencyMs,
       pricingCoveragePct: ov.pricingCoveragePct,
       attributionCoveragePct: ov.attributionCoveragePct,
+      completenessPct: 100,
+      financialReportingStatus: 'complete' as const,
+      mixedCurrencies: false,
       reconciled: syntheticSnapshot.reconciliation.reconciled,
       residualMicros: syntheticSnapshot.reconciliation.residualMicros,
       underutilizedSubs: syntheticSnapshot.subscriptions
@@ -122,6 +135,18 @@ export const OverviewScreen: React.FC = () => {
   }, [dailyData, metrics.actualSpendMicros]);
 
   const providerRows = useMemo(() => {
+    if (dataMode === 'live' && liveSummary) {
+      if (liveSummary.providers && liveSummary.providers.length > 0) {
+        return liveSummary.providers.map((p) => ({
+          provider: p.provider_id,
+          requests: p.requests,
+          failed: p.failed,
+          tokens: p.total_tokens,
+          apiEquivMicros: p.api_equiv_micros,
+          p95: p.p95_latency_ms,
+        }));
+      }
+    }
     const map = new Map<string, { provider: string; requests: number; failed: number; tokens: number; apiEquivMicros: number; p95: number }>();
     if (dataMode === 'live' && liveSummary) {
       for (const m of liveSummary.models) {
@@ -262,6 +287,23 @@ export const OverviewScreen: React.FC = () => {
         </SegmentedRadioGroup>
       </Flex>
 
+      {metrics.financialReportingStatus === 'incomplete' && (
+        <Alert
+          theme="danger"
+          title={`Financial Reporting Status: INCOMPLETE (${metrics.completenessPct.toFixed(2)}% collection completeness)`}
+          message="One or more telemetry collectors dropped events during buffer saturation or spool overflow. Reported spend allocations reflect only captured traffic."
+          actions={<Alert.Action onClick={() => setRoute('plugins')}>Inspect Collector Health</Alert.Action>}
+        />
+      )}
+
+      {metrics.mixedCurrencies && (
+        <Alert
+          theme="warning"
+          title="Multiple Billing Currencies Active"
+          message="Your active subscriptions use different currencies. Review per-currency totals before comparing consolidated USD figures."
+        />
+      )}
+
       {metrics.pricingCoveragePct < 100 && (
         <Alert
           theme="warning"
@@ -312,17 +354,25 @@ export const OverviewScreen: React.FC = () => {
               <Text variant="caption-2" color="secondary">HMAC client key mapped</Text>
             </div>
             <div className="cpa-metric-cell">
-              <Text variant="caption-2" color="secondary">COLLECTION HEALTH</Text>
+              <Text variant="caption-2" color="secondary">COLLECTION COMPLETENESS</Text>
               <Flex alignItems="center" gap="spacing-1">
-                <Label theme="success" size="xs" icon={<Icon data={CircleCheck} size={12} />}>
-                  {dataMode === 'live'
-                    ? liveHealth?.collectors?.[0]?.status ?? 'ready'
-                    : 'native_plugin'}
+                <Label
+                  theme={
+                    metrics.financialReportingStatus === 'incomplete'
+                      ? 'danger'
+                      : metrics.financialReportingStatus === 'degraded'
+                      ? 'warning'
+                      : 'success'
+                  }
+                  size="xs"
+                  icon={<Icon data={metrics.financialReportingStatus === 'complete' ? CircleCheck : TriangleExclamation} size={12} />}
+                >
+                  {metrics.financialReportingStatus.toUpperCase()} · {metrics.completenessPct.toFixed(2)}%
                 </Label>
               </Flex>
               <Text variant="caption-2" color="secondary">
                 {dataMode === 'live'
-                  ? `DB: ${liveHealth?.db_driver ?? 'sqlite'} · 0 dropped`
+                  ? `DB: ${liveHealth?.db_driver ?? 'sqlite'} · ${liveHealth?.collectors?.reduce((a, c) => a + c.events_dropped, 0) ?? 0} dropped`
                   : 'Buffer 1.2% · 0 dropped'}
               </Text>
             </div>
@@ -374,6 +424,37 @@ export const OverviewScreen: React.FC = () => {
                       </Flex>
                     );
                   })
+                ) : (liveSummary?.subscriptions ?? []).some((s) => (s.quota_snapshots?.length ?? 0) > 0) ? (
+                  (liveSummary?.subscriptions ?? []).slice(0, 5).map((s) => {
+                    const top = [...(s.quota_snapshots ?? [])].sort(
+                      (a, b) => (b.utilization_pct ?? -1) - (a.utilization_pct ?? -1)
+                    )[0];
+                    const pct = top?.utilization_pct ?? null;
+                    const fillClass =
+                      (pct ?? 0) >= 85 ? 'cpa-bar-fill-danger' : (pct ?? 0) >= 65 ? 'cpa-bar-fill-warn' : 'cpa-bar-fill-ok';
+                    return (
+                      <Flex
+                        key={s.id}
+                        direction="column"
+                        gap="spacing-half"
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => openSubscription(s.id)}
+                      >
+                        <Flex justifyContent="space-between" alignItems="center" gap="spacing-1">
+                          <Text variant="body-1" ellipsis>{s.name}</Text>
+                          <Flex alignItems="center" gap="spacing-1">
+                            <ProvenanceLabel provenance={top?.provenance ?? 'unknown'} />
+                            <Text variant="caption-2" className="cpa-mono">
+                              {pct === null ? 'Unknown' : `${Math.round(pct)}%`}
+                            </Text>
+                          </Flex>
+                        </Flex>
+                        <div className="cpa-bar-track">
+                          <div className={fillClass} style={{ width: `${Math.min(100, pct ?? 0)}%` }} />
+                        </div>
+                      </Flex>
+                    );
+                  })
                 ) : (
                   <Text variant="body-1" color="secondary">
                     Live provider quota snapshots populate automatically as upstream rate-limit headers or provider quota adapters report windows. Unknown quotas are never fabricated from token counts.
@@ -416,7 +497,11 @@ export const OverviewScreen: React.FC = () => {
             <div className="cpa-hero-cell">
               <Text variant="caption-2" color="secondary">ACTUAL EXPENDITURE</Text>
               <Text variant="display-1" className="cpa-num">{formatMicrosUsd(metrics.actualSpendMicros)}</Text>
-              <Text variant="caption-2" color="secondary">Prorated recurring + metered PAYG</Text>
+              <Text variant="caption-2" color="secondary">
+                {dataMode === 'live'
+                  ? `Confirmed: ${formatMicrosUsd(metrics.confirmedSpendMicros)} · Recurring: ${formatMicrosUsd(metrics.configuredRecurringMicros)}`
+                  : 'Calendar billing ledger + metered PAYG'}
+              </Text>
             </div>
             <div className="cpa-hero-cell">
               <Text variant="caption-2" color="secondary">API-EQUIVALENT VALUE</Text>
@@ -486,7 +571,24 @@ export const OverviewScreen: React.FC = () => {
                     actions={<Alert.Action onClick={() => openSubscription(s.id)}>Inspect Seat</Alert.Action>}
                   />
                 ))}
-                {metrics.pricingCoveragePct < 100 && (
+                {metrics.financialReportingStatus === 'incomplete' && (
+        <Alert
+          theme="danger"
+          title={`Financial Reporting Status: INCOMPLETE (${metrics.completenessPct.toFixed(2)}% collection completeness)`}
+          message="One or more telemetry collectors dropped events during buffer saturation or spool overflow. Reported spend allocations reflect only captured traffic."
+          actions={<Alert.Action onClick={() => setRoute('plugins')}>Inspect Collector Health</Alert.Action>}
+        />
+      )}
+
+      {metrics.mixedCurrencies && (
+        <Alert
+          theme="warning"
+          title="Multiple Billing Currencies Active"
+          message="Your active subscriptions use different currencies. Review per-currency totals before comparing consolidated USD figures."
+        />
+      )}
+
+      {metrics.pricingCoveragePct < 100 && (
                   <Alert
                     theme="info"
                     title="Unpriced Model Exposure"

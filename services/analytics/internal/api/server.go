@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"math/big"
 	"net/http"
 	"sort"
 	"strconv"
@@ -25,12 +24,11 @@ import (
 )
 
 const (
-	ServiceVersion  = "1.0.0"
-	maxSSEClients   = 100
-	maxSSETickets   = 1024
-	sseTicketTTL    = 30 * time.Second
-	maxSummaryRows  = 250_000
-	latencyCapCount = 20_000
+	ServiceVersion = "1.0.0"
+	maxSSEClients  = 100
+	maxSSETickets  = 1024
+	sseTicketTTL   = 30 * time.Second
+	hourMs         = int64(3600 * 1000)
 )
 
 type Server struct {
@@ -103,9 +101,9 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) registerRoutes() {
-	// Unauthenticated liveness probe (minimal payload, zero operational metadata leakage)
+	// Unauthenticated liveness probe (minimal payload)
 	s.mux.HandleFunc("GET /api/v1/health", s.handleLiveness)
-	// Authenticated operational health & collector status
+	// Authenticated operational status & measurable collection completeness
 	s.mux.HandleFunc("GET /api/v1/status", s.handleStatus)
 
 	s.mux.HandleFunc("POST /api/v1/ingest/usage-batch", s.handleIngestBatch)
@@ -113,15 +111,30 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/summary", s.handleSummary)
 	s.mux.HandleFunc("GET /api/v1/requests", s.handleListRequests)
 
+	// Subscriptions & Billing Period Ledger (H1.4)
 	s.mux.HandleFunc("GET /api/v1/subscriptions", s.handleListSubscriptions)
 	s.mux.HandleFunc("PUT /api/v1/subscriptions/{id}", s.handleUpsertSubscription)
 	s.mux.HandleFunc("DELETE /api/v1/subscriptions/{id}", s.handleDeleteSubscription)
+	s.mux.HandleFunc("GET /api/v1/subscriptions/{id}/billing-periods", s.handleListBillingPeriods)
+	s.mux.HandleFunc("PUT /api/v1/billing-periods/{id}", s.handleUpsertBillingPeriod)
+	s.mux.HandleFunc("POST /api/v1/billing-periods/{id}/charges", s.handleAddSubscriptionCharge)
 
+	// Upstream Account Registry & Time-Windowed Subscription Links (H1.2)
+	s.mux.HandleFunc("GET /api/v1/upstream-accounts", s.handleListUpstreamAccounts)
+	s.mux.HandleFunc("PUT /api/v1/upstream-accounts/{id}", s.handleUpsertUpstreamAccount)
+	s.mux.HandleFunc("POST /api/v1/upstream-accounts/{id}/subscription-link", s.handleLinkAccountSubscription)
+
+	// Quota Snapshots (H1.7)
+	s.mux.HandleFunc("GET /api/v1/quotas", s.handleListQuotas)
+	s.mux.HandleFunc("POST /api/v1/quotas", s.handleRecordQuotaSnapshot)
+
+	// Pricing & Re-pricing
 	s.mux.HandleFunc("GET /api/v1/pricing", s.handleListPricing)
 	s.mux.HandleFunc("PUT /api/v1/pricing/{id}", s.handleUpsertPricing)
 	s.mux.HandleFunc("DELETE /api/v1/pricing/{id}", s.handleDeletePricing)
 	s.mux.HandleFunc("POST /api/v1/pricing/reprice", s.handleReprice)
 
+	// Client Key HMAC Attribution
 	s.mux.HandleFunc("GET /api/v1/client-identities", s.handleListClientIdentities)
 	s.mux.HandleFunc("PUT /api/v1/client-identities/{id}", s.handleUpsertClientIdentity)
 	s.mux.HandleFunc("DELETE /api/v1/client-identities/{id}", s.handleDeleteClientIdentity)
@@ -215,17 +228,18 @@ type IngestBatchRequest struct {
 }
 
 type HeartbeatRequest struct {
-	ProxyInstanceID   string  `json:"proxy_instance_id"`
-	CollectorKind     string  `json:"collector_kind"`
-	CollectorVersion  string  `json:"collector_version"`
-	Status            string  `json:"status"`
-	BufferDepth       int     `json:"buffer_depth"`
-	SpoolBytes        int64   `json:"spool_bytes"`
-	EventsAccepted    int64   `json:"events_accepted"`
-	EventsDropped     int64   `json:"events_dropped"`
-	AvgCallbackUs     float64 `json:"avg_callback_us"`
-	LastError         string  `json:"last_error"`
-	LosslessGuarantee bool    `json:"lossless_guarantee"`
+	ProxyInstanceID          string  `json:"proxy_instance_id"`
+	CollectorKind            string  `json:"collector_kind"`
+	CollectorVersion         string  `json:"collector_version"`
+	Status                   string  `json:"status"`
+	BufferDepth              int     `json:"buffer_depth"`
+	SpoolBytes               int64   `json:"spool_bytes"`
+	EventsAccepted           int64   `json:"events_accepted"`
+	EventsDropped            int64   `json:"events_dropped"`
+	AvgCallbackUs            float64 `json:"avg_callback_us"`
+	LastError                string  `json:"last_error"`
+	CompletenessPct          float64 `json:"completeness_pct,omitempty"`
+	FinancialReportingStatus string  `json:"financial_reporting_status,omitempty"`
 }
 
 type SubscriptionDTO struct {
@@ -239,9 +253,65 @@ type SubscriptionDTO struct {
 	OverageMicros    int64             `json:"overage_micros"`
 	BillingFrequency string            `json:"billing_frequency"`
 	BillingAnchorDay int               `json:"billing_anchor_day"`
+	ActivatedAtMs    int64             `json:"activated_at_ms,omitempty"`
+	CancelledAtMs    *int64            `json:"cancelled_at_ms,omitempty"`
 	CostProvenance   string            `json:"cost_provenance"`
 	AllocationMethod string            `json:"allocation_method"`
 	Labels           map[string]string `json:"labels"`
+}
+
+type BillingPeriodDTO struct {
+	ID                   string `json:"id"`
+	SubscriptionID       string `json:"subscription_id"`
+	PeriodStartMs        int64  `json:"period_start_ms"`
+	PeriodEndMs          int64  `json:"period_end_ms"`
+	Status               string `json:"status"`
+	Currency             string `json:"currency"`
+	BaseFeeMicros        int64  `json:"base_fee_micros"`
+	OverageMicros        int64  `json:"overage_micros"`
+	ConfirmedTotalMicros *int64 `json:"confirmed_total_micros"`
+	ConfirmedChargesSum  int64  `json:"confirmed_charges_sum_micros"`
+}
+
+type SubscriptionChargeDTO struct {
+	ID              string `json:"id"`
+	BillingPeriodID string `json:"billing_period_id"`
+	ChargeType      string `json:"charge_type"` // base_fee | overage | credit | tax | payg_invoice
+	Provenance      string `json:"provenance"`  // confirmed | configured_estimate
+	Currency        string `json:"currency"`
+	AmountMicros    int64  `json:"amount_micros"`
+	ChargedAtMs     int64  `json:"charged_at_ms"`
+	Notes           string `json:"notes"`
+}
+
+type UpstreamAccountDTO struct {
+	ID                   string `json:"id"`
+	ProxyInstanceID      string `json:"proxy_instance_id"`
+	ProviderID           string `json:"provider_id"`
+	AuthID               string `json:"auth_id"`
+	AuthIndex            string `json:"auth_index"`
+	AccountLabel         string `json:"account_label"`
+	AuthType             string `json:"auth_type"`
+	Status               string `json:"status"`
+	FirstSeenAtMs        int64  `json:"first_seen_at_ms"`
+	RetiredAtMs          *int64 `json:"retired_at_ms,omitempty"`
+	ActiveSubscriptionID string `json:"active_subscription_id"`
+}
+
+type QuotaSnapshotDTO struct {
+	ID                int64    `json:"id,omitempty"`
+	UpstreamAccountID string   `json:"upstream_account_id"`
+	SubscriptionID    string   `json:"subscription_id,omitempty"`
+	ObservedAtMs      int64    `json:"observed_at_ms"`
+	WindowKind        string   `json:"window_kind"`
+	ModelScope        string   `json:"model_scope"`
+	Provenance        string   `json:"provenance"` // provider_reported | local_count | estimated | unknown
+	UtilizationPct    *float64 `json:"utilization_pct"`
+	RemainingUnits    *int64   `json:"remaining_units"`
+	LimitUnits        *int64   `json:"limit_units"`
+	UnitLabel         string   `json:"unit_label"`
+	ResetsAtMs        *int64   `json:"resets_at_ms"`
+	RateLimited       bool     `json:"rate_limited"`
 }
 
 type PricingScheduleDTO struct {
@@ -277,6 +347,20 @@ type ClientIdentityDTO struct {
 	Status          string `json:"status"`
 }
 
+type collectorHealthSummary struct {
+	ProxyInstanceID          string  `json:"proxy_instance_id"`
+	CollectorKind            string  `json:"collector_kind"`
+	Status                   string  `json:"status"`
+	ReportedAtMs             int64   `json:"reported_at_ms"`
+	BufferDepth              int     `json:"buffer_depth"`
+	SpoolBytes               int64   `json:"spool_bytes"`
+	EventsAccepted           int64   `json:"events_accepted"`
+	EventsDropped            int64   `json:"events_dropped"`
+	AvgCallbackUs            float64 `json:"avg_callback_us"`
+	CompletenessPct          float64 `json:"completeness_pct"`
+	FinancialReportingStatus string  `json:"financial_reporting_status"`
+}
+
 // --- Handlers ---
 
 func (s *Server) handleLiveness(w http.ResponseWriter, r *http.Request) {
@@ -287,28 +371,10 @@ func (s *Server) handleLiveness(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	var totalEvents int64
-	_ = s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_events`).Scan(&totalEvents)
-	var lastIngested sql.NullInt64
-	_ = s.store.SQL.QueryRowContext(ctx, `SELECT MAX(ingested_at) FROM usage_events`).Scan(&lastIngested)
-
-	type collectorRow struct {
-		ProxyInstanceID   string  `json:"proxy_instance_id"`
-		CollectorKind     string  `json:"collector_kind"`
-		Status            string  `json:"status"`
-		ReportedAtMs      int64   `json:"reported_at_ms"`
-		BufferDepth       int     `json:"buffer_depth"`
-		SpoolBytes        int64   `json:"spool_bytes"`
-		EventsAccepted    int64   `json:"events_accepted"`
-		EventsDropped     int64   `json:"events_dropped"`
-		AvgCallbackUs     float64 `json:"avg_callback_us"`
-		LosslessGuarantee bool    `json:"lossless_guarantee"`
-	}
-	collectors := []collectorRow{}
+func (s *Server) loadCollectorHealth(ctx context.Context) ([]collectorHealthSummary, float64, string) {
+	collectors := []collectorHealthSummary{}
 	rows, err := s.store.SQL.QueryContext(ctx, `
-		SELECT h.proxy_instance_id, h.collector_kind, h.status, h.reported_at, h.buffer_depth, h.spool_bytes, h.events_accepted, h.events_dropped, h.avg_callback_us, h.lossless_guarantee
+		SELECT h.proxy_instance_id, h.collector_kind, h.status, h.reported_at, h.buffer_depth, h.spool_bytes, h.events_accepted, h.events_dropped, h.avg_callback_us
 		FROM collector_heartbeats h
 		INNER JOIN (
 			SELECT proxy_instance_id, MAX(id) AS max_id
@@ -317,17 +383,59 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		) latest ON h.id = latest.max_id
 		ORDER BY h.reported_at DESC
 	`)
+	var sumAccepted, sumDropped int64
+	hasQueueCollector := false
+	hasDegraded := false
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
-			var cr collectorRow
-			var lg int
-			if scanErr := rows.Scan(&cr.ProxyInstanceID, &cr.CollectorKind, &cr.Status, &cr.ReportedAtMs, &cr.BufferDepth, &cr.SpoolBytes, &cr.EventsAccepted, &cr.EventsDropped, &cr.AvgCallbackUs, &lg); scanErr == nil {
-				cr.LosslessGuarantee = lg != 0
+			var cr collectorHealthSummary
+			if scanErr := rows.Scan(&cr.ProxyInstanceID, &cr.CollectorKind, &cr.Status, &cr.ReportedAtMs, &cr.BufferDepth, &cr.SpoolBytes, &cr.EventsAccepted, &cr.EventsDropped, &cr.AvgCallbackUs); scanErr == nil {
+				totalSeen := cr.EventsAccepted + cr.EventsDropped
+				if totalSeen > 0 {
+					cr.CompletenessPct = math.Round(float64(cr.EventsAccepted)*1000000.0/float64(totalSeen)) / 10000.0
+				} else {
+					cr.CompletenessPct = 100.0
+				}
+				if cr.EventsDropped > 0 || strings.HasPrefix(cr.CollectorKind, "queue_") {
+					cr.FinancialReportingStatus = "incomplete"
+				} else if cr.Status == "spooling" || cr.Status == "degraded" || cr.Status == "error" {
+					cr.FinancialReportingStatus = "degraded"
+				} else {
+					cr.FinancialReportingStatus = "complete"
+				}
+				sumAccepted += cr.EventsAccepted
+				sumDropped += cr.EventsDropped
+				if strings.HasPrefix(cr.CollectorKind, "queue_") {
+					hasQueueCollector = true
+				}
+				if cr.Status == "spooling" || cr.Status == "degraded" || cr.Status == "error" {
+					hasDegraded = true
+				}
 				collectors = append(collectors, cr)
 			}
 		}
 	}
+	overallPct := 100.0
+	if sumAccepted+sumDropped > 0 {
+		overallPct = math.Round(float64(sumAccepted)*1000000.0/float64(sumAccepted+sumDropped)) / 10000.0
+	}
+	overallStatus := "complete"
+	if sumDropped > 0 || hasQueueCollector {
+		overallStatus = "incomplete"
+	} else if hasDegraded {
+		overallStatus = "degraded"
+	}
+	return collectors, overallPct, overallStatus
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var totalEvents int64
+	_ = s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_events`).Scan(&totalEvents)
+	var lastIngested sql.NullInt64
+	_ = s.store.SQL.QueryRowContext(ctx, `SELECT MAX(ingested_at) FROM usage_events`).Scan(&lastIngested)
+	collectors, overallPct, overallStatus := s.loadCollectorHealth(ctx)
 
 	var lastPtr *int64
 	if lastIngested.Valid {
@@ -335,14 +443,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		lastPtr = &v
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":              "ok",
-		"version":             ServiceVersion,
-		"db_driver":           s.store.Driver,
-		"db_size_bytes":       s.store.DBFileSize(),
-		"total_events":        totalEvents,
-		"last_ingested_at_ms": lastPtr,
-		"hmac_salt_ephemeral": s.cfg.HMACSaltEphemeral,
-		"collectors":          collectors,
+		"status":                     "ok",
+		"version":                    ServiceVersion,
+		"db_driver":                  s.store.Driver,
+		"db_size_bytes":              s.store.DBFileSize(),
+		"total_events":               totalEvents,
+		"last_ingested_at_ms":        lastPtr,
+		"hmac_salt_ephemeral":        s.cfg.HMACSaltEphemeral,
+		"collection_completeness_pct": overallPct,
+		"financial_reporting_status": overallStatus,
+		"collectors":                 collectors,
 	})
 }
 
@@ -365,14 +475,15 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	s.ensureProxyInstance(ctx, s.store.SQL, req.ProxyInstanceID, req.CollectorKind, now)
 
-	lg := 0
-	if req.LosslessGuarantee {
-		lg = 1
+	// Store 0 in legacy lossless_guarantee column whenever any drops occurred or queue collector is used
+	completeInt := 1
+	if req.EventsDropped > 0 || strings.HasPrefix(req.CollectorKind, "queue_") {
+		completeInt = 0
 	}
 	_, err := s.store.SQL.ExecContext(ctx, s.store.Rebind(`
 		INSERT INTO collector_heartbeats(proxy_instance_id, collector_kind, collector_version, reported_at, status, buffer_depth, spool_bytes, events_accepted, events_dropped, avg_callback_us, last_error, lossless_guarantee)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`), req.ProxyInstanceID, req.CollectorKind, req.CollectorVersion, now, req.Status, req.BufferDepth, req.SpoolBytes, req.EventsAccepted, req.EventsDropped, req.AvgCallbackUs, req.LastError, lg)
+	`), req.ProxyInstanceID, req.CollectorKind, req.CollectorVersion, now, req.Status, req.BufferDepth, req.SpoolBytes, req.EventsAccepted, req.EventsDropped, req.AvgCallbackUs, req.LastError, completeInt)
 	if err != nil {
 		internalError(w, "record heartbeat", err)
 		return
@@ -426,6 +537,220 @@ func (s *Server) IngestFromQueue(ctx context.Context, source string, recs []coll
 	return acc, dedup, err
 }
 
+// resolveOrCreateUpstreamAccount maps (proxy_instance_id, provider_id, auth_id, auth_index, account_id)
+// to a stable upstream_accounts.id without ever storing secret credentials.
+func (s *Server) resolveOrCreateUpstreamAccount(
+	ctx context.Context,
+	tx *sql.Tx,
+	instID, provID, authID, authIndex, accountID, authType string,
+	now int64,
+) (string, error) {
+	authID = strings.TrimSpace(authID)
+	authIndex = strings.TrimSpace(authIndex)
+	accountID = strings.TrimSpace(accountID)
+	if authID == "" && authIndex == "" && accountID == "" {
+		return "", nil
+	}
+	rawKey := provID + "|" + authID + "|" + authIndex + "|" + accountID
+	acctHash := engine.HMACKeyHash(s.cfg.HMACSalt, rawKey)
+
+	var existingID string
+	err := tx.QueryRowContext(ctx, s.store.Rebind(`
+		SELECT id FROM upstream_accounts
+		WHERE proxy_instance_id = ? AND provider_id = ? AND account_key_hash = ?
+		LIMIT 1
+	`), instID, provID, acctHash).Scan(&existingID)
+	if err == nil && existingID != "" {
+		return existingID, nil
+	}
+	// Also check explicit auth_id match (preserves identity if auth_index shifts)
+	if authID != "" {
+		err = tx.QueryRowContext(ctx, s.store.Rebind(`
+			SELECT id FROM upstream_accounts
+			WHERE proxy_instance_id = ? AND provider_id = ? AND auth_id = ?
+			ORDER BY first_seen_at ASC LIMIT 1
+		`), instID, provID, authID).Scan(&existingID)
+		if err == nil && existingID != "" {
+			return existingID, nil
+		}
+	}
+
+	newID := "acct-" + acctHash[:16]
+	label := provID
+	if accountID != "" {
+		label = provID + " (" + accountID + ")"
+	} else if authID != "" {
+		short := authID
+		if len(short) > 18 {
+			short = short[:18]
+		}
+		label = provID + " (" + short + ")"
+	} else if authIndex != "" {
+		label = provID + " #" + authIndex
+	}
+	if authType == "" {
+		authType = "oauth"
+	}
+	_, insErr := tx.ExecContext(ctx, s.store.Rebind(s.ignoreInsert(`
+		INSERT INTO upstream_accounts(id, proxy_instance_id, provider_id, auth_id, auth_index, account_key_hash, account_label, auth_type, status, first_seen_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+	`)), newID, instID, provID, authID, authIndex, acctHash, label, authType, now)
+	if insErr != nil {
+		return "", insErr
+	}
+	return newID, nil
+}
+
+// resolveSubscriptionForAccountAt resolves the subscription assigned to upstream_account_id
+// at exact request timestamp requestedAtMs using time-windowed account_subscription_links.
+// Unresolved accounts remain explicitly unattributed ("" -> SQL NULL), NEVER dumped into a provider default!
+func (s *Server) resolveSubscriptionForAccountAt(ctx context.Context, tx *sql.Tx, upstreamAccountID string, requestedAtMs int64) string {
+	if upstreamAccountID == "" {
+		return ""
+	}
+	var subID string
+	err := tx.QueryRowContext(ctx, s.store.Rebind(`
+		SELECT subscription_id FROM account_subscription_links
+		WHERE upstream_account_id = ?
+		  AND effective_from <= ?
+		  AND (effective_to IS NULL OR effective_to > ?)
+		ORDER BY effective_from DESC
+		LIMIT 1
+	`), upstreamAccountID, requestedAtMs, requestedAtMs).Scan(&subID)
+	if err != nil {
+		return ""
+	}
+	return subID
+}
+
+type rollupDelta struct {
+	bucketStart           int64
+	proxyInstanceID       string
+	providerID            string
+	subscriptionID        string
+	harnessID             string
+	projectID             string
+	agentID               string
+	executedModel         string
+	attributionStatus     string
+	currency              string
+	requests              int64
+	successes             int64
+	failed                int64
+	rateLimited           int64
+	priced                int64
+	unpriced              int64
+	inputUncached         int64
+	cacheRead             int64
+	cacheWrite            int64
+	outputNonReason       int64
+	reasoning             int64
+	totalTokens           int64
+	apiEquivMicros        int64
+	meteredActualMicros   int64
+	latencySumMs          int64
+	latencyHist           map[int64]int64
+}
+
+func (s *Server) upsertRollupDelta(ctx context.Context, tx *sql.Tx, d *rollupDelta) error {
+	var existingHistJSON string
+	err := tx.QueryRowContext(ctx, s.store.Rebind(`
+		SELECT latency_hist_json FROM usage_rollups_hourly
+		WHERE bucket_start=? AND proxy_instance_id=? AND provider_id=? AND subscription_id=?
+		  AND harness_id=? AND project_id=? AND agent_id=? AND executed_model=? AND attribution_status=? AND currency=?
+	`), d.bucketStart, d.proxyInstanceID, d.providerID, d.subscriptionID,
+		d.harnessID, d.projectID, d.agentID, d.executedModel, d.attributionStatus, d.currency).Scan(&existingHistJSON)
+
+	merged := map[int64]int64{}
+	if err == nil && existingHistJSON != "" {
+		_ = json.Unmarshal([]byte(existingHistJSON), &merged)
+	}
+	for k, v := range d.latencyHist {
+		merged[k] += v
+	}
+	histBytes, _ := json.Marshal(merged)
+
+	_, execErr := tx.ExecContext(ctx, s.store.Rebind(`
+		INSERT INTO usage_rollups_hourly(
+			bucket_start, proxy_instance_id, provider_id, subscription_id, harness_id, project_id, agent_id,
+			executed_model, attribution_status, currency,
+			request_count, success_count, failed_count, rate_limit_count, priced_request_count, unpriced_request_count,
+			input_uncached_tokens, cache_read_tokens, cache_write_tokens, output_non_reason_tokens, reasoning_tokens, total_tokens,
+			api_equiv_micros, metered_actual_micros, latency_sum_ms, latency_hist_json
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(bucket_start, proxy_instance_id, provider_id, subscription_id, harness_id, project_id, agent_id, executed_model, attribution_status, currency)
+		DO UPDATE SET
+			request_count = usage_rollups_hourly.request_count + excluded.request_count,
+			success_count = usage_rollups_hourly.success_count + excluded.success_count,
+			failed_count = usage_rollups_hourly.failed_count + excluded.failed_count,
+			rate_limit_count = usage_rollups_hourly.rate_limit_count + excluded.rate_limit_count,
+			priced_request_count = usage_rollups_hourly.priced_request_count + excluded.priced_request_count,
+			unpriced_request_count = usage_rollups_hourly.unpriced_request_count + excluded.unpriced_request_count,
+			input_uncached_tokens = usage_rollups_hourly.input_uncached_tokens + excluded.input_uncached_tokens,
+			cache_read_tokens = usage_rollups_hourly.cache_read_tokens + excluded.cache_read_tokens,
+			cache_write_tokens = usage_rollups_hourly.cache_write_tokens + excluded.cache_write_tokens,
+			output_non_reason_tokens = usage_rollups_hourly.output_non_reason_tokens + excluded.output_non_reason_tokens,
+			reasoning_tokens = usage_rollups_hourly.reasoning_tokens + excluded.reasoning_tokens,
+			total_tokens = usage_rollups_hourly.total_tokens + excluded.total_tokens,
+			api_equiv_micros = usage_rollups_hourly.api_equiv_micros + excluded.api_equiv_micros,
+			metered_actual_micros = usage_rollups_hourly.metered_actual_micros + excluded.metered_actual_micros,
+			latency_sum_ms = usage_rollups_hourly.latency_sum_ms + excluded.latency_sum_ms,
+			latency_hist_json = excluded.latency_hist_json
+	`), d.bucketStart, d.proxyInstanceID, d.providerID, d.subscriptionID, d.harnessID, d.projectID, d.agentID,
+		d.executedModel, d.attributionStatus, d.currency,
+		d.requests, d.successes, d.failed, d.rateLimited, d.priced, d.unpriced,
+		d.inputUncached, d.cacheRead, d.cacheWrite, d.outputNonReason, d.reasoning, d.totalTokens,
+		d.apiEquivMicros, d.meteredActualMicros, d.latencySumMs, string(histBytes))
+	return execErr
+}
+
+// extractQuotaSnapshotsFromHeaders parses provider-reported rate-limit headers into quota_snapshots (H1.7).
+func (s *Server) recordHeaderQuotaSnapshot(ctx context.Context, tx *sql.Tx, acctID, subID string, observedAtMs int64, safeHeaders map[string]string, httpStatus int) {
+	if acctID == "" || len(safeHeaders) == 0 {
+		return
+	}
+	type candidate struct {
+		limitKey, remKey, resetKey, windowKind, unit string
+	}
+	candidates := []candidate{
+		{"anthropic-ratelimit-tokens-limit", "anthropic-ratelimit-tokens-remaining", "anthropic-ratelimit-tokens-reset", "rolling_tokens", "tokens"},
+		{"anthropic-ratelimit-requests-limit", "anthropic-ratelimit-requests-remaining", "anthropic-ratelimit-requests-reset", "rolling_requests", "requests"},
+		{"x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens", "rolling_tokens", "tokens"},
+		{"x-ratelimit-limit-requests", "x-ratelimit-remaining-requests", "x-ratelimit-reset-requests", "rolling_requests", "requests"},
+	}
+	for _, c := range candidates {
+		limStr, hasLim := safeHeaders[c.limitKey]
+		remStr, hasRem := safeHeaders[c.remKey]
+		if !hasLim || !hasRem {
+			continue
+		}
+		lim, err1 := strconv.ParseInt(strings.TrimSpace(limStr), 10, 64)
+		rem, err2 := strconv.ParseInt(strings.TrimSpace(remStr), 10, 64)
+		if err1 != nil || err2 != nil || lim <= 0 {
+			continue
+		}
+		util := math.Max(0, math.Min(100, float64(lim-rem)*100.0/float64(lim)))
+		var subNull sql.NullString
+		if subID != "" {
+			subNull = sql.NullString{String: subID, Valid: true}
+		}
+		var resetNull sql.NullInt64
+		if rs := strings.TrimSpace(safeHeaders[c.resetKey]); rs != "" {
+			if t, err := time.Parse(time.RFC3339, rs); err == nil {
+				resetNull = sql.NullInt64{Int64: t.UnixMilli(), Valid: true}
+			}
+		}
+		rl := 0
+		if httpStatus == 429 || rem == 0 {
+			rl = 1
+		}
+		_, _ = tx.ExecContext(ctx, s.store.Rebind(`
+			INSERT INTO quota_snapshots(upstream_account_id, subscription_id, observed_at, window_kind, model_scope, provenance, utilization_pct, remaining_units, limit_units, unit_label, resets_at, rate_limited)
+			VALUES(?, ?, ?, ?, '*', 'provider_reported', ?, ?, ?, ?, ?, ?)
+		`), acctID, subNull, observedAtMs, c.windowKind, util, rem, lim, c.unit, resetNull, rl)
+	}
+}
+
 func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSource string, events []IngestUsageEvent) (accepted, dedup, rejected int, err error) {
 	if len(events) == 0 {
 		return 0, 0, 0, nil
@@ -433,7 +758,7 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 	now := time.Now().UnixMilli()
 	schedules := s.loadPricingSchedules(ctx)
 	identities := s.loadClientIdentitiesByHash(ctx)
-	subByProvider := s.loadDefaultSubByProvider(ctx)
+	subBillingMode := s.loadSubscriptionBillingModes(ctx)
 
 	tx, err := s.store.SQL.BeginTx(ctx, nil)
 	if err != nil {
@@ -443,20 +768,21 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 
 	seenInstances := map[string]bool{}
 	seenProviders := map[string]bool{}
+	rollups := map[string]*rollupDelta{}
 	var broadcasts []map[string]any
 
 	insertQ := `
 		INSERT INTO usage_events(
 			proxy_instance_id, request_id, trace_id, selection_id, session_id_hash,
 			requested_at, ingested_at, collection_source,
-			provider_id, executor_type, subscription_id,
+			provider_id, executor_type, upstream_account_id, subscription_id,
 			requested_alias, executed_model, response_model, is_substituted, reasoning_effort, service_tier, stream,
 			client_key_hash, client_identity_id, harness_id, project_id, agent_id, attribution_status,
 			latency_ms, ttft_ms, failed, http_status, failure_category,
 			token_quality, input_uncached_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
 			output_non_reason_tokens, reasoning_tokens, unclassified_tokens, total_tokens,
-			pricing_schedule_id, pricing_status, api_equiv_currency, api_equiv_micros, safe_headers_json
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			pricing_schedule_id, pricing_status, api_equiv_currency, api_equiv_micros, metered_actual_micros, safe_headers_json
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	if s.store.Driver == "sqlite" {
 		insertQ = strings.Replace(insertQ, "INSERT INTO ", "INSERT OR IGNORE INTO ", 1)
@@ -518,6 +844,16 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 			seenProviders[prov] = true
 		}
 
+		// H1.2: Resolve upstream account and time-windowed subscription link (NO provider-wide default fallback!)
+		acctID, acctErr := s.resolveOrCreateUpstreamAccount(ctx, tx, instID, prov, ev.AuthID, ev.AuthIndex, ev.AccountID, ev.AuthType, now)
+		if acctErr != nil {
+			return accepted, dedup, rejected, acctErr
+		}
+		resolvedSubID := strings.TrimSpace(ev.SubscriptionID)
+		if resolvedSubID == "" && acctID != "" {
+			resolvedSubID = s.resolveSubscriptionForAccountAt(ctx, tx, acctID, reqAt)
+		}
+
 		breakdown := engine.NormalizeTokens(prov, engine.RawTokenCounters{
 			InputTokens:           ev.InputTokens,
 			OutputTokens:          ev.OutputTokens,
@@ -551,11 +887,12 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 			}
 		}
 
-		var subID sql.NullString
-		if ev.SubscriptionID != "" {
-			subID = sql.NullString{String: ev.SubscriptionID, Valid: true}
-		} else if defSub, ok := subByProvider[prov]; ok {
-			subID = sql.NullString{String: defSub, Valid: true}
+		var acctNull, subNull sql.NullString
+		if acctID != "" {
+			acctNull = sql.NullString{String: acctID, Valid: true}
+		}
+		if resolvedSubID != "" {
+			subNull = sql.NullString{String: resolvedSubID, Valid: true}
 		}
 
 		safeHeaders := engine.SanitizeSafeHeaders(ev.SafeHeaders)
@@ -582,21 +919,27 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 		if priced.ScheduleID != nil {
 			schedIDVal = sql.NullString{String: *priced.ScheduleID, Valid: true}
 		}
-		var apiMicrosVal sql.NullInt64
+		var apiMicrosVal, meteredVal sql.NullInt64
+		var evApiMicros, evMeteredMicros int64
 		if priced.Micros != nil {
-			apiMicrosVal = sql.NullInt64{Int64: *priced.Micros, Valid: true}
+			evApiMicros = *priced.Micros
+			apiMicrosVal = sql.NullInt64{Int64: evApiMicros, Valid: true}
+			if subBillingMode[resolvedSubID] == "payg_metered" {
+				evMeteredMicros = evApiMicros
+				meteredVal = sql.NullInt64{Int64: evMeteredMicros, Valid: true}
+			}
 		}
 
 		res, execErr := tx.ExecContext(ctx, insertQ,
 			instID, ev.RequestID, ev.TraceID, ev.SelectionID, ev.SessionIDHash,
 			reqAt, now, src,
-			prov, ev.ExecutorType, subID,
+			prov, ev.ExecutorType, acctNull, subNull,
 			ev.RequestedAlias, ev.ExecutedModel, ev.ResponseModel, isSubst, effort, tier, streamInt,
 			ev.ClientKeyHash, clientIdentID, harnessID, projectID, agentID, attrStatus,
 			ev.LatencyMs, ttftVal, failedInt, httpStatus, ev.FailureCategory,
 			string(breakdown.Quality), breakdown.InputUncachedTokens, breakdown.CacheReadTokens, breakdown.CacheWrite5mTokens, breakdown.CacheWrite1hTokens,
 			breakdown.OutputNonReasonTokens, breakdown.ReasoningTokens, breakdown.UnclassifiedTokens, breakdown.TotalTokens,
-			schedIDVal, string(priced.Status), priced.Currency, apiMicrosVal, string(headersJSON),
+			schedIDVal, string(priced.Status), priced.Currency, apiMicrosVal, meteredVal, string(headersJSON),
 		)
 		if execErr != nil {
 			return accepted, dedup, rejected, execErr
@@ -608,13 +951,69 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 		}
 		accepted++
 
+		// H1.7: Capture provider-reported quota windows from upstream rate-limit headers
+		s.recordHeaderQuotaSnapshot(ctx, tx, acctID, resolvedSubID, reqAt, safeHeaders, httpStatus)
+
+		// H1.5: Accumulate incremental hourly rollup delta in memory for this tx
+		bucket := (reqAt / hourMs) * hourMs
+		hKey := harnessID.String
+		pKey := projectID.String
+		aKey := agentID.String
+		cur := priced.Currency
+		if cur == "" {
+			cur = "USD"
+		}
+		rKey := fmt.Sprintf("%d|%s|%s|%s|%s|%s|%s|%s|%s|%s", bucket, instID, prov, resolvedSubID, hKey, pKey, aKey, ev.ExecutedModel, attrStatus, cur)
+		rd, ok := rollups[rKey]
+		if !ok {
+			rd = &rollupDelta{
+				bucketStart:       bucket,
+				proxyInstanceID:   instID,
+				providerID:        prov,
+				subscriptionID:    resolvedSubID,
+				harnessID:         hKey,
+				projectID:         pKey,
+				agentID:           aKey,
+				executedModel:     ev.ExecutedModel,
+				attributionStatus: attrStatus,
+				currency:          cur,
+				latencyHist:       map[int64]int64{},
+			}
+			rollups[rKey] = rd
+		}
+		rd.requests++
+		if ev.Failed {
+			rd.failed++
+		} else {
+			rd.successes++
+		}
+		if httpStatus == 429 {
+			rd.rateLimited++
+		}
+		if priced.Status == engine.PricingStatusPriced || priced.Status == engine.PricingStatusFailedZero {
+			rd.priced++
+		} else {
+			rd.unpriced++
+		}
+		rd.inputUncached += breakdown.InputUncachedTokens
+		rd.cacheRead += breakdown.CacheReadTokens
+		rd.cacheWrite += breakdown.CacheWrite5mTokens + breakdown.CacheWrite1hTokens
+		rd.outputNonReason += breakdown.OutputNonReasonTokens
+		rd.reasoning += breakdown.ReasoningTokens
+		rd.totalTokens += breakdown.TotalTokens
+		rd.apiEquivMicros += evApiMicros
+		rd.meteredActualMicros += evMeteredMicros
+		rd.latencySumMs += ev.LatencyMs
+		rd.latencyHist[engine.LatencyBucketKey(ev.LatencyMs)]++
+
 		broadcasts = append(broadcasts, map[string]any{
 			"request_id":         ev.RequestID,
 			"requested_at_ms":    reqAt,
 			"provider_id":        prov,
+			"subscription_id":    resolvedSubID,
 			"executed_model":     ev.ExecutedModel,
-			"harness_id":         harnessID.String,
-			"project_id":         projectID.String,
+			"harness_id":         hKey,
+			"project_id":         pKey,
 			"attribution_status": attrStatus,
 			"latency_ms":         ev.LatencyMs,
 			"ttft_ms":            ev.TTFTMs,
@@ -626,6 +1025,12 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 		})
 	}
 
+	for _, rd := range rollups {
+		if rErr := s.upsertRollupDelta(ctx, tx, rd); rErr != nil {
+			return 0, dedup, rejected, rErr
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return 0, dedup, rejected, err
 	}
@@ -635,31 +1040,277 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 	return accepted, dedup, rejected, nil
 }
 
-func prorateSubscriptionMicros(sub SubscriptionDTO, windowMs int64) int64 {
-	if sub.BillingMode == "payg_metered" {
-		return sub.OverageMicros
+// rebuildRollupsFromEvents recomputes usage_rollups_hourly cleanly (e.g., after re-pricing or link backfill).
+func (s *Server) rebuildRollupsFromEvents(ctx context.Context) error {
+	tx, err := s.store.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	const dayMs int64 = 24 * 3600 * 1000
-	if windowMs < dayMs {
-		windowMs = dayMs
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM usage_rollups_hourly`); err != nil {
+		return err
 	}
-	var periodDays int64 = 30
-	switch strings.ToLower(sub.BillingFrequency) {
-	case "annual", "yearly":
-		periodDays = 365
-	case "weekly":
-		periodDays = 7
+
+	const chunkSize = 2000
+	var lastID int64
+	for {
+		rows, qErr := tx.QueryContext(ctx, s.store.Rebind(`
+			SELECT id, requested_at, proxy_instance_id, provider_id, COALESCE(subscription_id,''),
+			       COALESCE(harness_id,''), COALESCE(project_id,''), COALESCE(agent_id,''),
+			       executed_model, attribution_status, COALESCE(api_equiv_currency,'USD'),
+			       failed, http_status, pricing_status,
+			       input_uncached_tokens, cache_read_tokens, cache_write_5m_tokens + cache_write_1h_tokens,
+			       output_non_reason_tokens, reasoning_tokens, total_tokens,
+			       COALESCE(api_equiv_micros,0), COALESCE(metered_actual_micros,0), latency_ms
+			FROM usage_events WHERE id > ? ORDER BY id ASC LIMIT `+strconv.Itoa(chunkSize)), lastID)
+		if qErr != nil {
+			return qErr
+		}
+		rollups := map[string]*rollupDelta{}
+		count := 0
+		for rows.Next() {
+			var (
+				id, reqAt, inU, cR, cW, outNR, reas, totTok, apiM, metM, latMs int64
+				inst, prov, sub, hID, pID, aID, mod, attr, cur, prSt           string
+				failedInt, httpSt                                              int
+			)
+			if scanErr := rows.Scan(&id, &reqAt, &inst, &prov, &sub, &hID, &pID, &aID, &mod, &attr, &cur,
+				&failedInt, &httpSt, &prSt, &inU, &cR, &cW, &outNR, &reas, &totTok, &apiM, &metM, &latMs); scanErr != nil {
+				continue
+			}
+			lastID = id
+			count++
+			bucket := (reqAt / hourMs) * hourMs
+			rKey := fmt.Sprintf("%d|%s|%s|%s|%s|%s|%s|%s|%s|%s", bucket, inst, prov, sub, hID, pID, aID, mod, attr, cur)
+			rd, ok := rollups[rKey]
+			if !ok {
+				rd = &rollupDelta{
+					bucketStart: bucket, proxyInstanceID: inst, providerID: prov, subscriptionID: sub,
+					harnessID: hID, projectID: pID, agentID: aID, executedModel: mod,
+					attributionStatus: attr, currency: cur, latencyHist: map[int64]int64{},
+				}
+				rollups[rKey] = rd
+			}
+			rd.requests++
+			if failedInt != 0 {
+				rd.failed++
+			} else {
+				rd.successes++
+			}
+			if httpSt == 429 {
+				rd.rateLimited++
+			}
+			if prSt == "priced" || prSt == "failed_zero" {
+				rd.priced++
+			} else {
+				rd.unpriced++
+			}
+			rd.inputUncached += inU
+			rd.cacheRead += cR
+			rd.cacheWrite += cW
+			rd.outputNonReason += outNR
+			rd.reasoning += reas
+			rd.totalTokens += totTok
+			rd.apiEquivMicros += apiM
+			rd.meteredActualMicros += metM
+			rd.latencySumMs += latMs
+			rd.latencyHist[engine.LatencyBucketKey(latMs)]++
+		}
+		_ = rows.Close()
+		for _, rd := range rollups {
+			if uErr := s.upsertRollupDelta(ctx, tx, rd); uErr != nil {
+				return uErr
+			}
+		}
+		if count < chunkSize {
+			break
+		}
 	}
-	periodMs := periodDays * dayMs
-	// Exact half-up big.Int proration: round(recurring_micros * windowMs / periodMs) + flat overage_micros
-	num := new(big.Int).Mul(big.NewInt(sub.MonthlyFeeMicros), big.NewInt(windowMs))
-	den := big.NewInt(periodMs)
-	half := new(big.Int).Quo(den, big.NewInt(2))
-	num.Add(num, half)
-	prorated := new(big.Int).Quo(num, den).Int64()
-	return prorated + sub.OverageMicros
+	return tx.Commit()
 }
 
+type summaryFactRow struct {
+	dayKey          string
+	providerID      string
+	subscriptionID  string
+	harnessID       string
+	projectID       string
+	executedModel   string
+	attrStatus      string
+	currency        string
+	requests        int64
+	successes       int64
+	failed          int64
+	rateLimited     int64
+	priced          int64
+	unpriced        int64
+	inputUncached   int64
+	cacheRead       int64
+	cacheWrite      int64
+	outputNonReason int64
+	reasoning       int64
+	totalTokens     int64
+	apiEquivMicros  int64
+	meteredMicros   int64
+	latencyHist     map[int64]int64
+}
+
+// loadSummaryFacts reads ALL activity in [startMs, endMs] WITHOUT any 250,000-row cap!
+// Full interior hours are served from usage_rollups_hourly (O(hours), handles 1M+ events seamlessly);
+// partial sub-hour boundaries (< 1h at start/end) are read directly from usage_events for millisecond accuracy.
+func (s *Server) loadSummaryFacts(ctx context.Context, startMs, endMs int64) ([]summaryFactRow, error) {
+	var out []summaryFactRow
+
+	interiorStart := ((startMs + hourMs - 1) / hourMs) * hourMs
+	interiorEnd := (endMs / hourMs) * hourMs
+
+	readRawSlice := func(sliceStart, sliceEnd int64) error {
+		if sliceEnd <= sliceStart {
+			return nil
+		}
+		rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
+			SELECT requested_at, provider_id, COALESCE(subscription_id,''), COALESCE(harness_id,'unattributed'),
+			       COALESCE(project_id,'unattributed'), executed_model, attribution_status, COALESCE(api_equiv_currency,'USD'),
+			       failed, http_status, pricing_status,
+			       input_uncached_tokens, cache_read_tokens, cache_write_5m_tokens + cache_write_1h_tokens,
+			       output_non_reason_tokens, reasoning_tokens, total_tokens,
+			       COALESCE(api_equiv_micros,0), COALESCE(metered_actual_micros,0), latency_ms
+			FROM usage_events
+			WHERE requested_at >= ? AND requested_at < ?
+		`), sliceStart, sliceEnd)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				reqAt, inU, cR, cW, outNR, reas, totTok, apiM, metM, latMs int64
+				prov, sub, hID, pID, mod, attr, cur, prSt                  string
+				failedInt, httpSt                                          int
+			)
+			if err := rows.Scan(&reqAt, &prov, &sub, &hID, &pID, &mod, &attr, &cur,
+				&failedInt, &httpSt, &prSt, &inU, &cR, &cW, &outNR, &reas, &totTok, &apiM, &metM, &latMs); err != nil {
+				continue
+			}
+			if hID == "" {
+				hID = "unattributed"
+			}
+			if pID == "" {
+				pID = "unattributed"
+			}
+			f := summaryFactRow{
+				dayKey:          time.UnixMilli(reqAt).UTC().Format("2006-01-02"),
+				providerID:      prov,
+				subscriptionID:  sub,
+				harnessID:       hID,
+				projectID:       pID,
+				executedModel:   mod,
+				attrStatus:      attr,
+				currency:        cur,
+				requests:        1,
+				inputUncached:   inU,
+				cacheRead:       cR,
+				cacheWrite:      cW,
+				outputNonReason: outNR,
+				reasoning:       reas,
+				totalTokens:     totTok,
+				apiEquivMicros:  apiM,
+				meteredMicros:   metM,
+				latencyHist:     map[int64]int64{engine.LatencyBucketKey(latMs): 1},
+			}
+			if failedInt != 0 {
+				f.failed = 1
+			} else {
+				f.successes = 1
+			}
+			if httpSt == 429 {
+				f.rateLimited = 1
+			}
+			if prSt == "priced" || prSt == "failed_zero" {
+				f.priced = 1
+			} else {
+				f.unpriced = 1
+			}
+			out = append(out, f)
+		}
+		return nil
+	}
+
+	if interiorEnd <= interiorStart {
+		// Entire window falls inside a single partial hour; read exact raw slice
+		if err := readRawSlice(startMs, endMs+1); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
+	// 1. Leading partial hour [startMs, interiorStart)
+	if startMs < interiorStart {
+		if err := readRawSlice(startMs, interiorStart); err != nil {
+			return nil, err
+		}
+	}
+
+	// 2. All full interior hours from usage_rollups_hourly (ZERO row limit -> handles 1M+ events!)
+	rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
+		SELECT bucket_start, provider_id, subscription_id, harness_id, project_id, executed_model,
+		       attribution_status, currency,
+		       request_count, success_count, failed_count, rate_limit_count, priced_request_count, unpriced_request_count,
+		       input_uncached_tokens, cache_read_tokens, cache_write_tokens,
+		       output_non_reason_tokens, reasoning_tokens, total_tokens,
+		       api_equiv_micros, metered_actual_micros, latency_hist_json
+		FROM usage_rollups_hourly
+		WHERE bucket_start >= ? AND bucket_start < ?
+	`), interiorStart, interiorEnd)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			bucket int64
+			f      summaryFactRow
+			histJ  string
+		)
+		if err := rows.Scan(
+			&bucket, &f.providerID, &f.subscriptionID, &f.harnessID, &f.projectID, &f.executedModel,
+			&f.attrStatus, &f.currency,
+			&f.requests, &f.successes, &f.failed, &f.rateLimited, &f.priced, &f.unpriced,
+			&f.inputUncached, &f.cacheRead, &f.cacheWrite, &f.outputNonReason, &f.reasoning, &f.totalTokens,
+			&f.apiEquivMicros, &f.meteredMicros, &histJ,
+		); err != nil {
+			continue
+		}
+		f.dayKey = time.UnixMilli(bucket).UTC().Format("2006-01-02")
+		if f.harnessID == "" {
+			f.harnessID = "unattributed"
+		}
+		if f.projectID == "" {
+			f.projectID = "unattributed"
+		}
+		f.latencyHist = map[int64]int64{}
+		_ = json.Unmarshal([]byte(histJ), &f.latencyHist)
+		out = append(out, f)
+	}
+
+	// 3. Trailing partial hour [interiorEnd, endMs]
+	if endMs >= interiorEnd {
+		if err := readRawSlice(interiorEnd, endMs+1); err != nil {
+			return nil, err
+		}
+	}
+
+	return out, nil
+}
+
+// handleSummary implements Milestone H1:
+//   - Zero silent 250k truncation (backed by incremental usage_rollups_hourly)
+//   - Calendar-accurate Billing Period Ledger (billing_periods + subscription_charges + activated/cancelled dates)
+//   - ALLOCATE BEFORE FILTERING: allocates every subscription across ALL consumers using each
+//     subscription's own allocation_method default (unless explicitly overridden), THEN slices by
+//     harness_id / project_id / provider_id / subscription_id!
+//   - Currency-aware totals, true provider P95 from histograms, live quota snapshots & collection completeness.
 func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	now := time.Now().UnixMilli()
@@ -668,57 +1319,160 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	if endMs <= startMs {
 		endMs = startMs + 24*3600*1000
 	}
-	provFilter := r.URL.Query().Get("provider_id")
-	subFilter := r.URL.Query().Get("subscription_id")
-	harnessFilter := r.URL.Query().Get("harness_id")
-	projectFilter := r.URL.Query().Get("project_id")
-	allocMethod := r.URL.Query().Get("allocation_method")
-	if allocMethod == "" {
-		allocMethod = "api_equivalent"
+	provFilter := strings.TrimSpace(r.URL.Query().Get("provider_id"))
+	subFilter := strings.TrimSpace(r.URL.Query().Get("subscription_id"))
+	harnessFilter := strings.TrimSpace(r.URL.Query().Get("harness_id"))
+	projectFilter := strings.TrimSpace(r.URL.Query().Get("project_id"))
+	allocOverride := strings.TrimSpace(r.URL.Query().Get("allocation_method"))
+	if allocOverride == "subscription_default" {
+		allocOverride = ""
 	}
 
 	subs := s.loadSubscriptions(ctx)
-
-	var where []string
-	var args []any
-	where = append(where, "requested_at >= ?", "requested_at <= ?")
-	args = append(args, startMs, endMs)
-	if provFilter != "" && provFilter != "all" {
-		where = append(where, "provider_id = ?")
-		args = append(args, provFilter)
-	}
-	if subFilter != "" && subFilter != "all" {
-		where = append(where, "subscription_id = ?")
-		args = append(args, subFilter)
-	}
-	if harnessFilter != "" && harnessFilter != "all" {
-		where = append(where, "harness_id = ?")
-		args = append(args, harnessFilter)
-	}
-	if projectFilter != "" && projectFilter != "all" {
-		where = append(where, "project_id = ?")
-		args = append(args, projectFilter)
-	}
-
-	q := `
-		SELECT requested_at, provider_id, COALESCE(subscription_id,''), executed_model,
-		       COALESCE(harness_id,'unattributed'), COALESCE(project_id,'unattributed'), COALESCE(agent_id,''),
-		       attribution_status, latency_ms, ttft_ms, failed, http_status,
-		       input_uncached_tokens, cache_read_tokens, cache_write_5m_tokens + cache_write_1h_tokens,
-		       output_non_reason_tokens, reasoning_tokens, total_tokens,
-		       pricing_status, api_equiv_micros
-		FROM usage_events
-		WHERE ` + strings.Join(where, " AND ") + `
-		ORDER BY requested_at ASC
-		LIMIT ` + strconv.Itoa(maxSummaryRows)
-
-	rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(q), args...)
+	periodsBySub := s.loadBillingPeriodsBySubscription(ctx)
+	quotasBySub := s.loadLatestQuotasBySubscription(ctx)
+	facts, err := s.loadSummaryFacts(ctx, startMs, endMs)
 	if err != nil {
-		internalError(w, "query summary", err)
+		internalError(w, "load summary facts", err)
 		return
 	}
-	defer rows.Close()
 
+	// --- PHASE A: UNFILTERED PER-SUBSCRIPTION BILLING LEDGER & COMPLETE ALLOCATION ---
+	// Compute full consumer weights per subscription BEFORE applying harness/project reporting filters!
+	type subLedger struct {
+		dto                    SubscriptionDTO
+		exp                    engine.SubscriptionExpenditureBreakdown
+		allocMethodUsed        string
+		harnessWeights         map[string]int64
+		harnessApiEquiv        map[string]int64
+		projectWeights         map[string]int64
+		harnessAllocatedMicros map[string]int64
+		projectAllocatedMicros map[string]int64
+		unallocatedMicros      int64
+		unfilteredReqs         int64
+		unfilteredFailed       int64
+		unfilteredTokens       int64
+		unfilteredApiEquiv     int64
+		unfilteredUnpriced     int64
+	}
+
+	ledgers := make(map[string]*subLedger, len(subs))
+	for _, sub := range subs {
+		method := sub.AllocationMethod
+		if method == "" {
+			method = "api_equivalent"
+		}
+		if allocOverride != "" {
+			method = allocOverride
+		}
+		spec := engine.SubscriptionBillingSpec{
+			ID:               sub.ID,
+			BillingMode:      sub.BillingMode,
+			Currency:         sub.Currency,
+			RecurringMicros:  sub.MonthlyFeeMicros,
+			BillingFrequency: sub.BillingFrequency,
+			BillingAnchorDay: sub.BillingAnchorDay,
+			ActivatedAtMs:    sub.ActivatedAtMs,
+			CancelledAtMs:    sub.CancelledAtMs,
+			CostProvenance:   sub.CostProvenance,
+		}
+		exp := engine.ComputeSubscriptionExpenditure(spec, periodsBySub[sub.ID], startMs, endMs)
+		ledgers[sub.ID] = &subLedger{
+			dto:                    sub,
+			exp:                    exp,
+			allocMethodUsed:        method,
+			harnessWeights:         map[string]int64{},
+			harnessApiEquiv:        map[string]int64{},
+			projectWeights:         map[string]int64{},
+			harnessAllocatedMicros: map[string]int64{},
+			projectAllocatedMicros: map[string]int64{},
+		}
+	}
+
+	// Accumulate full consumer weights per subscription (unfiltered by harness/project!)
+	for _, f := range facts {
+		if f.subscriptionID == "" {
+			continue
+		}
+		sl, exists := ledgers[f.subscriptionID]
+		if !exists {
+			continue
+		}
+		sl.unfilteredReqs += f.requests
+		sl.unfilteredFailed += f.failed
+		sl.unfilteredTokens += f.totalTokens
+		sl.unfilteredApiEquiv += f.apiEquivMicros
+		sl.unfilteredUnpriced += f.unpriced
+		if sl.dto.BillingMode == "payg_metered" && sl.exp.ConfirmedMicros == 0 {
+			sl.exp.MeteredPaygMicros += f.apiEquivMicros
+			sl.exp.TotalActualMicros = sl.exp.ConfirmedMicros + sl.exp.ConfiguredRecurringMicros + sl.exp.MeteredPaygMicros
+		}
+
+		var w int64
+		switch sl.allocMethodUsed {
+		case "tokens":
+			w = f.totalTokens
+		case "requests":
+			w = f.successes
+		default:
+			// api_equivalent: failed/unpriced requests receive 0 weight
+			w = f.apiEquivMicros
+		}
+		if w > 0 {
+			sl.harnessWeights[f.harnessID] += w
+			sl.projectWeights[f.projectID] += w
+		}
+		sl.harnessApiEquiv[f.harnessID] += f.apiEquivMicros
+	}
+
+	// Execute Hamilton allocation independently per subscription across ALL its consumers
+	var fleetActualMicros, fleetAllocatedMicros, fleetUnallocatedMicros int64
+	currencyTotals := map[string]map[string]int64{}
+	addCurrency := func(cur, field string, amt int64) {
+		if cur == "" {
+			cur = "USD"
+		}
+		if currencyTotals[cur] == nil {
+			currencyTotals[cur] = map[string]int64{}
+		}
+		currencyTotals[cur][field] += amt
+	}
+
+	for _, sl := range ledgers {
+		subMatchesScope := (provFilter == "" || provFilter == "all" || sl.dto.ProviderID == provFilter) &&
+			(subFilter == "" || subFilter == "all" || sl.dto.ID == subFilter)
+
+		if len(sl.harnessWeights) == 0 {
+			sl.unallocatedMicros = sl.exp.TotalActualMicros
+		} else {
+			inputs := make([]engine.AllocationInput, 0, len(sl.harnessWeights))
+			for hk, w := range sl.harnessWeights {
+				inputs = append(inputs, engine.AllocationInput{Key: hk, Weight: w})
+			}
+			for _, a := range engine.AllocateHamilton(sl.exp.TotalActualMicros, inputs) {
+				sl.harnessAllocatedMicros[a.Key] = a.AllocatedMicros
+			}
+		}
+		if len(sl.projectWeights) > 0 {
+			pInputs := make([]engine.AllocationInput, 0, len(sl.projectWeights))
+			for pk, w := range sl.projectWeights {
+				pInputs = append(pInputs, engine.AllocationInput{Key: pk, Weight: w})
+			}
+			for _, a := range engine.AllocateHamilton(sl.exp.TotalActualMicros, pInputs) {
+				sl.projectAllocatedMicros[a.Key] = a.AllocatedMicros
+			}
+		}
+
+		if subMatchesScope {
+			fleetActualMicros += sl.exp.TotalActualMicros
+			fleetUnallocatedMicros += sl.unallocatedMicros
+			for _, amt := range sl.harnessAllocatedMicros {
+				fleetAllocatedMicros += amt
+			}
+		}
+	}
+
+	// --- PHASE B: APPLY REPORTING FILTERS WITHOUT RE-ALLOCATING SUBSCRIPTIONS ---
 	type dayAgg struct {
 		Date                  string `json:"date"`
 		Requests              int64  `json:"requests"`
@@ -734,41 +1488,47 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		APIEquivMicros        int64  `json:"api_equiv_micros"`
 	}
 	type subHarnessSlice struct {
-		HarnessID       string `json:"harness_id"`
-		AllocatedMicros int64  `json:"allocated_micros"`
-		APIEquivMicros  int64  `json:"api_equiv_micros"`
+		HarnessID       string  `json:"harness_id"`
+		AllocatedMicros int64   `json:"allocated_micros"`
+		APIEquivMicros  int64   `json:"api_equiv_micros"`
 		SharePct        float64 `json:"share_pct"`
 	}
 	type subAgg struct {
-		ID                 string            `json:"id"`
-		Name               string            `json:"name"`
-		ProviderID         string            `json:"provider_id"`
-		PlanName           string            `json:"plan_name"`
-		BillingMode        string            `json:"billing_mode"`
-		CostProvenance     string            `json:"cost_provenance"`
-		ProratedFeeMicros  int64             `json:"prorated_fee_micros"`
-		APIEquivMicros     int64             `json:"api_equiv_micros"`
-		NetSavingsMicros   int64             `json:"net_savings_micros"`
-		BreakEvenRatio     float64           `json:"break_even_ratio"`
-		Requests           int64             `json:"requests"`
-		Failed             int64             `json:"failed"`
-		TotalTokens        int64             `json:"total_tokens"`
-		UnpricedRequests   int64             `json:"unpriced_requests"`
-		Underutilized      bool              `json:"underutilized"`
-		HarnessAllocations []subHarnessSlice `json:"harness_allocations"`
+		ID                        string             `json:"id"`
+		Name                      string             `json:"name"`
+		ProviderID                string             `json:"provider_id"`
+		PlanName                  string             `json:"plan_name"`
+		BillingMode               string             `json:"billing_mode"`
+		Currency                  string             `json:"currency"`
+		CostProvenance            string             `json:"cost_provenance"`
+		AllocationMethodUsed      string             `json:"allocation_method_used"`
+		ConfirmedSpendMicros      int64              `json:"confirmed_spend_micros"`
+		ConfiguredRecurringMicros int64              `json:"configured_recurring_micros"`
+		MeteredPaygMicros         int64              `json:"metered_payg_micros"`
+		ProratedFeeMicros         int64              `json:"prorated_fee_micros"`
+		APIEquivMicros            int64              `json:"api_equiv_micros"`
+		NetSavingsMicros          int64              `json:"net_savings_micros"`
+		BreakEvenRatio            float64            `json:"break_even_ratio"`
+		Requests                  int64              `json:"requests"`
+		Failed                    int64              `json:"failed"`
+		TotalTokens               int64              `json:"total_tokens"`
+		UnpricedRequests          int64              `json:"unpriced_requests"`
+		Underutilized             bool               `json:"underutilized"`
+		HarnessAllocations        []subHarnessSlice  `json:"harness_allocations"`
+		QuotaSnapshots            []QuotaSnapshotDTO `json:"quota_snapshots"`
 	}
 	type harnessAgg struct {
-		HarnessID        string `json:"harness_id"`
-		Requests         int64  `json:"requests"`
-		Failed           int64  `json:"failed"`
-		TotalTokens      int64  `json:"total_tokens"`
-		CacheReadTokens  int64  `json:"cache_read_tokens"`
-		InputTotalTokens int64  `json:"input_total_tokens"`
+		HarnessID        string  `json:"harness_id"`
+		Requests         int64   `json:"requests"`
+		Failed           int64   `json:"failed"`
+		TotalTokens      int64   `json:"total_tokens"`
+		CacheReadTokens  int64   `json:"cache_read_tokens"`
+		InputTotalTokens int64   `json:"input_total_tokens"`
 		CacheHitPct      float64 `json:"cache_hit_pct"`
-		APIEquivMicros   int64  `json:"api_equiv_micros"`
-		AllocatedMicros  int64  `json:"allocated_micros"`
-		NetSavingsMicros int64  `json:"net_savings_micros"`
-		ShareBasisPoints int    `json:"share_basis_points"`
+		APIEquivMicros   int64   `json:"api_equiv_micros"`
+		AllocatedMicros  int64   `json:"allocated_micros"`
+		NetSavingsMicros int64   `json:"net_savings_micros"`
+		ShareBasisPoints int     `json:"share_basis_points"`
 	}
 	type projectAgg struct {
 		ProjectID       string `json:"project_id"`
@@ -777,258 +1537,266 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		APIEquivMicros  int64  `json:"api_equiv_micros"`
 		AllocatedMicros int64  `json:"allocated_micros"`
 	}
+	type providerAgg struct {
+		ProviderID     string          `json:"provider_id"`
+		Requests       int64           `json:"requests"`
+		Failed         int64           `json:"failed"`
+		TotalTokens    int64           `json:"total_tokens"`
+		APIEquivMicros int64           `json:"api_equiv_micros"`
+		P50LatencyMs   int64           `json:"p50_latency_ms"`
+		P95LatencyMs   int64           `json:"p95_latency_ms"`
+		Hist           map[int64]int64 `json:"-"`
+	}
 	type modelAgg struct {
-		ProviderID     string  `json:"provider_id"`
-		ModelID        string  `json:"model_id"`
-		Requests       int64   `json:"requests"`
-		Failed         int64   `json:"failed"`
-		TotalTokens    int64   `json:"total_tokens"`
-		CacheRead      int64   `json:"cache_read_tokens"`
-		InputTotal     int64   `json:"input_total_tokens"`
-		Reasoning      int64   `json:"reasoning_tokens"`
-		APIEquivMicros int64   `json:"api_equiv_micros"`
-		Unpriced       int64   `json:"unpriced_requests"`
-		Latencies      []int64 `json:"-"`
-		P50LatencyMs   int64   `json:"p50_latency_ms"`
-		P95LatencyMs   int64   `json:"p95_latency_ms"`
-		CacheHitPct    float64 `json:"cache_hit_pct"`
+		ProviderID     string          `json:"provider_id"`
+		ModelID        string          `json:"model_id"`
+		Requests       int64           `json:"requests"`
+		Failed         int64           `json:"failed"`
+		TotalTokens    int64           `json:"total_tokens"`
+		CacheRead      int64           `json:"cache_read_tokens"`
+		InputTotal     int64           `json:"input_total_tokens"`
+		Reasoning      int64           `json:"reasoning_tokens"`
+		APIEquivMicros int64           `json:"api_equiv_micros"`
+		Unpriced       int64           `json:"unpriced_requests"`
+		P50LatencyMs   int64           `json:"p50_latency_ms"`
+		P95LatencyMs   int64           `json:"p95_latency_ms"`
+		CacheHitPct    float64         `json:"cache_hit_pct"`
+		Hist           map[int64]int64 `json:"-"`
 	}
 
 	var (
 		totalReqs, failedReqs, rateLimitReqs, pricedReqs, unpricedReqs, attrReqs int64
 		inUncached, cacheRead, cacheWrite, outNonReason, reasoning, totalTokens  int64
 		totalAPIEquiv                                                            int64
-		latencies                                                                []int64
+		overallHist                                                              = map[int64]int64{}
 	)
 
 	days := map[string]*dayAgg{}
-	subStats := map[string]*subAgg{}
 	harnessStats := map[string]*harnessAgg{}
 	projectStats := map[string]*projectAgg{}
+	providerStats := map[string]*providerAgg{}
 	modelStats := map[string]*modelAgg{}
-	subHarnessWeights := map[string]map[string]int64{}
-	subHarnessApiEquiv := map[string]map[string]int64{}
-	subProjectWeights := map[string]map[string]int64{}
 
-	windowMs := endMs - startMs
-	for _, sub := range subs {
-		if provFilter != "" && provFilter != "all" && sub.ProviderID != provFilter {
+	consumerFiltered := (harnessFilter != "" && harnessFilter != "all") || (projectFilter != "" && projectFilter != "all")
+
+	for _, f := range facts {
+		if provFilter != "" && provFilter != "all" && f.providerID != provFilter {
 			continue
 		}
-		if subFilter != "" && subFilter != "all" && sub.ID != subFilter {
+		if subFilter != "" && subFilter != "all" && f.subscriptionID != subFilter {
 			continue
 		}
-		prorated := prorateSubscriptionMicros(sub, windowMs)
-		subStats[sub.ID] = &subAgg{
-			ID:                 sub.ID,
-			Name:               sub.Name,
-			ProviderID:         sub.ProviderID,
-			PlanName:           sub.PlanName,
-			BillingMode:        sub.BillingMode,
-			CostProvenance:     sub.CostProvenance,
-			ProratedFeeMicros:  prorated,
-			HarnessAllocations: []subHarnessSlice{},
-		}
-		subHarnessWeights[sub.ID] = map[string]int64{}
-		subHarnessApiEquiv[sub.ID] = map[string]int64{}
-		subProjectWeights[sub.ID] = map[string]int64{}
-	}
-
-	for rows.Next() {
-		var (
-			reqAt, latMs, inU, cR, cW, outNR, reas, totTok                           int64
-			provID, subID, modelID, hID, projID, agID, attrStatus, prStatus          string
-			failedInt, httpStatus                                                    int
-			ttft, apiMicros                                                          sql.NullInt64
-		)
-		if scanErr := rows.Scan(
-			&reqAt, &provID, &subID, &modelID, &hID, &projID, &agID,
-			&attrStatus, &latMs, &ttft, &failedInt, &httpStatus,
-			&inU, &cR, &cW, &outNR, &reas, &totTok,
-			&prStatus, &apiMicros,
-		); scanErr != nil {
+		if harnessFilter != "" && harnessFilter != "all" && f.harnessID != harnessFilter {
 			continue
 		}
-		totalReqs++
-		if failedInt != 0 {
-			failedReqs++
-		}
-		if httpStatus == 429 {
-			rateLimitReqs++
-		}
-		if attrStatus == "explicit" || attrStatus == "reliably_detected" {
-			attrReqs++
-		}
-		if prStatus == "priced" || prStatus == "failed_zero" {
-			pricedReqs++
-		} else if prStatus == "unpriced_model" {
-			unpricedReqs++
-		}
-		inUncached += inU
-		cacheRead += cR
-		cacheWrite += cW
-		outNonReason += outNR
-		reasoning += reas
-		totalTokens += totTok
-		if len(latencies) < latencyCapCount {
-			latencies = append(latencies, latMs)
+		if projectFilter != "" && projectFilter != "all" && f.projectID != projectFilter {
+			continue
 		}
 
-		var evCost int64
-		if apiMicros.Valid {
-			evCost = apiMicros.Int64
-			totalAPIEquiv += evCost
+		totalReqs += f.requests
+		failedReqs += f.failed
+		rateLimitReqs += f.rateLimited
+		pricedReqs += f.priced
+		unpricedReqs += f.unpriced
+		if f.attrStatus == "explicit" || f.attrStatus == "reliably_detected" {
+			attrReqs += f.requests
+		}
+		inUncached += f.inputUncached
+		cacheRead += f.cacheRead
+		cacheWrite += f.cacheWrite
+		outNonReason += f.outputNonReason
+		reasoning += f.reasoning
+		totalTokens += f.totalTokens
+		totalAPIEquiv += f.apiEquivMicros
+		addCurrency(f.currency, "api_equiv_micros", f.apiEquivMicros)
+		for b, c := range f.latencyHist {
+			overallHist[b] += c
 		}
 
-		dayKey := time.UnixMilli(reqAt).UTC().Format("2006-01-02")
-		d, ok := days[dayKey]
+		d, ok := days[f.dayKey]
 		if !ok {
-			d = &dayAgg{Date: dayKey}
-			days[dayKey] = d
+			d = &dayAgg{Date: f.dayKey}
+			days[f.dayKey] = d
 		}
-		d.Requests++
-		if failedInt != 0 {
-			d.Failed++
-		}
-		if httpStatus == 429 {
-			d.RateLimited++
-		}
-		d.InputUncachedTokens += inU
-		d.CacheReadTokens += cR
-		d.CacheWriteTokens += cW
-		d.OutputNonReasonTokens += outNR
-		d.ReasoningTokens += reas
-		d.CachedTokens += cR
-		d.TotalTokens += totTok
-		d.APIEquivMicros += evCost
+		d.Requests += f.requests
+		d.Failed += f.failed
+		d.RateLimited += f.rateLimited
+		d.InputUncachedTokens += f.inputUncached
+		d.CacheReadTokens += f.cacheRead
+		d.CacheWriteTokens += f.cacheWrite
+		d.OutputNonReasonTokens += f.outputNonReason
+		d.ReasoningTokens += f.reasoning
+		d.CachedTokens += f.cacheRead
+		d.TotalTokens += f.totalTokens
+		d.APIEquivMicros += f.apiEquivMicros
 
-		h, ok := harnessStats[hID]
+		h, ok := harnessStats[f.harnessID]
 		if !ok {
-			h = &harnessAgg{HarnessID: hID}
-			harnessStats[hID] = h
+			h = &harnessAgg{HarnessID: f.harnessID}
+			harnessStats[f.harnessID] = h
 		}
-		h.Requests++
-		if failedInt != 0 {
-			h.Failed++
-		}
-		h.TotalTokens += totTok
-		h.CacheReadTokens += cR
-		h.InputTotalTokens += inU + cR
-		h.APIEquivMicros += evCost
+		h.Requests += f.requests
+		h.Failed += f.failed
+		h.TotalTokens += f.totalTokens
+		h.CacheReadTokens += f.cacheRead
+		h.InputTotalTokens += f.inputUncached + f.cacheRead
+		h.APIEquivMicros += f.apiEquivMicros
 
-		p, ok := projectStats[projID]
+		p, ok := projectStats[f.projectID]
 		if !ok {
-			p = &projectAgg{ProjectID: projID}
-			projectStats[projID] = p
+			p = &projectAgg{ProjectID: f.projectID}
+			projectStats[f.projectID] = p
 		}
-		p.Requests++
-		p.TotalTokens += totTok
-		p.APIEquivMicros += evCost
+		p.Requests += f.requests
+		p.TotalTokens += f.totalTokens
+		p.APIEquivMicros += f.apiEquivMicros
 
-		mk := provID + "/" + modelID
+		pa, ok := providerStats[f.providerID]
+		if !ok {
+			pa = &providerAgg{ProviderID: f.providerID, Hist: map[int64]int64{}}
+			providerStats[f.providerID] = pa
+		}
+		pa.Requests += f.requests
+		pa.Failed += f.failed
+		pa.TotalTokens += f.totalTokens
+		pa.APIEquivMicros += f.apiEquivMicros
+		for b, c := range f.latencyHist {
+			pa.Hist[b] += c
+		}
+
+		mk := f.providerID + "/" + f.executedModel
 		m, ok := modelStats[mk]
 		if !ok {
-			m = &modelAgg{ProviderID: provID, ModelID: modelID}
+			m = &modelAgg{ProviderID: f.providerID, ModelID: f.executedModel, Hist: map[int64]int64{}}
 			modelStats[mk] = m
 		}
-		m.Requests++
-		if failedInt != 0 {
-			m.Failed++
-		}
-		m.TotalTokens += totTok
-		m.CacheRead += cR
-		m.InputTotal += inU + cR
-		m.Reasoning += reas
-		m.APIEquivMicros += evCost
-		if prStatus == "unpriced_model" {
-			m.Unpriced++
-		}
-		if len(m.Latencies) < latencyCapCount {
-			m.Latencies = append(m.Latencies, latMs)
-		}
-
-		if subID != "" {
-			if ss, exists := subStats[subID]; exists {
-				ss.Requests++
-				if failedInt != 0 {
-					ss.Failed++
-				}
-				ss.TotalTokens += totTok
-				ss.APIEquivMicros += evCost
-				if prStatus == "unpriced_model" {
-					ss.UnpricedRequests++
-				}
-				if ss.BillingMode == "payg_metered" {
-					ss.ProratedFeeMicros += evCost
-				}
-				var weight int64
-				switch allocMethod {
-				case "tokens":
-					weight = totTok
-				case "requests":
-					if failedInt == 0 {
-						weight = 1
-					}
-				default:
-					// api_equivalent: failed/unpriced requests get 0 weight (never coerced)
-					weight = evCost
-				}
-				if weight > 0 {
-					subHarnessWeights[subID][hID] += weight
-					subProjectWeights[subID][projID] += weight
-				}
-				subHarnessApiEquiv[subID][hID] += evCost
-			}
+		m.Requests += f.requests
+		m.Failed += f.failed
+		m.TotalTokens += f.totalTokens
+		m.CacheRead += f.cacheRead
+		m.InputTotal += f.inputUncached + f.cacheRead
+		m.Reasoning += f.reasoning
+		m.APIEquivMicros += f.apiEquivMicros
+		m.Unpriced += f.unpriced
+		for b, c := range f.latencyHist {
+			m.Hist[b] += c
 		}
 	}
 
-	var totalActualMicros, totalAllocatedMicros, totalUnallocatedMicros int64
+	// Attach pre-computed (unfiltered!) allocations onto filtered harnesses, projects, and subscriptions
+	var (
+		displayActualMicros      int64
+		displayConfirmedMicros   int64
+		displayConfiguredMicros  int64
+		displayMeteredMicros     int64
+		filteredAllocatedMicros  int64
+	)
 
-	subList := make([]*subAgg, 0, len(subStats))
-	for _, ss := range subStats {
-		totalActualMicros += ss.ProratedFeeMicros
-		ss.NetSavingsMicros = ss.APIEquivMicros - ss.ProratedFeeMicros
-		if ss.ProratedFeeMicros > 0 {
-			ss.BreakEvenRatio = float64(ss.APIEquivMicros) / float64(ss.ProratedFeeMicros)
-			ss.Underutilized = ss.BillingMode != "payg_metered" && ss.BreakEvenRatio < 0.75
-		}
-		subList = append(subList, ss)
-
-		weights := subHarnessWeights[ss.ID]
-		if len(weights) == 0 {
-			totalUnallocatedMicros += ss.ProratedFeeMicros
+	subList := make([]*subAgg, 0, len(ledgers))
+	for _, sl := range ledgers {
+		if provFilter != "" && provFilter != "all" && sl.dto.ProviderID != provFilter {
 			continue
 		}
-		inputs := make([]engine.AllocationInput, 0, len(weights))
-		for hk, w := range weights {
-			inputs = append(inputs, engine.AllocationInput{Key: hk, Weight: w})
-		}
-		allocs := engine.AllocateHamilton(ss.ProratedFeeMicros, inputs)
-		for _, a := range allocs {
-			totalAllocatedMicros += a.AllocatedMicros
-			if hs, ok := harnessStats[a.Key]; ok {
-				hs.AllocatedMicros += a.AllocatedMicros
-			}
-			ss.HarnessAllocations = append(ss.HarnessAllocations, subHarnessSlice{
-				HarnessID:       a.Key,
-				AllocatedMicros: a.AllocatedMicros,
-				APIEquivMicros:  subHarnessApiEquiv[ss.ID][a.Key],
-				SharePct:        float64(a.ShareBasisPoints) / 100.0,
-			})
+		if subFilter != "" && subFilter != "all" && sl.dto.ID != subFilter {
+			continue
 		}
 
-		pWeights := subProjectWeights[ss.ID]
-		if len(pWeights) > 0 {
-			pInputs := make([]engine.AllocationInput, 0, len(pWeights))
-			for pk, w := range pWeights {
-				pInputs = append(pInputs, engine.AllocationInput{Key: pk, Weight: w})
+		// Populate harness & project allocated cost from Phase A (invariant under harness/project filtering!)
+		for hk, allocAmt := range sl.harnessAllocatedMicros {
+			if harnessFilter != "" && harnessFilter != "all" && hk != harnessFilter {
+				continue
 			}
-			for _, pa := range engine.AllocateHamilton(ss.ProratedFeeMicros, pInputs) {
-				if ps, ok := projectStats[pa.Key]; ok {
-					ps.AllocatedMicros += pa.AllocatedMicros
-				}
+			if hs, ok := harnessStats[hk]; ok {
+				hs.AllocatedMicros += allocAmt
+			}
+			filteredAllocatedMicros += allocAmt
+		}
+		for pk, allocAmt := range sl.projectAllocatedMicros {
+			if projectFilter != "" && projectFilter != "all" && pk != projectFilter {
+				continue
+			}
+			if ps, ok := projectStats[pk]; ok {
+				ps.AllocatedMicros += allocAmt
 			}
 		}
+
+		slices := make([]subHarnessSlice, 0, len(sl.harnessAllocatedMicros))
+		for hk, allocAmt := range sl.harnessAllocatedMicros {
+			sharePct := 0.0
+			if sl.exp.TotalActualMicros > 0 {
+				sharePct = math.Round(float64(allocAmt)*1000.0/float64(sl.exp.TotalActualMicros)) / 10.0
+			}
+			slices = append(slices, subHarnessSlice{
+				HarnessID:       hk,
+				AllocatedMicros: allocAmt,
+				APIEquivMicros:  sl.harnessApiEquiv[hk],
+				SharePct:        sharePct,
+			})
+		}
+		sort.Slice(slices, func(i, j int) bool { return slices[i].AllocatedMicros > slices[j].AllocatedMicros })
+
+		subActual := sl.exp.TotalActualMicros
+		subConfirmed := sl.exp.ConfirmedMicros
+		subConfigured := sl.exp.ConfiguredRecurringMicros
+		subMetered := sl.exp.MeteredPaygMicros
+
+		if harnessFilter != "" && harnessFilter != "all" {
+			// When filtered to a single harness, show that harness's true allocated slice of this subscription
+			subActual = sl.harnessAllocatedMicros[harnessFilter]
+			if sl.exp.TotalActualMicros > 0 {
+				ratio := float64(subActual) / float64(sl.exp.TotalActualMicros)
+				subConfirmed = int64(math.Round(float64(subConfirmed) * ratio))
+				subConfigured = int64(math.Round(float64(subConfigured) * ratio))
+				subMetered = subActual - subConfirmed - subConfigured
+			} else {
+				subConfirmed, subConfigured, subMetered = 0, 0, 0
+			}
+		} else if projectFilter != "" && projectFilter != "all" {
+			subActual = sl.projectAllocatedMicros[projectFilter]
+		}
+
+		displayActualMicros += subActual
+		displayConfirmedMicros += subConfirmed
+		displayConfiguredMicros += subConfigured
+		displayMeteredMicros += subMetered
+		addCurrency(sl.dto.Currency, "actual_spend_micros", subActual)
+		addCurrency(sl.dto.Currency, "confirmed_spend_micros", subConfirmed)
+		addCurrency(sl.dto.Currency, "configured_recurring_micros", subConfigured)
+
+		breakEven := 0.0
+		underutil := false
+		if sl.exp.TotalActualMicros > 0 {
+			breakEven = float64(sl.unfilteredApiEquiv) / float64(sl.exp.TotalActualMicros)
+			underutil = sl.dto.BillingMode != "payg_metered" && breakEven < 0.75
+		}
+		quotas := quotasBySub[sl.dto.ID]
+		if quotas == nil {
+			quotas = []QuotaSnapshotDTO{}
+		}
+		subList = append(subList, &subAgg{
+			ID:                        sl.dto.ID,
+			Name:                      sl.dto.Name,
+			ProviderID:                sl.dto.ProviderID,
+			PlanName:                  sl.dto.PlanName,
+			BillingMode:               sl.dto.BillingMode,
+			Currency:                  sl.dto.Currency,
+			CostProvenance:            sl.dto.CostProvenance,
+			AllocationMethodUsed:      sl.allocMethodUsed,
+			ConfirmedSpendMicros:      subConfirmed,
+			ConfiguredRecurringMicros: subConfigured,
+			MeteredPaygMicros:         subMetered,
+			ProratedFeeMicros:         subActual,
+			APIEquivMicros:            sl.unfilteredApiEquiv,
+			NetSavingsMicros:          sl.unfilteredApiEquiv - sl.exp.TotalActualMicros,
+			BreakEvenRatio:            breakEven,
+			Requests:                  sl.unfilteredReqs,
+			Failed:                    sl.unfilteredFailed,
+			TotalTokens:               sl.unfilteredTokens,
+			UnpricedRequests:          sl.unfilteredUnpriced,
+			Underutilized:             underutil,
+			HarnessAllocations:        slices,
+			QuotaSnapshots:            quotas,
+		})
 	}
 	sort.Slice(subList, func(i, j int) bool { return subList[i].APIEquivMicros > subList[j].APIEquivMicros })
 
@@ -1042,8 +1810,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		bpInputs = append(bpInputs, engine.AllocationInput{Key: h.HarnessID, Weight: h.AllocatedMicros})
 		harnessList = append(harnessList, h)
 	}
-	// Reconcile harness basis points to exact 10,000 via Hamilton
-	for _, bpRow := range engine.AllocateHamilton(totalAllocatedMicros, bpInputs) {
+	for _, bpRow := range engine.AllocateHamilton(filteredAllocatedMicros, bpInputs) {
 		if hs, ok := harnessStats[bpRow.Key]; ok {
 			hs.ShareBasisPoints = bpRow.ShareBasisPoints
 		}
@@ -1056,10 +1823,18 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(projectList, func(i, j int) bool { return projectList[i].AllocatedMicros > projectList[j].AllocatedMicros })
 
+	providerList := make([]*providerAgg, 0, len(providerStats))
+	for _, pa := range providerStats {
+		pa.P50LatencyMs = engine.HistogramPercentile(pa.Hist, 50)
+		pa.P95LatencyMs = engine.HistogramPercentile(pa.Hist, 95)
+		providerList = append(providerList, pa)
+	}
+	sort.Slice(providerList, func(i, j int) bool { return providerList[i].TotalTokens > providerList[j].TotalTokens })
+
 	modelList := make([]*modelAgg, 0, len(modelStats))
 	for _, m := range modelStats {
-		m.P50LatencyMs = percentile(m.Latencies, 50)
-		m.P95LatencyMs = percentile(m.Latencies, 95)
+		m.P50LatencyMs = engine.HistogramPercentile(m.Hist, 50)
+		m.P95LatencyMs = engine.HistogramPercentile(m.Hist, 95)
 		if m.InputTotal > 0 {
 			m.CacheHitPct = math.Round(float64(m.CacheRead)*1000.0/float64(m.InputTotal)) / 10.0
 		}
@@ -1080,42 +1855,60 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		attrCov = math.Round(float64(attrReqs)*1000.0/float64(totalReqs)) / 10.0
 	}
 
-	reconciliationResidual := totalActualMicros - (totalAllocatedMicros + totalUnallocatedMicros)
+	fleetResidual := fleetActualMicros - (fleetAllocatedMicros + fleetUnallocatedMicros)
+	_, compPct, finRepStatus := s.loadCollectorHealth(ctx)
+
+	mixedCurrencies := len(currencyTotals) > 1
+	effAllocLabel := allocOverride
+	if effAllocLabel == "" {
+		effAllocLabel = "subscription_default"
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"window": map[string]any{
 			"start_ms":          startMs,
 			"end_ms":            endMs,
-			"allocation_method": allocMethod,
+			"allocation_method": effAllocLabel,
+			"consumer_filtered": consumerFiltered,
+			"truncated":         false,
 		},
 		"overview": map[string]any{
-			"total_requests":           totalReqs,
-			"successful_requests":      totalReqs - failedReqs,
-			"failed_requests":          failedReqs,
-			"rate_limited_requests":    rateLimitReqs,
-			"unpriced_requests":        unpricedReqs,
-			"total_tokens":             totalTokens,
-			"input_uncached_tokens":    inUncached,
-			"cache_read_tokens":        cacheRead,
-			"cache_write_tokens":       cacheWrite,
-			"output_non_reason_tokens": outNonReason,
-			"reasoning_tokens":         reasoning,
-			"actual_spend_micros":      totalActualMicros,
-			"api_equiv_micros":         totalAPIEquiv,
-			"net_savings_micros":       totalAPIEquiv - totalActualMicros,
-			"p50_latency_ms":           percentile(latencies, 50),
-			"p95_latency_ms":           percentile(latencies, 95),
-			"pricing_coverage_pct":     pricingCov,
-			"attribution_coverage_pct": attrCov,
+			"total_requests":              totalReqs,
+			"successful_requests":         totalReqs - failedReqs,
+			"failed_requests":             failedReqs,
+			"rate_limited_requests":       rateLimitReqs,
+			"unpriced_requests":           unpricedReqs,
+			"total_tokens":                totalTokens,
+			"input_uncached_tokens":       inUncached,
+			"cache_read_tokens":           cacheRead,
+			"cache_write_tokens":          cacheWrite,
+			"output_non_reason_tokens":    outNonReason,
+			"reasoning_tokens":            reasoning,
+			"confirmed_spend_micros":      displayConfirmedMicros,
+			"configured_recurring_micros": displayConfiguredMicros,
+			"metered_payg_micros":         displayMeteredMicros,
+			"actual_spend_micros":         displayActualMicros,
+			"api_equiv_micros":            totalAPIEquiv,
+			"net_savings_micros":          totalAPIEquiv - displayActualMicros,
+			"p50_latency_ms":              engine.HistogramPercentile(overallHist, 50),
+			"p95_latency_ms":              engine.HistogramPercentile(overallHist, 95),
+			"pricing_coverage_pct":        pricingCov,
+			"attribution_coverage_pct":    attrCov,
+			"collection_completeness_pct": compPct,
+			"financial_reporting_status":  finRepStatus,
+			"mixed_currencies":            mixedCurrencies,
 		},
+		"currency_totals": currencyTotals,
 		"reconciliation": map[string]any{
-			"actual_spend_micros": totalActualMicros,
-			"allocated_micros":    totalAllocatedMicros,
-			"unallocated_micros":  totalUnallocatedMicros,
-			"residual_micros":     reconciliationResidual,
-			"reconciled":          reconciliationResidual == 0,
+			"actual_spend_micros":     fleetActualMicros,
+			"allocated_micros":        fleetAllocatedMicros,
+			"unallocated_micros":      fleetUnallocatedMicros,
+			"filtered_allocated_micros": filteredAllocatedMicros,
+			"residual_micros":         fleetResidual,
+			"reconciled":              fleetResidual == 0,
 		},
 		"daily_series":  dayList,
+		"providers":     providerList,
 		"subscriptions": subList,
 		"harnesses":     harnessList,
 		"projects":      projectList,
@@ -1138,9 +1931,29 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 	}
 	qStr := strings.TrimSpace(r.URL.Query().Get("q"))
 	statusFilter := r.URL.Query().Get("status")
+	provFilter := strings.TrimSpace(r.URL.Query().Get("provider_id"))
+	subFilter := strings.TrimSpace(r.URL.Query().Get("subscription_id"))
+	harnessFilter := strings.TrimSpace(r.URL.Query().Get("harness_id"))
+	projectFilter := strings.TrimSpace(r.URL.Query().Get("project_id"))
 
 	where := []string{"requested_at >= ?", "requested_at <= ?"}
 	args := []any{startMs, endMs}
+	if provFilter != "" && provFilter != "all" {
+		where = append(where, "provider_id = ?")
+		args = append(args, provFilter)
+	}
+	if subFilter != "" && subFilter != "all" {
+		where = append(where, "subscription_id = ?")
+		args = append(args, subFilter)
+	}
+	if harnessFilter != "" && harnessFilter != "all" {
+		where = append(where, "COALESCE(harness_id,'unattributed') = ?")
+		args = append(args, harnessFilter)
+	}
+	if projectFilter != "" && projectFilter != "all" {
+		where = append(where, "COALESCE(project_id,'unattributed') = ?")
+		args = append(args, projectFilter)
+	}
 	if qStr != "" {
 		like := "%" + qStr + "%"
 		where = append(where, "(request_id LIKE ? OR executed_model LIKE ? OR provider_id LIKE ? OR COALESCE(harness_id,'') LIKE ?)")
@@ -1164,7 +1977,7 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 	argsWithPage := append(append([]any{}, args...), limit, offset)
 	rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
 		SELECT request_id, COALESCE(trace_id,''), requested_at, collection_source, provider_id,
-		       COALESCE(subscription_id,''), COALESCE(requested_alias,''), executed_model, is_substituted,
+		       COALESCE(upstream_account_id,''), COALESCE(subscription_id,''), COALESCE(requested_alias,''), executed_model, is_substituted,
 		       reasoning_effort, service_tier, stream,
 		       COALESCE(harness_id,''), COALESCE(project_id,''), COALESCE(agent_id,''), attribution_status,
 		       latency_ms, ttft_ms, failed, http_status, COALESCE(failure_category,''),
@@ -1185,14 +1998,14 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 	events := []map[string]any{}
 	for rows.Next() {
 		var (
-			reqID, traceID, src, prov, subID, alias, model, effort, tier, hID, projID, agID, attrSt, failCat, tokQ, prSt, hdrsJSON string
-			reqAt, latMs, inU, cR, cW, outNR, reas, totTok                                                                         int64
-			isSub, streamInt, failedInt, httpSt                                                                                    int
-			ttft, apiM                                                                                                             sql.NullInt64
+			reqID, traceID, src, prov, acctID, subID, alias, model, effort, tier, hID, projID, agID, attrSt, failCat, tokQ, prSt, hdrsJSON string
+			reqAt, latMs, inU, cR, cW, outNR, reas, totTok                                                                                 int64
+			isSub, streamInt, failedInt, httpSt                                                                                            int
+			ttft, apiM                                                                                                                     sql.NullInt64
 		)
 		if scanErr := rows.Scan(
 			&reqID, &traceID, &reqAt, &src, &prov,
-			&subID, &alias, &model, &isSub,
+			&acctID, &subID, &alias, &model, &isSub,
 			&effort, &tier, &streamInt,
 			&hID, &projID, &agID, &attrSt,
 			&latMs, &ttft, &failedInt, &httpSt, &failCat,
@@ -1219,6 +2032,7 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 			"requested_at_ms":          reqAt,
 			"collection_source":        src,
 			"provider_id":              prov,
+			"upstream_account_id":      acctID,
 			"subscription_id":          subID,
 			"requested_alias":          alias,
 			"executed_model":           model,
@@ -1250,6 +2064,321 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"total": total, "events": events})
 }
 
+// --- Upstream Accounts & Account-to-Subscription Links (H1.2) ---
+
+func (s *Server) handleListUpstreamAccounts(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.store.SQL.QueryContext(r.Context(), `
+		SELECT a.id, a.proxy_instance_id, a.provider_id, COALESCE(a.auth_id,''), COALESCE(a.auth_index,''),
+		       a.account_label, a.auth_type, a.status, a.first_seen_at, a.retired_at,
+		       COALESCE((
+		           SELECT l.subscription_id FROM account_subscription_links l
+		           WHERE l.upstream_account_id = a.id AND l.effective_to IS NULL
+		           ORDER BY l.effective_from DESC LIMIT 1
+		       ), '')
+		FROM upstream_accounts a
+		ORDER BY a.provider_id ASC, a.account_label ASC
+	`)
+	if err != nil {
+		internalError(w, "list upstream accounts", err)
+		return
+	}
+	defer rows.Close()
+	out := []UpstreamAccountDTO{}
+	for rows.Next() {
+		var dto UpstreamAccountDTO
+		var ret sql.NullInt64
+		if err := rows.Scan(&dto.ID, &dto.ProxyInstanceID, &dto.ProviderID, &dto.AuthID, &dto.AuthIndex, &dto.AccountLabel, &dto.AuthType, &dto.Status, &dto.FirstSeenAtMs, &ret, &dto.ActiveSubscriptionID); err == nil {
+			if ret.Valid {
+				v := ret.Int64
+				dto.RetiredAtMs = &v
+			}
+			out = append(out, dto)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": out})
+}
+
+func (s *Server) handleUpsertUpstreamAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var dto UpstreamAccountDTO
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&dto); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	if id != "" {
+		dto.ID = id
+	}
+	if dto.ID == "" || dto.ProviderID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id and provider_id are required"})
+		return
+	}
+	if dto.ProxyInstanceID == "" {
+		dto.ProxyInstanceID = "proxy-primary"
+	}
+	if dto.AccountLabel == "" {
+		dto.AccountLabel = dto.ProviderID + " (" + dto.ID + ")"
+	}
+	if dto.AuthType == "" {
+		dto.AuthType = "oauth"
+	}
+	if dto.Status == "" {
+		dto.Status = "active"
+	}
+	now := time.Now().UnixMilli()
+	if dto.FirstSeenAtMs == 0 {
+		dto.FirstSeenAtMs = now
+	}
+	ctx := r.Context()
+	s.ensureProxyInstance(ctx, s.store.SQL, dto.ProxyInstanceID, "native_plugin", now)
+	s.ensureProvider(ctx, s.store.SQL, dto.ProviderID, now)
+	acctHash := engine.HMACKeyHash(s.cfg.HMACSalt, dto.ProviderID+"|"+dto.AuthID+"|"+dto.AuthIndex+"|"+dto.ID)
+
+	_, err := s.store.SQL.ExecContext(ctx, s.store.Rebind(`
+		INSERT INTO upstream_accounts(id, proxy_instance_id, provider_id, auth_id, auth_index, account_key_hash, account_label, auth_type, status, first_seen_at, retired_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			account_label=excluded.account_label,
+			auth_id=CASE WHEN excluded.auth_id != '' THEN excluded.auth_id ELSE upstream_accounts.auth_id END,
+			auth_index=CASE WHEN excluded.auth_index != '' THEN excluded.auth_index ELSE upstream_accounts.auth_index END,
+			auth_type=excluded.auth_type,
+			status=excluded.status,
+			retired_at=excluded.retired_at
+	`), dto.ID, dto.ProxyInstanceID, dto.ProviderID, dto.AuthID, dto.AuthIndex, acctHash, dto.AccountLabel, dto.AuthType, dto.Status, dto.FirstSeenAtMs, dto.RetiredAtMs)
+	if err != nil {
+		internalError(w, "upsert upstream account", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+func (s *Server) handleLinkAccountSubscription(w http.ResponseWriter, r *http.Request) {
+	acctID := r.PathValue("id")
+	var req struct {
+		SubscriptionID   string `json:"subscription_id"`
+		EffectiveFromMs  int64  `json:"effective_from_ms"`
+		BackfillUnlinked bool   `json:"backfill_unlinked"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	if acctID == "" || req.SubscriptionID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "upstream_account_id and subscription_id are required"})
+		return
+	}
+	now := time.Now().UnixMilli()
+	effFrom := req.EffectiveFromMs
+	if effFrom == 0 {
+		effFrom = now
+	}
+
+	ctx := r.Context()
+	tx, err := s.store.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		internalError(w, "begin link tx", err)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Close any currently open assignment at effFrom (preserving prior historical attribution!)
+	_, err = tx.ExecContext(ctx, s.store.Rebind(`
+		UPDATE account_subscription_links
+		SET effective_to = ?
+		WHERE upstream_account_id = ? AND effective_to IS NULL AND effective_from < ?
+	`), effFrom, acctID, effFrom)
+	if err != nil {
+		internalError(w, "close prior link", err)
+		return
+	}
+
+	randBuf := make([]byte, 6)
+	_, _ = rand.Read(randBuf)
+	linkID := "lnk-" + hex.EncodeToString(randBuf)
+	_, err = tx.ExecContext(ctx, s.store.Rebind(`
+		INSERT INTO account_subscription_links(id, upstream_account_id, subscription_id, effective_from, effective_to, created_at)
+		VALUES(?, ?, ?, ?, NULL, ?)
+	`), linkID, acctID, req.SubscriptionID, effFrom, now)
+	if err != nil {
+		internalError(w, "create link", err)
+		return
+	}
+
+	var backfilled int64
+	if req.BackfillUnlinked {
+		res, bErr := tx.ExecContext(ctx, s.store.Rebind(`
+			UPDATE usage_events
+			SET subscription_id = ?
+			WHERE upstream_account_id = ? AND subscription_id IS NULL AND requested_at >= ?
+		`), req.SubscriptionID, acctID, effFrom)
+		if bErr != nil {
+			internalError(w, "backfill unlinked events", bErr)
+			return
+		}
+		backfilled, _ = res.RowsAffected()
+	}
+
+	if err := tx.Commit(); err != nil {
+		internalError(w, "commit link tx", err)
+		return
+	}
+	if backfilled > 0 {
+		_ = s.rebuildRollupsFromEvents(ctx)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"link_id":             linkID,
+		"upstream_account_id": acctID,
+		"subscription_id":     req.SubscriptionID,
+		"effective_from_ms":   effFrom,
+		"backfilled_events":   backfilled,
+	})
+}
+
+// --- Billing Periods & Confirmed Charges (H1.4) ---
+
+func (s *Server) handleListBillingPeriods(w http.ResponseWriter, r *http.Request) {
+	subID := r.PathValue("id")
+	bySub := s.loadBillingPeriodsBySubscription(r.Context())
+	recs := bySub[subID]
+	out := make([]BillingPeriodDTO, 0, len(recs))
+	for _, p := range recs {
+		out = append(out, BillingPeriodDTO{
+			ID:                   p.ID,
+			SubscriptionID:       p.SubscriptionID,
+			PeriodStartMs:        p.PeriodStart,
+			PeriodEndMs:          p.PeriodEnd,
+			Status:               p.Status,
+			Currency:             p.Currency,
+			BaseFeeMicros:        p.BaseFeeMicros,
+			OverageMicros:        p.OverageMicros,
+			ConfirmedTotalMicros: p.ConfirmedTotalMicros,
+			ConfirmedChargesSum:  p.ConfirmedChargesSum,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"billing_periods": out})
+}
+
+func (s *Server) handleUpsertBillingPeriod(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var dto BillingPeriodDTO
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&dto); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	if id != "" {
+		dto.ID = id
+	}
+	if dto.ID == "" || dto.SubscriptionID == "" || dto.PeriodEndMs <= dto.PeriodStartMs {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id, subscription_id, and valid period_start_ms < period_end_ms are required"})
+		return
+	}
+	if dto.Status == "" {
+		dto.Status = "open"
+	}
+	if dto.Currency == "" {
+		dto.Currency = "USD"
+	}
+	_, err := s.store.SQL.ExecContext(r.Context(), s.store.Rebind(`
+		INSERT INTO billing_periods(id, subscription_id, period_start, period_end, status, currency, base_fee_micros, overage_micros, confirmed_total_micros)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			period_start=excluded.period_start, period_end=excluded.period_end, status=excluded.status,
+			currency=excluded.currency, base_fee_micros=excluded.base_fee_micros,
+			overage_micros=excluded.overage_micros, confirmed_total_micros=excluded.confirmed_total_micros
+	`), dto.ID, dto.SubscriptionID, dto.PeriodStartMs, dto.PeriodEndMs, dto.Status, dto.Currency, dto.BaseFeeMicros, dto.OverageMicros, dto.ConfirmedTotalMicros)
+	if err != nil {
+		internalError(w, "upsert billing period", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+func (s *Server) handleAddSubscriptionCharge(w http.ResponseWriter, r *http.Request) {
+	bpID := r.PathValue("id")
+	var dto SubscriptionChargeDTO
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&dto); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	dto.BillingPeriodID = bpID
+	if dto.ID == "" {
+		b := make([]byte, 6)
+		_, _ = rand.Read(b)
+		dto.ID = "chg-" + hex.EncodeToString(b)
+	}
+	if dto.ChargeType == "" {
+		dto.ChargeType = "base_fee"
+	}
+	if dto.Provenance == "" {
+		dto.Provenance = "confirmed"
+	}
+	if dto.Currency == "" {
+		dto.Currency = "USD"
+	}
+	if dto.ChargedAtMs == 0 {
+		dto.ChargedAtMs = time.Now().UnixMilli()
+	}
+	_, err := s.store.SQL.ExecContext(r.Context(), s.store.Rebind(`
+		INSERT INTO subscription_charges(id, billing_period_id, charge_type, provenance, currency, amount_micros, charged_at, notes)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+	`), dto.ID, dto.BillingPeriodID, dto.ChargeType, dto.Provenance, dto.Currency, dto.AmountMicros, dto.ChargedAtMs, dto.Notes)
+	if err != nil {
+		internalError(w, "add subscription charge", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// --- Quotas (H1.7) ---
+
+func (s *Server) handleListQuotas(w http.ResponseWriter, r *http.Request) {
+	bySub := s.loadLatestQuotasBySubscription(r.Context())
+	out := []QuotaSnapshotDTO{}
+	for _, list := range bySub {
+		out = append(out, list...)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"quotas": out})
+}
+
+func (s *Server) handleRecordQuotaSnapshot(w http.ResponseWriter, r *http.Request) {
+	var dto QuotaSnapshotDTO
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&dto); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	if dto.UpstreamAccountID == "" || dto.WindowKind == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "upstream_account_id and window_kind are required"})
+		return
+	}
+	if dto.ObservedAtMs == 0 {
+		dto.ObservedAtMs = time.Now().UnixMilli()
+	}
+	if dto.ModelScope == "" {
+		dto.ModelScope = "*"
+	}
+	if dto.Provenance == "" {
+		dto.Provenance = "provider_reported"
+	}
+	var subNull sql.NullString
+	if dto.SubscriptionID != "" {
+		subNull = sql.NullString{String: dto.SubscriptionID, Valid: true}
+	}
+	rl := 0
+	if dto.RateLimited {
+		rl = 1
+	}
+	_, err := s.store.SQL.ExecContext(r.Context(), s.store.Rebind(`
+		INSERT INTO quota_snapshots(upstream_account_id, subscription_id, observed_at, window_kind, model_scope, provenance, utilization_pct, remaining_units, limit_units, unit_label, resets_at, rate_limited)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), dto.UpstreamAccountID, subNull, dto.ObservedAtMs, dto.WindowKind, dto.ModelScope, dto.Provenance, dto.UtilizationPct, dto.RemainingUnits, dto.LimitUnits, dto.UnitLabel, dto.ResetsAtMs, rl)
+	if err != nil {
+		internalError(w, "record quota snapshot", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- Subscriptions, Pricing, Identities, Alerts, Backup, SSE ---
+
 func (s *Server) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"subscriptions": s.loadSubscriptions(r.Context())})
 }
@@ -1277,6 +2406,9 @@ func (s *Server) handleUpsertSubscription(w http.ResponseWriter, r *http.Request
 	if dto.BillingFrequency == "" {
 		dto.BillingFrequency = "monthly"
 	}
+	if dto.BillingAnchorDay < 1 || dto.BillingAnchorDay > 31 {
+		dto.BillingAnchorDay = 1
+	}
 	if dto.AllocationMethod == "" {
 		dto.AllocationMethod = "api_equivalent"
 	}
@@ -1284,19 +2416,25 @@ func (s *Server) handleUpsertSubscription(w http.ResponseWriter, r *http.Request
 		dto.CostProvenance = "configured_recurring"
 	}
 	now := time.Now().UnixMilli()
+	activatedAt := dto.ActivatedAtMs
+	if activatedAt == 0 {
+		activatedAt = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	}
+	dto.ActivatedAtMs = activatedAt
 	s.ensureProvider(r.Context(), s.store.SQL, dto.ProviderID, now)
 	labelsJSON, _ := json.Marshal(dto.Labels)
 
 	_, err := s.store.SQL.ExecContext(r.Context(), s.store.Rebind(`
-		INSERT INTO subscriptions(id, name, provider_id, plan_name, billing_mode, currency, recurring_micros, overage_micros, billing_frequency, billing_anchor_day, activated_at, allocation_method, labels_json, cost_provenance, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO subscriptions(id, name, provider_id, plan_name, billing_mode, currency, recurring_micros, overage_micros, billing_frequency, billing_anchor_day, activated_at, cancelled_at, allocation_method, labels_json, cost_provenance, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name=excluded.name, provider_id=excluded.provider_id, plan_name=excluded.plan_name,
 			billing_mode=excluded.billing_mode, currency=excluded.currency, recurring_micros=excluded.recurring_micros,
 			overage_micros=excluded.overage_micros, billing_frequency=excluded.billing_frequency,
-			billing_anchor_day=excluded.billing_anchor_day, allocation_method=excluded.allocation_method,
+			billing_anchor_day=excluded.billing_anchor_day, activated_at=excluded.activated_at,
+			cancelled_at=excluded.cancelled_at, allocation_method=excluded.allocation_method,
 			labels_json=excluded.labels_json, cost_provenance=excluded.cost_provenance, updated_at=excluded.updated_at
-	`), dto.ID, dto.Name, dto.ProviderID, dto.PlanName, dto.BillingMode, dto.Currency, dto.MonthlyFeeMicros, dto.OverageMicros, dto.BillingFrequency, dto.BillingAnchorDay, now, dto.AllocationMethod, string(labelsJSON), dto.CostProvenance, now)
+	`), dto.ID, dto.Name, dto.ProviderID, dto.PlanName, dto.BillingMode, dto.Currency, dto.MonthlyFeeMicros, dto.OverageMicros, dto.BillingFrequency, dto.BillingAnchorDay, activatedAt, dto.CancelledAtMs, dto.AllocationMethod, string(labelsJSON), dto.CostProvenance, now)
 	if err != nil {
 		internalError(w, "upsert subscription", err)
 		return
@@ -1487,6 +2625,9 @@ func (s *Server) repriceEvents(ctx context.Context, providerFilter, modelFilter 
 		if len(todo) < chunkSize {
 			break
 		}
+	}
+	if totalUpdated > 0 {
+		_ = s.rebuildRollupsFromEvents(ctx)
 	}
 	return totalUpdated, nil
 }
@@ -1748,7 +2889,9 @@ func (s *Server) ensureProvider(ctx context.Context, exec sqlExecer, provID stri
 
 func (s *Server) loadSubscriptions(ctx context.Context) []SubscriptionDTO {
 	rows, err := s.store.SQL.QueryContext(ctx, `
-		SELECT id, name, provider_id, plan_name, billing_mode, currency, recurring_micros, overage_micros, billing_frequency, COALESCE(billing_anchor_day,1), cost_provenance, allocation_method, labels_json
+		SELECT id, name, provider_id, plan_name, billing_mode, currency, recurring_micros, overage_micros,
+		       billing_frequency, COALESCE(billing_anchor_day,1), activated_at, cancelled_at,
+		       cost_provenance, allocation_method, labels_json
 		FROM subscriptions ORDER BY name ASC
 	`)
 	if err != nil {
@@ -1758,8 +2901,15 @@ func (s *Server) loadSubscriptions(ctx context.Context) []SubscriptionDTO {
 	out := []SubscriptionDTO{}
 	for rows.Next() {
 		var dto SubscriptionDTO
+		var cancel sql.NullInt64
 		var labelsStr string
-		if err := rows.Scan(&dto.ID, &dto.Name, &dto.ProviderID, &dto.PlanName, &dto.BillingMode, &dto.Currency, &dto.MonthlyFeeMicros, &dto.OverageMicros, &dto.BillingFrequency, &dto.BillingAnchorDay, &dto.CostProvenance, &dto.AllocationMethod, &labelsStr); err == nil {
+		if err := rows.Scan(&dto.ID, &dto.Name, &dto.ProviderID, &dto.PlanName, &dto.BillingMode, &dto.Currency,
+			&dto.MonthlyFeeMicros, &dto.OverageMicros, &dto.BillingFrequency, &dto.BillingAnchorDay,
+			&dto.ActivatedAtMs, &cancel, &dto.CostProvenance, &dto.AllocationMethod, &labelsStr); err == nil {
+			if cancel.Valid {
+				v := cancel.Int64
+				dto.CancelledAtMs = &v
+			}
 			dto.Labels = map[string]string{}
 			_ = json.Unmarshal([]byte(labelsStr), &dto.Labels)
 			out = append(out, dto)
@@ -1768,15 +2918,96 @@ func (s *Server) loadSubscriptions(ctx context.Context) []SubscriptionDTO {
 	return out
 }
 
-func (s *Server) loadDefaultSubByProvider(ctx context.Context) map[string]string {
+func (s *Server) loadSubscriptionBillingModes(ctx context.Context) map[string]string {
 	subs := s.loadSubscriptions(ctx)
-	res := map[string]string{}
+	out := make(map[string]string, len(subs))
 	for _, sub := range subs {
-		if _, exists := res[sub.ProviderID]; !exists {
-			res[sub.ProviderID] = sub.ID
+		out[sub.ID] = sub.BillingMode
+	}
+	return out
+}
+
+func (s *Server) loadBillingPeriodsBySubscription(ctx context.Context) map[string][]engine.BillingPeriodRecord {
+	rows, err := s.store.SQL.QueryContext(ctx, `
+		SELECT bp.id, bp.subscription_id, bp.period_start, bp.period_end, bp.status, bp.currency,
+		       bp.base_fee_micros, bp.overage_micros, bp.confirmed_total_micros,
+		       COALESCE((
+		           SELECT SUM(sc.amount_micros) FROM subscription_charges sc
+		           WHERE sc.billing_period_id = bp.id AND sc.provenance = 'confirmed'
+		       ), 0)
+		FROM billing_periods bp
+		ORDER BY bp.period_start ASC
+	`)
+	out := map[string][]engine.BillingPeriodRecord{}
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rec engine.BillingPeriodRecord
+		var conf sql.NullInt64
+		if err := rows.Scan(&rec.ID, &rec.SubscriptionID, &rec.PeriodStart, &rec.PeriodEnd, &rec.Status, &rec.Currency,
+			&rec.BaseFeeMicros, &rec.OverageMicros, &conf, &rec.ConfirmedChargesSum); err == nil {
+			if conf.Valid {
+				v := conf.Int64
+				rec.ConfirmedTotalMicros = &v
+			}
+			out[rec.SubscriptionID] = append(out[rec.SubscriptionID], rec)
 		}
 	}
-	return res
+	return out
+}
+
+func (s *Server) loadLatestQuotasBySubscription(ctx context.Context) map[string][]QuotaSnapshotDTO {
+	rows, err := s.store.SQL.QueryContext(ctx, `
+		SELECT q.id, q.upstream_account_id, COALESCE(q.subscription_id,''), q.observed_at, q.window_kind,
+		       q.model_scope, q.provenance, q.utilization_pct, q.remaining_units, q.limit_units,
+		       COALESCE(q.unit_label,''), q.resets_at, q.rate_limited
+		FROM quota_snapshots q
+		INNER JOIN (
+			SELECT upstream_account_id, window_kind, MAX(id) AS max_id
+			FROM quota_snapshots
+			GROUP BY upstream_account_id, window_kind
+		) latest ON q.id = latest.max_id
+		ORDER BY q.observed_at DESC
+	`)
+	out := map[string][]QuotaSnapshotDTO{}
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var dto QuotaSnapshotDTO
+		var util sql.NullFloat64
+		var rem, lim, rst sql.NullInt64
+		var rl int
+		if err := rows.Scan(&dto.ID, &dto.UpstreamAccountID, &dto.SubscriptionID, &dto.ObservedAtMs,
+			&dto.WindowKind, &dto.ModelScope, &dto.Provenance, &util, &rem, &lim, &dto.UnitLabel, &rst, &rl); err == nil {
+			if util.Valid {
+				v := util.Float64
+				dto.UtilizationPct = &v
+			}
+			if rem.Valid {
+				v := rem.Int64
+				dto.RemainingUnits = &v
+			}
+			if lim.Valid {
+				v := lim.Int64
+				dto.LimitUnits = &v
+			}
+			if rst.Valid {
+				v := rst.Int64
+				dto.ResetsAtMs = &v
+			}
+			dto.RateLimited = rl != 0
+			key := dto.SubscriptionID
+			if key == "" {
+				key = "_unassigned"
+			}
+			out[key] = append(out[key], dto)
+		}
+	}
+	return out
 }
 
 func (s *Server) loadPricingSchedules(ctx context.Context) []engine.PricingSchedule {
@@ -1832,11 +3063,6 @@ func (s *Server) loadClientIdentitiesByHash(ctx context.Context) map[string]Clie
 	return out
 }
 
-// isBetterSchedule implements a strict transitive lexicographic priority order:
-// 1. custom_override > official_vendor_list
-// 2. exact service_tier > fallback "standard"
-// 3. higher context_tier_min_tokens
-// 4. newer effective_from
 func isBetterSchedule(cand, best *engine.PricingSchedule, serviceTier string) bool {
 	if best == nil {
 		return true
@@ -1884,22 +3110,6 @@ func matchSchedule(schedules []engine.PricingSchedule, providerID, modelID, serv
 		}
 	}
 	return best
-}
-
-func percentile(vals []int64, p float64) int64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	cp := append([]int64(nil), vals...)
-	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
-	idx := int(math.Ceil((p/100.0)*float64(len(cp)))) - 1
-	if idx < 0 {
-		idx = 0
-	}
-	if idx >= len(cp) {
-		idx = len(cp) - 1
-	}
-	return cp[idx]
 }
 
 func parseInt64Query(r *http.Request, key string, fallback int64) int64 {

@@ -95,7 +95,8 @@ for route in \
     break
   fi
 done
-echo "$HEALTH_JSON" | grep -q '"lossless_guarantee":true'
+echo "$HEALTH_JSON" | grep -q '"completeness_pct":100'
+echo "$HEALTH_JSON" | grep -q '"financial_reporting_status":"complete"'
 
 echo "[5/6] Verifying custom self-contained management.html serves our Gravity UI console..."
 curl -sf "http://127.0.0.1:${CPA_PORT}/management.html" -o "$TMP_DIR/served-panel.html"

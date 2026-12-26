@@ -101,6 +101,8 @@ export interface IngestUsageBatchResponse {
   rejected: number;
 }
 
+export type FinancialReportingStatus = 'complete' | 'incomplete' | 'degraded';
+
 export interface CollectorHeartbeatRequest {
   proxy_instance_id: string;
   collector_kind: CollectionSource;
@@ -112,7 +114,8 @@ export interface CollectorHeartbeatRequest {
   events_dropped: number;
   avg_callback_us?: number;
   last_error?: string;
-  lossless_guarantee: boolean;
+  completeness_pct?: number;
+  financial_reporting_status?: FinancialReportingStatus;
 }
 
 export interface AnalyticsHealthResponse {
@@ -122,6 +125,8 @@ export interface AnalyticsHealthResponse {
   db_size_bytes: number;
   total_events: number;
   last_ingested_at_ms: number | null;
+  collection_completeness_pct: number;
+  financial_reporting_status: FinancialReportingStatus;
   collectors: Array<{
     proxy_instance_id: string;
     collector_kind: CollectionSource;
@@ -131,8 +136,64 @@ export interface AnalyticsHealthResponse {
     spool_bytes: number;
     events_accepted: number;
     events_dropped: number;
-    lossless_guarantee: boolean;
+    completeness_pct: number;
+    financial_reporting_status: FinancialReportingStatus;
+    last_error?: string;
   }>;
+}
+
+export interface UpstreamAccountDTO {
+  id: string;
+  proxy_instance_id: string;
+  provider_id: string;
+  auth_id: string;
+  auth_index: string;
+  account_label: string;
+  auth_type: string;
+  status: 'active' | 'retired' | 'disabled';
+  first_seen_at_ms: number;
+  retired_at_ms?: number | null;
+  active_subscription_id: string;
+}
+
+export interface BillingPeriodDTO {
+  id: string;
+  subscription_id: string;
+  period_start_ms: number;
+  period_end_ms: number;
+  status: 'open' | 'closed';
+  currency: string;
+  base_fee_micros: number;
+  overage_micros: number;
+  confirmed_total_micros: number | null;
+  confirmed_charges_sum_micros?: number;
+}
+
+export interface SubscriptionChargeDTO {
+  id?: string;
+  billing_period_id: string;
+  charge_type: 'base_fee' | 'overage' | 'credit' | 'tax' | 'payg_invoice';
+  provenance: 'confirmed' | 'configured_estimate';
+  currency: string;
+  amount_micros: number;
+  charged_at_ms?: number;
+  notes: string;
+}
+
+export interface QuotaSnapshotDTO {
+  id?: number;
+  upstream_account_id: string;
+  subscription_id?: string;
+  observed_at_ms: number;
+  window_kind: string;
+  model_scope: string;
+  provenance: QuotaProvenance;
+  utilization_pct: number | null;
+  remaining_units: number | null;
+  limit_units: number | null;
+  unit_label: string;
+  resets_at_ms: number | null;
+  rate_limited: boolean;
 }
 
 export interface SubscriptionDTO {
@@ -146,6 +207,8 @@ export interface SubscriptionDTO {
   overage_micros: number;
   billing_frequency: string;
   billing_anchor_day: number;
+  activated_at_ms?: number;
+  cancelled_at_ms?: number | null;
   cost_provenance: CostProvenance;
   allocation_method: AllocationMethod;
   labels: Record<string, string>;

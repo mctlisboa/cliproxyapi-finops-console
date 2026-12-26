@@ -40,10 +40,18 @@ start_server() {
 echo "[1/6] Starting compiled Analytics Service..."
 start_server
 
-echo "[2/6] Registering subscription & hashing client key server-side..."
+echo "[2/6] Registering subscription, linking upstream account & hashing client key server-side..."
 curl -sf -X PUT "http://127.0.0.1:$PORT/api/v1/subscriptions/sub-claude-int" \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"id":"sub-claude-int","name":"Claude Max #1","provider_id":"claude","plan_name":"Claude Max 20x","billing_mode":"fixed_recurring","currency":"USD","monthly_fee_micros":200000000,"overage_micros":0,"billing_frequency":"monthly","billing_anchor_day":1,"cost_provenance":"configured_recurring","allocation_method":"api_equivalent","labels":{}}' >/dev/null
+
+curl -sf -X PUT "http://127.0.0.1:$PORT/api/v1/upstream-accounts/acct-claude-int" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"id":"acct-claude-int","proxy_instance_id":"proxy-int","provider_id":"claude","auth_id":"auth-claude-int","account_label":"Claude Int Account","auth_type":"oauth","status":"active"}' >/dev/null
+
+curl -sf -X POST "http://127.0.0.1:$PORT/api/v1/upstream-accounts/acct-claude-int/subscription-link" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"subscription_id":"sub-claude-int","effective_from_ms":1700000000000}' >/dev/null
 
 KEY_HASH="$(curl -sf -X POST "http://127.0.0.1:$PORT/api/v1/client-identities/hash" \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -62,8 +70,8 @@ ING_RES="$(curl -sf -X POST "http://127.0.0.1:$PORT/api/v1/ingest/usage-batch" \
     \"proxy_instance_id\":\"proxy-int\",
     \"collection_source\":\"native_plugin\",
     \"events\":[
-      {\"request_id\":\"req-int-1\",\"requested_at_ms\":$NOW_MS,\"provider_id\":\"claude\",\"executed_model\":\"claude-opus-4-6\",\"client_key_hash\":\"$KEY_HASH\",\"latency_ms\":1100,\"input_tokens\":50000,\"output_tokens\":10000,\"cache_read_tokens\":100000,\"total_tokens\":160000,\"safe_headers\":{\"Authorization\":\"Bearer LEAK_TEST_SECRET\",\"Retry-After\":\"4\"}},
-      {\"request_id\":\"req-int-1\",\"requested_at_ms\":$NOW_MS,\"provider_id\":\"claude\",\"executed_model\":\"claude-opus-4-6\",\"input_tokens\":50000,\"output_tokens\":10000,\"total_tokens\":60000},
+      {\"request_id\":\"req-int-1\",\"requested_at_ms\":$NOW_MS,\"provider_id\":\"claude\",\"auth_id\":\"auth-claude-int\",\"executed_model\":\"claude-opus-4-6\",\"client_key_hash\":\"$KEY_HASH\",\"latency_ms\":1100,\"input_tokens\":50000,\"output_tokens\":10000,\"cache_read_tokens\":100000,\"total_tokens\":160000,\"safe_headers\":{\"Authorization\":\"Bearer LEAK_TEST_SECRET\",\"Retry-After\":\"4\"}},
+      {\"request_id\":\"req-int-1\",\"requested_at_ms\":$NOW_MS,\"provider_id\":\"claude\",\"auth_id\":\"auth-claude-int\",\"executed_model\":\"claude-opus-4-6\",\"input_tokens\":50000,\"output_tokens\":10000,\"total_tokens\":60000},
       {\"request_id\":\"req-int-2\",\"requested_at_ms\":$NOW_MS,\"provider_id\":\"kimi\",\"executed_model\":\"kimi-k2.5-preview\",\"latency_ms\":700,\"input_tokens\":20000,\"output_tokens\":4000,\"total_tokens\":24000}
     ]
   }")"

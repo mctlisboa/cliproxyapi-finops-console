@@ -23,6 +23,7 @@ import {
   Plus,
   TriangleExclamation,
 } from '@gravity-ui/icons';
+import type { BillingPeriodDTO } from '@cliproxy-finops/analytics-contracts';
 import { ConsoleChart, ConsoleTable, ProvenanceLabel, StateNotice } from '@cliproxy-finops/ui';
 import { formatCompactNumber, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import { generateLiveTickEvent } from '@cliproxy-finops/synthetic-data';
@@ -173,22 +174,31 @@ export const SubscriptionsScreen: React.FC = () => {
 
   const items = useMemo(() => {
     if (dataMode === 'live') {
-      return (liveSummary?.subscriptions ?? []).map((s) => ({
-        id: s.id,
-        name: s.name,
-        providerId: s.provider_id,
-        planName: s.plan_name,
-        billingMode: s.billing_mode,
-        actualMicros: s.prorated_fee_micros,
-        apiEquivMicros: s.api_equiv_micros,
-        savingsMicros: s.net_savings_micros,
-        breakEvenRatio: s.break_even_ratio,
-        requests: s.requests,
-        totalTokens: s.total_tokens,
-        underutilized: s.underutilized,
-        highestQuotaPct: null as number | null,
-        quotaProvenance: 'unknown' as 'provider_reported' | 'local_count' | 'estimated' | 'unknown',
-      }));
+      return (liveSummary?.subscriptions ?? []).map((s) => {
+        const topQuota = [...(s.quota_snapshots ?? [])].sort(
+          (a, b) => (b.utilization_pct ?? -1) - (a.utilization_pct ?? -1)
+        )[0];
+        return {
+          id: s.id,
+          name: s.name,
+          providerId: s.provider_id,
+          planName: s.plan_name,
+          billingMode: s.billing_mode,
+          actualMicros: s.prorated_fee_micros,
+          apiEquivMicros: s.api_equiv_micros,
+          savingsMicros: s.net_savings_micros,
+          breakEvenRatio: s.break_even_ratio,
+          requests: s.requests,
+          totalTokens: s.total_tokens,
+          underutilized: s.underutilized,
+          highestQuotaPct: topQuota?.utilization_pct ?? null,
+          quotaProvenance: (topQuota?.provenance ?? 'unknown') as
+            | 'provider_reported'
+            | 'local_count'
+            | 'estimated'
+            | 'unknown',
+        };
+      });
     }
     return syntheticSnapshot.subscriptions.map((s) => ({
       id: s.subscription.id,
@@ -414,12 +424,104 @@ export const SubscriptionsScreen: React.FC = () => {
 };
 
 export const SubscriptionDetailScreen: React.FC = () => {
-  const { dataMode, selectedSubscriptionId, liveSummary, syntheticSnapshot, setRoute, openHarness } = useConsole();
+  const {
+    dataMode,
+    selectedSubscriptionId,
+    liveSummary,
+    syntheticSnapshot,
+    analyticsClient,
+    refreshLive,
+    setRoute,
+    openHarness,
+  } = useConsole();
+
+  const liveSub =
+    dataMode === 'live'
+      ? liveSummary?.subscriptions.find((s) => s.id === selectedSubscriptionId) ??
+        liveSummary?.subscriptions[0] ??
+        null
+      : null;
+
+  const [billingPeriods, setBillingPeriods] = useState<BillingPeriodDTO[]>([]);
+  const [chargeDialogOpen, setChargeDialogOpen] = useState(false);
+  const [chargeMonth, setChargeMonth] = useState(() => {
+    const d = new Date();
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  });
+  const [chargeAmountUsd, setChargeAmountUsd] = useState('200.00');
+  const [chargeType, setChargeType] = useState<'base_fee' | 'overage' | 'credit'>('base_fee');
+  const [chargeNotes, setChargeNotes] = useState('');
+  const [chargeError, setChargeError] = useState<string | null>(null);
+  const [chargeNotice, setChargeNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (dataMode !== 'live' || !liveSub) {
+      setBillingPeriods([]);
+      return;
+    }
+    let cancelled = false;
+    analyticsClient
+      .listBillingPeriods(liveSub.id)
+      .then((res) => {
+        if (!cancelled) setBillingPeriods(res.billing_periods ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setBillingPeriods([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dataMode, liveSub, analyticsClient]);
+
+  const handleRecordConfirmedCharge = async () => {
+    if (!liveSub) return;
+    setChargeError(null);
+    const amt = Number(chargeAmountUsd);
+    const m = /^(\d{4})-(\d{2})$/.exec(chargeMonth.trim());
+    if (!m) {
+      setChargeError('Billing month must use YYYY-MM format (e.g. 2026-02).');
+      return;
+    }
+    if (!Number.isFinite(amt) || amt === 0) {
+      setChargeError('Amount must be a non-zero number.');
+      return;
+    }
+    const yr = Number(m[1]);
+    const mo = Number(m[2]) - 1;
+    const pStart = Date.UTC(yr, mo, 1);
+    const pEnd = Date.UTC(yr, mo + 1, 1);
+    const bpId = `bp-${liveSub.id}-${m[1]}-${m[2]}`;
+    try {
+      await analyticsClient.upsertBillingPeriod({
+        id: bpId,
+        subscription_id: liveSub.id,
+        period_start_ms: pStart,
+        period_end_ms: pEnd,
+        status: 'closed',
+        currency: liveSub.currency ?? 'USD',
+        base_fee_micros: Math.round(amt * 1_000_000),
+        overage_micros: 0,
+        confirmed_total_micros: null,
+      });
+      await analyticsClient.addSubscriptionCharge(bpId, {
+        charge_type: chargeType,
+        provenance: 'confirmed',
+        currency: liveSub.currency ?? 'USD',
+        amount_micros: Math.round(amt * 1_000_000),
+        charged_at_ms: pStart,
+        notes: chargeNotes.trim() || `Confirmed ${chargeType} for ${chargeMonth}`,
+      });
+      const updated = await analyticsClient.listBillingPeriods(liveSub.id);
+      setBillingPeriods(updated.billing_periods ?? []);
+      await refreshLive();
+      setChargeNotice(`Recorded confirmed ${chargeType} (${chargeAmountUsd} ${liveSub.currency ?? 'USD'}) for ${chargeMonth}.`);
+      setChargeDialogOpen(false);
+    } catch (err) {
+      setChargeError(err instanceof Error ? err.message : 'Failed to record confirmed charge');
+    }
+  };
 
   if (dataMode === 'live') {
-    const liveSub =
-      liveSummary?.subscriptions.find((s) => s.id === selectedSubscriptionId) ??
-      liveSummary?.subscriptions[0];
     if (!liveSub) {
       return (
         <StateNotice
@@ -438,20 +540,33 @@ export const SubscriptionDetailScreen: React.FC = () => {
       allocatedMicros: a.allocated_micros,
       apiEquivMicros: a.api_equiv_micros,
     }));
+    const liveQuotas = liveSub.quota_snapshots ?? [];
     return (
       <Flex direction="column" gap="spacing-3">
-        <Flex alignItems="center" gap="spacing-2">
-          <Button view="flat" size="m" onClick={() => setRoute('subscriptions')}>
-            <Icon data={ChevronLeft} size={16} />
-            Subscriptions
+        <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+          <Flex alignItems="center" gap="spacing-2">
+            <Button view="flat" size="m" onClick={() => setRoute('subscriptions')}>
+              <Icon data={ChevronLeft} size={16} />
+              Subscriptions
+            </Button>
+            <Text variant="header-2">{liveSub.name}</Text>
+            <Label theme={liveSub.underutilized ? 'warning' : 'success'} size="s">{liveSub.plan_name}</Label>
+          </Flex>
+          <Button view="outlined" size="m" onClick={() => setChargeDialogOpen(true)}>
+            <Icon data={Plus} size={14} />
+            Record Confirmed Charge
           </Button>
-          <Text variant="header-2">{liveSub.name}</Text>
-          <Label theme={liveSub.underutilized ? 'warning' : 'success'} size="s">{liveSub.plan_name}</Label>
         </Flex>
+
+        {chargeNotice && <Alert theme="success" title={chargeNotice} />}
+
         <div className="cpa-metric-strip">
           <div className="cpa-metric-cell">
             <Text variant="caption-2" color="secondary">ACTUAL EXPENDITURE</Text>
             <Text variant="header-2" className="cpa-num">{formatMicrosUsd(liveSub.prorated_fee_micros)}</Text>
+            <Text variant="caption-2" color="secondary">
+              Confirmed: {formatMicrosUsd(liveSub.confirmed_spend_micros ?? 0)} · Recurring: {formatMicrosUsd(liveSub.configured_recurring_micros ?? 0)}
+            </Text>
           </div>
           <div className="cpa-metric-cell">
             <Text variant="caption-2" color="secondary">API-EQUIVALENT VALUE</Text>
@@ -466,14 +581,41 @@ export const SubscriptionDetailScreen: React.FC = () => {
           <div className="cpa-metric-cell">
             <Text variant="caption-2" color="secondary">BREAK-EVEN</Text>
             <Text variant="header-2" className="cpa-num">{liveSub.break_even_ratio.toFixed(2)}x</Text>
+            <Text variant="caption-2" color="secondary">Alloc: {liveSub.allocation_method_used ?? 'api_equivalent'}</Text>
           </div>
         </div>
         <div className="cpa-grid-even">
           <div className="cpa-panel">
             <Text variant="subheader-2">Quota Windows &amp; Provenance</Text>
-            <Text variant="body-1" color="secondary">
-              No live provider-reported quota snapshots observed yet for this seat. Unknown quota limits are never fabricated from token totals.
-            </Text>
+            {liveQuotas.length === 0 ? (
+              <Text variant="body-1" color="secondary">
+                No live provider-reported quota snapshots observed yet for this seat. Unknown quota limits are never fabricated from token totals.
+              </Text>
+            ) : (
+              <Flex direction="column" gap="spacing-2">
+                {liveQuotas.map((qw, idx) => (
+                  <Flex key={`${qw.window_kind}-${qw.model_scope}-${idx}`} direction="column" gap="spacing-half">
+                    <Flex justifyContent="space-between" alignItems="center">
+                      <Text variant="body-1">
+                        {qw.window_kind} ({qw.unit_label || 'units'})
+                      </Text>
+                      <Flex alignItems="center" gap="spacing-1">
+                        <ProvenanceLabel provenance={qw.provenance} />
+                        <Text variant="caption-2" className="cpa-mono">
+                          {qw.utilization_pct == null ? 'Unknown' : `${Math.round(qw.utilization_pct)}%`}
+                        </Text>
+                      </Flex>
+                    </Flex>
+                    <div className="cpa-bar-track">
+                      <div
+                        className={(qw.utilization_pct ?? 0) >= 85 ? 'cpa-bar-fill-danger' : 'cpa-bar-fill-brand'}
+                        style={{ width: `${Math.min(100, qw.utilization_pct ?? 0)}%` }}
+                      />
+                    </div>
+                  </Flex>
+                ))}
+              </Flex>
+            )}
           </div>
           <div className="cpa-panel">
             <Text variant="subheader-2">Harness Cost Allocation Share</Text>
@@ -490,6 +632,64 @@ export const SubscriptionDetailScreen: React.FC = () => {
             />
           </div>
         </div>
+
+        <div className="cpa-panel">
+          <Text variant="subheader-2">Billing Period Ledger &amp; Confirmed Charges</Text>
+          <ConsoleTable
+            data={billingPeriods}
+            emptyMessage="No confirmed billing periods recorded yet (falling back to calendar-accurate configured recurring fees)."
+            columns={[
+              {
+                id: 'period',
+                name: 'Billing Period (UTC)',
+                cell: (r) => (
+                  <span className="cpa-mono">
+                    {new Date(r.period_start_ms).toISOString().slice(0, 10)} → {new Date(r.period_end_ms).toISOString().slice(0, 10)}
+                  </span>
+                ),
+              },
+              { id: 'status', name: 'Status', cell: (r) => <Label theme={r.status === 'closed' ? 'success' : 'info'} size="xs">{r.status}</Label> },
+              {
+                id: 'confirmed',
+                name: 'Confirmed Charges',
+                cell: (r) => (
+                  <span className="cpa-mono">
+                    {formatMicrosUsd(r.confirmed_total_micros ?? r.confirmed_charges_sum_micros ?? 0)}
+                  </span>
+                ),
+              },
+              { id: 'cur', name: 'Currency', accessorKey: 'currency' },
+            ]}
+          />
+        </div>
+
+        <Dialog open={chargeDialogOpen} onOpenChange={(open) => !open && setChargeDialogOpen(false)}>
+          <Dialog.Header caption={`Record Confirmed Billing Charge — ${liveSub.name}`} />
+          <Dialog.Body>
+            <Flex direction="column" gap="spacing-3" style={{ minWidth: 340 }}>
+              {chargeError && <Alert theme="danger" title={chargeError} />}
+              <TextInput label="Billing Month (UTC YYYY-MM)" value={chargeMonth} onUpdate={setChargeMonth} />
+              <Select
+                label="Charge Type"
+                value={[chargeType]}
+                onUpdate={(v) => setChargeType((v[0] ?? 'base_fee') as 'base_fee' | 'overage' | 'credit')}
+                options={[
+                  { value: 'base_fee', content: 'Base Subscription Invoice' },
+                  { value: 'overage', content: 'Confirmed Overage Charge' },
+                  { value: 'credit', content: 'Billing Credit (negative amount)' },
+                ]}
+              />
+              <TextInput label="Confirmed Amount (USD)" type="number" value={chargeAmountUsd} onUpdate={setChargeAmountUsd} />
+              <TextInput label="Invoice Notes" placeholder="e.g. Stripe INV-2026-02" value={chargeNotes} onUpdate={setChargeNotes} />
+            </Flex>
+          </Dialog.Body>
+          <Dialog.Footer
+            onClickButtonCancel={() => setChargeDialogOpen(false)}
+            onClickButtonApply={() => void handleRecordConfirmedCharge()}
+            textButtonCancel="Cancel"
+            textButtonApply="Record Confirmed Charge"
+          />
+        </Dialog>
       </Flex>
     );
   }

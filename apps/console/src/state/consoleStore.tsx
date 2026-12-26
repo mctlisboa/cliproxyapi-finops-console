@@ -6,9 +6,12 @@ import {
 import type {
   AnalyticsHealthResponse,
   ClientIdentityDTO,
+  FinancialReportingStatus,
   ManagementCapabilities,
   PricingScheduleDTO,
+  QuotaSnapshotDTO,
   SubscriptionDTO,
+  UpstreamAccountDTO,
 } from '@cliproxy-finops/analytics-contracts';
 import {
   ANCHOR_NOW_MS,
@@ -63,6 +66,13 @@ export interface ConnectionConfig {
 }
 
 export interface LiveSummaryPayload {
+  window?: {
+    start_ms: number;
+    end_ms: number;
+    allocation_method: string;
+    consumer_filtered: boolean;
+    truncated: boolean;
+  };
   overview: {
     total_requests: number;
     successful_requests: number;
@@ -75,6 +85,9 @@ export interface LiveSummaryPayload {
     cache_write_tokens: number;
     output_non_reason_tokens: number;
     reasoning_tokens: number;
+    confirmed_spend_micros?: number;
+    configured_recurring_micros?: number;
+    metered_payg_micros?: number;
     actual_spend_micros: number;
     api_equiv_micros: number;
     net_savings_micros: number;
@@ -82,11 +95,24 @@ export interface LiveSummaryPayload {
     p95_latency_ms: number;
     pricing_coverage_pct: number;
     attribution_coverage_pct: number;
+    collection_completeness_pct?: number;
+    financial_reporting_status?: FinancialReportingStatus;
+    mixed_currencies?: boolean;
   };
+  currency_totals?: Record<
+    string,
+    {
+      actual_spend_micros?: number;
+      confirmed_spend_micros?: number;
+      configured_recurring_micros?: number;
+      api_equiv_micros?: number;
+    }
+  >;
   reconciliation: {
     actual_spend_micros: number;
     allocated_micros: number;
     unallocated_micros: number;
+    filtered_allocated_micros?: number;
     residual_micros: number;
     reconciled: boolean;
   };
@@ -104,13 +130,27 @@ export interface LiveSummaryPayload {
     total_tokens: number;
     api_equiv_micros: number;
   }>;
+  providers?: Array<{
+    provider_id: string;
+    requests: number;
+    failed: number;
+    total_tokens: number;
+    api_equiv_micros: number;
+    p50_latency_ms: number;
+    p95_latency_ms: number;
+  }>;
   subscriptions: Array<{
     id: string;
     name: string;
     provider_id: string;
     plan_name: string;
     billing_mode: string;
+    currency?: string;
     cost_provenance: string;
+    allocation_method_used?: string;
+    confirmed_spend_micros?: number;
+    configured_recurring_micros?: number;
+    metered_payg_micros?: number;
     prorated_fee_micros: number;
     api_equiv_micros: number;
     net_savings_micros: number;
@@ -126,6 +166,7 @@ export interface LiveSummaryPayload {
       api_equiv_micros: number;
       share_pct: number;
     }>;
+    quota_snapshots?: QuotaSnapshotDTO[];
   }>;
   harnesses: Array<{
     harness_id: string;
@@ -218,11 +259,14 @@ export interface ConsoleContextValue {
   liveSummary: LiveSummaryPayload | null;
   liveRequests: Array<Record<string, unknown>>;
   liveSubscriptions: SubscriptionDTO[];
+  liveUpstreamAccounts: UpstreamAccountDTO[];
   livePricing: PricingScheduleDTO[];
   liveIdentities: ClientIdentityDTO[];
   liveSSEEvents: Array<Record<string, unknown>>;
   liveLoading: boolean;
   liveError: string | null;
+  liveStale: boolean;
+  liveLastUpdatedAt: number | null;
   refreshLive: () => Promise<void>;
 }
 
@@ -359,11 +403,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [liveSummary, setLiveSummary] = useState<LiveSummaryPayload | null>(null);
   const [liveRequests, setLiveRequests] = useState<Array<Record<string, unknown>>>([]);
   const [liveSubscriptions, setLiveSubscriptions] = useState<SubscriptionDTO[]>([]);
+  const [liveUpstreamAccounts, setLiveUpstreamAccounts] = useState<UpstreamAccountDTO[]>([]);
   const [livePricing, setLivePricing] = useState<PricingScheduleDTO[]>([]);
   const [liveIdentities, setLiveIdentities] = useState<ClientIdentityDTO[]>([]);
   const [liveSSEEvents, setLiveSSEEvents] = useState<Array<Record<string, unknown>>>([]);
   const [liveLoading, setLiveLoading] = useState(false);
   const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveStale, setLiveStale] = useState(false);
+  const [liveLastUpdatedAt, setLiveLastUpdatedAt] = useState<number | null>(null);
 
   const setConnection = useCallback((next: ConnectionConfig, rememberUrls = true) => {
     setConnectionState(next);
@@ -450,7 +497,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setLiveError(null);
     try {
       const { startMs, endMs } = dateRangeToMs(dateRange);
-      const [status, summary, reqs, subs, pricing, idents] = await Promise.all([
+      const [status, summary, reqs, subs, accts, pricing, idents] = await Promise.all([
         analyticsClient.getStatus(),
         analyticsClient.getSummary({
           startMs,
@@ -460,8 +507,16 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
           harnessId,
           allocationMethod,
         }),
-        analyticsClient.listRequests({ startMs, endMs, limit: 100 }),
+        analyticsClient.listRequests({
+          startMs,
+          endMs,
+          limit: 100,
+          providerId,
+          subscriptionId,
+          harnessId,
+        }),
         analyticsClient.listSubscriptions(),
+        analyticsClient.listUpstreamAccounts(),
         analyticsClient.listPricing(),
         analyticsClient.listClientIdentities(),
       ]);
@@ -469,10 +524,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setLiveSummary(summary as unknown as LiveSummaryPayload);
       setLiveRequests(reqs.events);
       setLiveSubscriptions(subs.subscriptions);
+      setLiveUpstreamAccounts(accts.accounts ?? []);
       setLivePricing(pricing.schedules);
       setLiveIdentities(idents.identities);
+      setLiveStale(false);
+      setLiveLastUpdatedAt(Date.now());
     } catch (err) {
       setLiveError(err instanceof Error ? err.message : 'Unable to reach Analytics Service');
+      setLiveStale(true);
     } finally {
       setLiveLoading(false);
     }
@@ -611,11 +670,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     liveSummary,
     liveRequests,
     liveSubscriptions,
+    liveUpstreamAccounts,
     livePricing,
     liveIdentities,
     liveSSEEvents,
     liveLoading,
     liveError,
+    liveStale,
+    liveLastUpdatedAt,
     refreshLive,
   };
 

@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Button,
+  Checkbox,
   Dialog,
   Flex,
   Icon,
@@ -13,11 +14,14 @@ import {
 } from '@gravity-ui/uikit';
 import {
   ArrowsRotateLeft,
+  ArrowDownToLine,
   Check,
   Database,
   HardDrive,
+  Link,
   Plus,
   ShieldCheck,
+  TriangleExclamation,
 } from '@gravity-ui/icons';
 import { ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
 import { formatMicrosUsd } from '@cliproxy-finops/pricing';
@@ -49,27 +53,83 @@ export const ProvidersScreen: React.FC = () => {
       .catch(() => setLiveConfig(null));
   }, [mgmtAdapter, mgmtCaps]);
 
-  const rows =
-    dataMode === 'live'
-      ? Array.from(
-          (liveSummary?.models ?? []).reduce((acc, m) => {
-            if (!acc.has(m.provider_id)) {
-              acc.set(m.provider_id, {
-                id: m.provider_id,
-                displayName: m.provider_id,
-                tokenSemantics:
-                  m.provider_id === 'claude'
-                    ? 'independent'
-                    : m.provider_id === 'gemini' || m.provider_id === 'antigravity'
-                    ? 'separate_reasoning'
-                    : 'subset',
-                billingModel: 'observed',
-              });
-            }
-            return acc;
-          }, new Map<string, { id: string; displayName: string; tokenSemantics: string; billingModel: string }>())
-        ).map(([, v]) => v)
-      : syntheticCatalog.providers;
+  const rows = useMemo(() => {
+    if (dataMode !== 'live') {
+      return syntheticCatalog.providers.map((p) => ({
+        id: p.id,
+        displayName: p.displayName,
+        tokenSemantics: String(p.tokenSemantics),
+        billingModel: String(p.billingModel),
+        source: 'synthetic',
+      }));
+    }
+    const acc = new Map<
+      string,
+      { id: string; displayName: string; tokenSemantics: string; billingModel: string; source: string }
+    >();
+    const inferSemantics = (pid: string) =>
+      pid === 'claude'
+        ? 'independent'
+        : pid === 'gemini' || pid === 'antigravity'
+        ? 'separate_reasoning'
+        : 'subset';
+
+    // P2 fix: Merge configured providers from live CLIProxyAPI config so unused providers never disappear
+    if (liveConfig) {
+      const configKeyMap: Array<[string, string]> = [
+        ['claude-api-key', 'claude'],
+        ['codex-api-key', 'codex'],
+        ['gemini-api-key', 'gemini'],
+        ['vertex-api-key', 'vertex'],
+        ['openai-compatibility', 'openai-compatible'],
+      ];
+      for (const [cfgKey, provId] of configKeyMap) {
+        const val = liveConfig[cfgKey];
+        if (Array.isArray(val) && val.length > 0) {
+          acc.set(provId, {
+            id: provId,
+            displayName: `${provId} (${val.length} configured)`,
+            tokenSemantics: inferSemantics(provId),
+            billingModel: 'configured',
+            source: 'proxy_config',
+          });
+        }
+      }
+    }
+    for (const p of liveSummary?.providers ?? []) {
+      const existing = acc.get(p.provider_id);
+      acc.set(p.provider_id, {
+        id: p.provider_id,
+        displayName: existing ? existing.displayName : p.provider_id,
+        tokenSemantics: inferSemantics(p.provider_id),
+        billingModel: existing ? 'configured + active' : 'observed',
+        source: existing ? 'both' : 'telemetry',
+      });
+    }
+    for (const m of liveSummary?.models ?? []) {
+      if (!acc.has(m.provider_id)) {
+        acc.set(m.provider_id, {
+          id: m.provider_id,
+          displayName: m.provider_id,
+          tokenSemantics: inferSemantics(m.provider_id),
+          billingModel: 'observed',
+          source: 'telemetry',
+        });
+      }
+    }
+    for (const s of liveSummary?.subscriptions ?? []) {
+      if (!acc.has(s.provider_id)) {
+        acc.set(s.provider_id, {
+          id: s.provider_id,
+          displayName: s.provider_id,
+          tokenSemantics: inferSemantics(s.provider_id),
+          billingModel: 'subscribed (idle)',
+          source: 'subscription',
+        });
+      }
+    }
+    return Array.from(acc.values());
+  }, [dataMode, liveConfig, liveSummary, syntheticCatalog.providers]);
 
   return (
     <Flex direction="column" gap="spacing-3">
@@ -120,7 +180,17 @@ export const ProvidersScreen: React.FC = () => {
 };
 
 export const CredentialsScreen: React.FC = () => {
-  const { dataMode, syntheticCatalog, liveIdentities, analyticsClient, mgmtAdapter, mgmtCaps, refreshLive } = useConsole();
+  const {
+    dataMode,
+    syntheticCatalog,
+    liveIdentities,
+    liveUpstreamAccounts,
+    liveSubscriptions,
+    analyticsClient,
+    mgmtAdapter,
+    mgmtCaps,
+    refreshLive,
+  } = useConsole();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [rawKey, setRawKey] = useState('');
   const [label, setLabel] = useState('');
@@ -128,9 +198,18 @@ export const CredentialsScreen: React.FC = () => {
   const [projectId, setProjectId] = useState('platform');
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [liveCreds, setLiveCreds] = useState<Array<{ label: string; providerId: string; authType: string; status: string }>>([]);
+  const [liveCreds, setLiveCreds] = useState<
+    Array<{ name: string; label: string; providerId: string; authType: string; disabled: boolean; status: string }>
+  >([]);
 
-  useEffect(() => {
+  // H1.2 Account-to-Subscription linking dialog state
+  const [linkModalAcct, setLinkModalAcct] = useState<{ id: string; label: string; providerId: string } | null>(null);
+  const [linkSubId, setLinkSubId] = useState('');
+  const [linkBackfill, setLinkBackfill] = useState(true);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [oauthUrl, setOauthUrl] = useState<string | null>(null);
+
+  const loadProxyCreds = useCallback(() => {
     if (dataMode !== 'live' || !mgmtCaps) {
       setLiveCreds([]);
       return;
@@ -140,16 +219,73 @@ export const CredentialsScreen: React.FC = () => {
       .then((res) => {
         const files = res.files ?? [];
         setLiveCreds(
-          files.map((f) => ({
-            label: String(f.label ?? f.name ?? f.id ?? 'credential'),
-            providerId: String(f.provider ?? f.type ?? 'unknown'),
-            authType: String(f.auth_type ?? 'oauth'),
-            status: f.disabled ? 'disabled' : 'active',
-          }))
+          files.map((f) => {
+            const name = String(f.name ?? f.id ?? '');
+            const disabled = Boolean(f.disabled);
+            return {
+              name,
+              label: String(f.label ?? f.name ?? f.id ?? 'credential'),
+              providerId: String(f.provider ?? f.type ?? 'unknown'),
+              authType: String(f.auth_type ?? 'oauth'),
+              disabled,
+              status: disabled ? 'disabled' : 'active',
+            };
+          })
         );
       })
       .catch(() => setLiveCreds([]));
   }, [dataMode, mgmtAdapter, mgmtCaps]);
+
+  useEffect(() => {
+    loadProxyCreds();
+  }, [loadProxyCreds]);
+
+  const handleToggleCred = async (name: string, currentlyDisabled: boolean) => {
+    try {
+      await mgmtAdapter.patchCredentialStatus(name, !currentlyDisabled);
+      setNotice(`Credential "${name}" ${currentlyDisabled ? 'enabled' : 'disabled'} via Management API.`);
+      loadProxyCreds();
+    } catch (e) {
+      setNotice(`Failed to update credential "${name}": ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const handleStartOAuth = async (provider: string) => {
+    try {
+      const res = await mgmtAdapter.startOAuth(provider);
+      if (res.url) {
+        setOauthUrl(res.url);
+        setNotice(`OAuth onboarding URL generated for ${provider}. Open the link below to authenticate.`);
+      } else {
+        setNotice(`OAuth initiated for ${provider} (state: ${res.state ?? 'pending'}).`);
+      }
+    } catch (e) {
+      setNotice(`OAuth request failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const handleSaveAccountLink = async () => {
+    if (!linkModalAcct || !linkSubId) {
+      setLinkError('Please select a target subscription.');
+      return;
+    }
+    setLinkError(null);
+    try {
+      const res = await analyticsClient.linkAccountSubscription(linkModalAcct.id, {
+        subscription_id: linkSubId,
+        effective_from_ms: Date.now(),
+        backfill_unlinked: linkBackfill,
+      });
+      await refreshLive();
+      setNotice(
+        `Linked account "${linkModalAcct.label}" to subscription "${linkSubId}"` +
+          (res.backfilled_events > 0 ? ` (backfilled ${res.backfilled_events} previously unlinked events).` : '.')
+      );
+      setLinkModalAcct(null);
+    } catch (err) {
+      setLinkError(err instanceof Error ? err.message : 'Failed to link account to subscription');
+    }
+  };
 
   const identities =
     dataMode === 'live'
@@ -172,7 +308,22 @@ export const CredentialsScreen: React.FC = () => {
           status: i.status,
         }));
 
-  const accountRows = dataMode === 'live' ? liveCreds : syntheticCatalog.accounts;
+  const accountRows: Array<{
+    name?: string;
+    label: string;
+    providerId: string;
+    authType: string;
+    disabled?: boolean;
+    status: string;
+  }> =
+    dataMode === 'live'
+      ? liveCreds
+      : syntheticCatalog.accounts.map((a) => ({
+          label: a.label,
+          providerId: a.providerId,
+          authType: String(a.authType),
+          status: String(a.status),
+        }));
 
   const handleBindClientKey = async () => {
     setErrorMsg(null);
@@ -225,6 +376,69 @@ export const CredentialsScreen: React.FC = () => {
       </Flex>
 
       {notice && <Alert theme="success" title={notice} />}
+      {oauthUrl && (
+        <Alert
+          theme="info"
+          title="OAuth Onboarding Ready"
+          message={oauthUrl}
+          actions={
+            <Alert.Action onClick={() => window.open(oauthUrl, '_blank', 'noopener,noreferrer')}>
+              Open OAuth Flow
+            </Alert.Action>
+          }
+        />
+      )}
+
+      {dataMode === 'live' && (
+        <div className="cpa-panel">
+          <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+            <Flex direction="column" gap="spacing-half">
+              <Text variant="subheader-2">Upstream Accounts → Subscription Assignment (Multi-Seat Attribution)</Text>
+              <Text variant="caption-2" color="secondary">
+                Assign each observed upstream account (AuthID / AuthIndex) to its exact subscription. Unlinked accounts stay explicitly unattributed.
+              </Text>
+            </Flex>
+          </Flex>
+          <ConsoleTable
+            data={liveUpstreamAccounts}
+            emptyMessage="No upstream accounts observed yet. Ingest telemetry events with AuthID/AuthIndex to register accounts automatically."
+            columns={[
+              { id: 'label', name: 'Account Label', accessorKey: 'account_label' },
+              { id: 'prov', name: 'Provider', accessorKey: 'provider_id' },
+              { id: 'auth', name: 'Auth ID', cell: (r) => <span className="cpa-mono">{r.auth_id || r.auth_index || r.id}</span> },
+              {
+                id: 'sub',
+                name: 'Assigned Subscription',
+                cell: (r) =>
+                  r.active_subscription_id ? (
+                    <Label theme="success" size="xs">{r.active_subscription_id}</Label>
+                  ) : (
+                    <Label theme="warning" size="xs">Unassigned</Label>
+                  ),
+              },
+              {
+                id: 'action',
+                name: 'Assignment',
+                cell: (r) => (
+                  <Button
+                    view="outlined"
+                    size="xs"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setLinkModalAcct({ id: r.id, label: r.account_label, providerId: r.provider_id });
+                      setLinkSubId(r.active_subscription_id || liveSubscriptions[0]?.id || '');
+                      setLinkError(null);
+                    }}
+                  >
+                    <Icon data={Link} size={12} />
+                    {r.active_subscription_id ? 'Reassign' : 'Link Subscription'}
+                  </Button>
+                ),
+              },
+            ]}
+          />
+        </div>
+      )}
 
       <div className="cpa-panel">
         <Text variant="subheader-2">Client Key HMAC Attribution Registry</Text>
@@ -242,7 +456,19 @@ export const CredentialsScreen: React.FC = () => {
       </div>
 
       <div className="cpa-panel">
-        <Text variant="subheader-2">Upstream OAuth &amp; API Accounts</Text>
+        <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+          <Text variant="subheader-2">Upstream OAuth &amp; API Credential Files (CLIProxyAPI)</Text>
+          {dataMode === 'live' && mgmtCaps && (
+            <Flex gap="spacing-1">
+              <Button view="outlined" size="xs" onClick={() => void handleStartOAuth('anthropic')}>
+                + Claude OAuth
+              </Button>
+              <Button view="outlined" size="xs" onClick={() => void handleStartOAuth('codex')}>
+                + Codex OAuth
+              </Button>
+            </Flex>
+          )}
+        </Flex>
         <ConsoleTable
           data={accountRows}
           emptyMessage={
@@ -263,9 +489,62 @@ export const CredentialsScreen: React.FC = () => {
                 </Label>
               ),
             },
+            ...(dataMode === 'live' && mgmtCaps
+              ? [
+                  {
+                    id: 'toggle',
+                    name: 'Control',
+                    cell: (r: { name?: string; disabled?: boolean; label: string }) =>
+                      r.name ? (
+                        <Button
+                          view="outlined"
+                          size="xs"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleToggleCred(r.name!, Boolean(r.disabled));
+                          }}
+                        >
+                          {r.disabled ? 'Enable' : 'Disable'}
+                        </Button>
+                      ) : null,
+                  },
+                ]
+              : []),
           ]}
         />
       </div>
+
+      <Dialog open={Boolean(linkModalAcct)} onOpenChange={(open) => !open && setLinkModalAcct(null)}>
+        <Dialog.Header caption={`Assign Account to Subscription — ${linkModalAcct?.label ?? ''}`} />
+        <Dialog.Body>
+          <Flex direction="column" gap="spacing-3" style={{ minWidth: 360 }}>
+            {linkError && <Alert theme="danger" title={linkError} />}
+            <Alert
+              theme="info"
+              title="Time-Windowed Attribution"
+              message="Prior subscription assignments are closed at the effective timestamp so historical billing periods remain unchanged."
+            />
+            <Select
+              label="Target Subscription"
+              value={linkSubId ? [linkSubId] : []}
+              onUpdate={(v) => setLinkSubId(v[0] ?? '')}
+              options={liveSubscriptions.map((s) => ({
+                value: s.id,
+                content: `${s.name} (${s.provider_id} · ${s.plan_name})`,
+              }))}
+            />
+            <Checkbox checked={linkBackfill} onUpdate={setLinkBackfill}>
+              Backfill previously unlinked events for this account
+            </Checkbox>
+          </Flex>
+        </Dialog.Body>
+        <Dialog.Footer
+          onClickButtonCancel={() => setLinkModalAcct(null)}
+          onClickButtonApply={() => void handleSaveAccountLink()}
+          textButtonCancel="Cancel"
+          textButtonApply="Save Assignment"
+        />
+      </Dialog>
 
       <Dialog open={dialogOpen} onOpenChange={(open) => !open && setDialogOpen(false)}>
         <Dialog.Header caption="Bind Client API Key via Server-Side HMAC" />
@@ -363,10 +642,23 @@ export const PluginsScreen: React.FC = () => {
 
       <div className="cpa-metric-strip">
         <div className="cpa-metric-cell">
-          <Text variant="caption-2" color="secondary">PLUGIN STATUS</Text>
-          <Label theme="success" size="s" icon={<Icon data={ShieldCheck} size={14} />}>
-            {String(pluginHealth?.status ?? liveHealth?.collectors?.[0]?.status ?? (dataMode === 'live' ? 'disconnected' : 'healthy'))}
+          <Text variant="caption-2" color="secondary">FINANCIAL REPORTING STATUS</Text>
+          <Label
+            theme={
+              String(pluginHealth?.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? 'complete') === 'incomplete'
+                ? 'danger'
+                : String(pluginHealth?.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? 'complete') === 'degraded'
+                ? 'warning'
+                : 'success'
+            }
+            size="s"
+            icon={<Icon data={ShieldCheck} size={14} />}
+          >
+            {String(pluginHealth?.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? (dataMode === 'live' ? 'degraded' : 'complete')).toUpperCase()}
           </Label>
+          <Text variant="caption-2" color="secondary">
+            Completeness: {Number(pluginHealth?.completeness_pct ?? liveHealth?.collection_completeness_pct ?? 100).toFixed(4)}%
+          </Text>
         </div>
         <div className="cpa-metric-cell">
           <Text variant="caption-2" color="secondary">RING BUFFER DEPTH</Text>
@@ -384,6 +676,9 @@ export const PluginsScreen: React.FC = () => {
           <Text variant="caption-2" color="secondary">EVENTS DROPPED</Text>
           <Text variant="header-2" className="cpa-num">
             {String(pluginHealth?.events_dropped ?? liveHealth?.collectors?.[0]?.events_dropped ?? 0)}
+          </Text>
+          <Text variant="caption-2" color="secondary">
+            Accepted: {String(pluginHealth?.events_accepted ?? liveHealth?.collectors?.[0]?.events_accepted ?? 0)}
           </Text>
         </div>
       </div>
@@ -572,30 +867,149 @@ export const PricingConfigScreen: React.FC = () => {
   );
 };
 
+function computeLineDiff(before: string, after: string): Array<{ kind: 'same' | 'add' | 'del'; line: string }> {
+  const a = before.split('\n');
+  const b = after.split('\n');
+  const max = Math.max(a.length, b.length);
+  const out: Array<{ kind: 'same' | 'add' | 'del'; line: string }> = [];
+  for (let i = 0; i < max; i++) {
+    const la = a[i];
+    const lb = b[i];
+    if (la === lb && la !== undefined) {
+      out.push({ kind: 'same', line: la });
+    } else {
+      if (la !== undefined) out.push({ kind: 'del', line: la });
+      if (lb !== undefined) out.push({ kind: 'add', line: lb });
+    }
+  }
+  return out;
+}
+
+function validateBasicYaml(yaml: string): string | null {
+  const trimmed = yaml.trim();
+  if (!trimmed) return 'Configuration YAML cannot be empty.';
+  const lines = trimmed.split('\n');
+  let hasKeyValue = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i]!;
+    if (/^\t+/.test(l)) {
+      return `Line ${i + 1}: YAML indentation cannot contain tab characters.`;
+    }
+    if (/^[a-zA-Z0-9_-]+\s*:/.test(l.trim())) {
+      hasKeyValue = true;
+    }
+  }
+  if (!hasKeyValue) return 'YAML does not appear to contain any top-level configuration keys.';
+  return null;
+}
+
 export const ConfigEditorScreen: React.FC = () => {
   const { mgmtAdapter, mgmtCaps } = useConsole();
-  const [yamlText, setYamlText] = useState(
-    '# Connect to a live CLIProxyAPI instance in Sign In / Settings to load /v8/management/config.yaml\nport: 8317\nremote-management:\n  allow-remote: false\n  panel-github-repository: "https://github.com/mctlisboa/cliproxyapi-finops-console"\n'
-  );
-  const [notice, setNotice] = useState<string | null>(null);
+  const [yamlText, setYamlText] = useState('');
+  const [originalYaml, setOriginalYaml] = useState('');
+  const [lastBackupYaml, setLastBackupYaml] = useState('');
+  const [loaded, setLoaded] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [validationErr, setValidationErr] = useState<string | null>(null);
+  const [conflictErr, setConflictErr] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ theme: 'info' | 'success' | 'danger' | 'warning'; text: string } | null>(null);
 
-  const loadYAML = async () => {
+  const loadYAML = useCallback(async () => {
+    setLoading(true);
+    setConflictErr(null);
+    setValidationErr(null);
     try {
       const text = await mgmtAdapter.getConfigYaml();
       setYamlText(text);
-      setNotice('Loaded live config.yaml from CLIProxyAPI.');
+      setOriginalYaml(text);
+      setLoaded(true);
+      setNotice({ theme: 'info', text: 'Loaded live config.yaml from CLIProxyAPI.' });
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : 'Unable to fetch config.yaml');
+      setLoaded(false);
+      setNotice({
+        theme: 'danger',
+        text: `Unable to load live config.yaml (saving remains locked): ${e instanceof Error ? e.message : String(e)}`,
+      });
+    } finally {
+      setLoading(false);
+    }
+  }, [mgmtAdapter]);
+
+  // H1.1 (P0): Always auto-load real config.yaml on mount; never pre-fill an example that could overwrite prod!
+  useEffect(() => {
+    if (!mgmtCaps) {
+      setLoaded(false);
+      setYamlText('');
+      setOriginalYaml('');
+      return;
+    }
+    void loadYAML();
+  }, [mgmtCaps, loadYAML]);
+
+  const isDirty = loaded && yamlText !== originalYaml;
+  const diffLines = useMemo(() => computeLineDiff(originalYaml, yamlText), [originalYaml, yamlText]);
+  const changedDiffLines = useMemo(() => diffLines.filter((d) => d.kind !== 'same'), [diffLines]);
+
+  const handleRequestSave = () => {
+    setConflictErr(null);
+    const err = validateBasicYaml(yamlText);
+    if (err) {
+      setValidationErr(err);
+      return;
+    }
+    setValidationErr(null);
+    setConfirmOpen(true);
+  };
+
+  const handleConfirmSave = async () => {
+    setSaving(true);
+    setConflictErr(null);
+    try {
+      // H1.1 Concurrent modification detection: re-fetch live config before overwriting!
+      const currentLive = await mgmtAdapter.getConfigYaml();
+      if (currentLive !== originalYaml) {
+        setConflictErr(
+          'Concurrent modification detected: config.yaml on the proxy changed since you loaded it. Save aborted to prevent data loss — reload and re-apply your edits.'
+        );
+        setSaving(false);
+        return;
+      }
+      setLastBackupYaml(originalYaml);
+      await mgmtAdapter.putConfigYaml(yamlText);
+      setOriginalYaml(yamlText);
+      setConfirmOpen(false);
+      setNotice({
+        theme: 'success',
+        text: 'Saved config.yaml cleanly via Management API. Pre-save backup retained in memory for 1-click rollback.',
+      });
+    } catch (e) {
+      setConflictErr(e instanceof Error ? e.message : 'Unable to save config.yaml');
+    } finally {
+      setSaving(false);
     }
   };
 
-  const saveYAML = async () => {
-    try {
-      await mgmtAdapter.putConfigYaml(yamlText);
-      setNotice('Updated config.yaml via Management API.');
-    } catch (e) {
-      setNotice(e instanceof Error ? e.message : 'Unable to save config.yaml');
-    }
+  const handleDownloadBackup = () => {
+    const content = originalYaml || yamlText;
+    if (!content) return;
+    const blob = new Blob([content], { type: 'text/yaml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `cliproxyapi-config-backup-${new Date().toISOString().replace(/[:.]/g, '-')}.yaml`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleRestoreBackup = () => {
+    if (!lastBackupYaml) return;
+    setYamlText(lastBackupYaml);
+    setNotice({
+      theme: 'warning',
+      text: 'Restored pre-save backup into editor. Review Diff & Save to push rollback to CLIProxyAPI.',
+    });
   };
 
   return (
@@ -604,31 +1018,89 @@ export const ConfigEditorScreen: React.FC = () => {
         <Flex direction="column" gap="spacing-half">
           <Text variant="header-2">CLIProxyAPI Configuration Editor</Text>
           <Text variant="body-1" color="secondary">
-            Direct /v8/management/config.yaml editor (full parity with upstream Management Center)
+            Safe /v8/management/config.yaml editor · Auto-loaded · Diff preview · Concurrent-write protection · Local backup
           </Text>
         </Flex>
-        <Flex gap="spacing-2">
-          <Button view="outlined" size="m" onClick={() => void loadYAML()}>
+        <Flex gap="spacing-2" wrap="wrap">
+          <Button view="outlined" size="m" disabled={!mgmtCaps || loading} onClick={() => void loadYAML()}>
             <Icon data={ArrowsRotateLeft} size={14} />
-            Reload from Proxy
+            {loading ? 'Loading...' : 'Reload Live YAML'}
           </Button>
-          <Button view="action" size="m" disabled={!mgmtCaps} onClick={() => void saveYAML()}>
+          <Button view="outlined" size="m" disabled={!loaded} onClick={handleDownloadBackup}>
+            <Icon data={ArrowDownToLine} size={14} />
+            Download Backup
+          </Button>
+          {lastBackupYaml && (
+            <Button view="outlined" size="m" onClick={handleRestoreBackup}>
+              Restore Pre-Save Backup
+            </Button>
+          )}
+          <Button view="action" size="m" disabled={!mgmtCaps || !loaded || !isDirty} onClick={handleRequestSave}>
             <Icon data={Check} size={14} />
-            Save YAML
+            Review Diff &amp; Save
           </Button>
         </Flex>
       </Flex>
 
-      {notice && <Alert theme="info" title={notice} />}
+      {!mgmtCaps && (
+        <Alert
+          theme="warning"
+          title="CLIProxyAPI Management API Not Connected"
+          message="Sign in with a valid CLIProxyAPI Management Key in Settings to load and safely edit config.yaml. Saving is disabled until the live configuration loads successfully."
+        />
+      )}
+
+      {notice && <Alert theme={notice.theme} title={notice.text} />}
+      {validationErr && <Alert theme="danger" title="YAML Validation Error" message={validationErr} />}
 
       <div className="cpa-panel">
         <textarea
           className="cpa-code-editor"
           value={yamlText}
+          disabled={!loaded}
+          placeholder={
+            mgmtCaps
+              ? 'Loading live config.yaml from CLIProxyAPI...'
+              : 'Connect CLIProxyAPI Management API to load live config.yaml (read-only until loaded).'
+          }
           onChange={(e) => setYamlText(e.target.value)}
           spellCheck={false}
         />
       </div>
+
+      <Dialog open={confirmOpen} onOpenChange={(open) => !open && setConfirmOpen(false)}>
+        <Dialog.Header caption="Confirm CLIProxyAPI Configuration Changes" />
+        <Dialog.Body>
+          <Flex direction="column" gap="spacing-2" style={{ minWidth: 480, maxWidth: 680 }}>
+            {conflictErr && (
+              <Alert
+                theme="danger"
+                title="Write Aborted — Concurrent Modification"
+                message={conflictErr}
+                icon={<Icon data={TriangleExclamation} size={16} />}
+              />
+            )}
+            <Text variant="body-1">
+              Review the exact {changedDiffLines.length} changed line(s) below before writing to <span className="cpa-mono">config.yaml</span>:
+            </Text>
+            <pre
+              className="cpa-code-editor"
+              style={{ maxHeight: 280, minHeight: 120, overflow: 'auto', margin: 0, fontSize: 12 }}
+            >
+              {changedDiffLines
+                .slice(0, 120)
+                .map((d) => `${d.kind === 'add' ? '+' : '-'} ${d.line}`)
+                .join('\n')}
+            </pre>
+          </Flex>
+        </Dialog.Body>
+        <Dialog.Footer
+          onClickButtonCancel={() => setConfirmOpen(false)}
+          onClickButtonApply={() => void handleConfirmSave()}
+          textButtonCancel="Cancel"
+          textButtonApply={saving ? 'Verifying & Saving...' : 'Confirm & Save YAML'}
+        />
+      </Dialog>
     </Flex>
   );
 };

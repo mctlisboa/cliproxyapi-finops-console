@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Alert,
   Button,
   Flex,
   Icon,
@@ -74,6 +75,10 @@ const ConsoleShell: React.FC = () => {
     setAllocationMethod,
     syntheticCatalog,
     liveSummary,
+    liveStale,
+    liveError,
+    liveLastUpdatedAt,
+    refreshLive,
   } = useConsole();
 
   const [compact, setCompact] = useState(false);
@@ -192,7 +197,13 @@ const ConsoleShell: React.FC = () => {
                   options={[
                     { value: 'all', content: 'All Providers' },
                     ...(dataMode === 'live' && liveSummary
-                      ? Array.from(new Set(liveSummary.models.map((m) => m.provider_id))).map((pid) => ({
+                      ? Array.from(
+                          new Set([
+                            ...(liveSummary.providers ?? []).map((p) => p.provider_id),
+                            ...liveSummary.models.map((m) => m.provider_id),
+                            ...liveSummary.subscriptions.map((s) => s.provider_id),
+                          ])
+                        ).map((pid) => ({
                           value: pid,
                           content: pid,
                         }))
@@ -241,7 +252,19 @@ const ConsoleShell: React.FC = () => {
               </Flex>
             </header>
 
-            <main className="cpa-content">{renderScreen(route)}</main>
+            <main className="cpa-content">
+              {dataMode === 'live' && liveStale && liveSummary && (
+                <div style={{ marginBottom: 12 }}>
+                  <Alert
+                    theme="warning"
+                    title="Stale Telemetry Warning — Latest Refresh Failed"
+                    message={`Showing last successful snapshot from ${liveLastUpdatedAt ? new Date(liveLastUpdatedAt).toLocaleTimeString() : 'earlier'}. Error: ${liveError ?? 'Analytics service unreachable'}.`}
+                    actions={<Alert.Action onClick={() => void refreshLive()}>Retry Refresh</Alert.Action>}
+                  />
+                </div>
+              )}
+              {renderScreen(route)}
+            </main>
           </div>
         )}
       />

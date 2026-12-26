@@ -133,34 +133,44 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 
-	var applied string
-	err = s.SQL.QueryRowContext(ctx, s.Rebind(`SELECT version FROM schema_migrations WHERE version = ?`), "0001_init").Scan(&applied)
-	if err == nil {
-		return nil
+	migrations := []struct {
+		version string
+		file    string
+	}{
+		{"0001_init", "migrations/0001_init.sql"},
+		{"0002_rollups_and_ledger", "migrations/0002_rollups_and_ledger.sql"},
 	}
 
-	raw, err := migrationFS.ReadFile("migrations/0001_init.sql")
-	if err != nil {
-		return err
+	for _, m := range migrations {
+		var applied string
+		if qErr := s.SQL.QueryRowContext(ctx, s.Rebind(`SELECT version FROM schema_migrations WHERE version = ?`), m.version).Scan(&applied); qErr == nil {
+			continue
+		}
+		raw, rErr := migrationFS.ReadFile(m.file)
+		if rErr != nil {
+			return rErr
+		}
+		ddl := string(raw)
+		if s.Driver == "postgres" {
+			ddl = strings.ReplaceAll(ddl, "INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+		}
+		tx, txErr := s.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		if _, eErr := tx.ExecContext(ctx, ddl); eErr != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("exec %s: %w", m.file, eErr)
+		}
+		if _, iErr := tx.ExecContext(ctx, s.Rebind(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`), m.version, time.Now().UnixMilli()); iErr != nil {
+			_ = tx.Rollback()
+			return iErr
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			return cErr
+		}
 	}
-	ddl := string(raw)
-	if s.Driver == "postgres" {
-		ddl = strings.ReplaceAll(ddl, "INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
-	}
-
-	tx, err := s.SQL.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, ddl); err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("exec 0001_init.sql: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, s.Rebind(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`), "0001_init", time.Now().UnixMilli()); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) seedBaseline(ctx context.Context) error {

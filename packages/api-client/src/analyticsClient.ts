@@ -1,8 +1,12 @@
 import type {
   AnalyticsHealthResponse,
+  BillingPeriodDTO,
   ClientIdentityDTO,
   PricingScheduleDTO,
+  QuotaSnapshotDTO,
+  SubscriptionChargeDTO,
   SubscriptionDTO,
+  UpstreamAccountDTO,
 } from '@cliproxy-finops/analytics-contracts';
 
 export interface AnalyticsClientOptions {
@@ -84,6 +88,62 @@ export class AnalyticsClient {
     return this.req('PUT', `/api/v1/subscriptions/${encodeURIComponent(sub.id)}`, sub);
   }
 
+  public listBillingPeriods(subscriptionId: string): Promise<{ billing_periods: BillingPeriodDTO[] }> {
+    return this.req('GET', `/api/v1/subscriptions/${encodeURIComponent(subscriptionId)}/billing-periods`);
+  }
+
+  public upsertBillingPeriod(bp: BillingPeriodDTO): Promise<BillingPeriodDTO> {
+    return this.req('PUT', `/api/v1/billing-periods/${encodeURIComponent(bp.id)}`, bp);
+  }
+
+  public addSubscriptionCharge(
+    billingPeriodId: string,
+    charge: Omit<SubscriptionChargeDTO, 'billing_period_id'>
+  ): Promise<SubscriptionChargeDTO> {
+    return this.req(
+      'POST',
+      `/api/v1/billing-periods/${encodeURIComponent(billingPeriodId)}/charges`,
+      charge
+    );
+  }
+
+  public listUpstreamAccounts(): Promise<{ accounts: UpstreamAccountDTO[] }> {
+    return this.req('GET', '/api/v1/upstream-accounts');
+  }
+
+  public upsertUpstreamAccount(account: UpstreamAccountDTO): Promise<UpstreamAccountDTO> {
+    return this.req('PUT', `/api/v1/upstream-accounts/${encodeURIComponent(account.id)}`, account);
+  }
+
+  public linkAccountSubscription(
+    accountId: string,
+    payload: {
+      subscription_id: string;
+      effective_from_ms?: number;
+      backfill_unlinked?: boolean;
+    }
+  ): Promise<{
+    link_id: string;
+    upstream_account_id: string;
+    subscription_id: string;
+    effective_from_ms: number;
+    backfilled_events: number;
+  }> {
+    return this.req(
+      'POST',
+      `/api/v1/upstream-accounts/${encodeURIComponent(accountId)}/subscription-link`,
+      payload
+    );
+  }
+
+  public listQuotas(): Promise<{ quotas: QuotaSnapshotDTO[] }> {
+    return this.req('GET', '/api/v1/quotas');
+  }
+
+  public recordQuotaSnapshot(snapshot: QuotaSnapshotDTO): Promise<{ ok: boolean }> {
+    return this.req('POST', '/api/v1/quotas', snapshot);
+  }
+
   public listPricing(): Promise<{ schedules: PricingScheduleDTO[] }> {
     return this.req('GET', '/api/v1/pricing');
   }
@@ -119,6 +179,10 @@ export class AnalyticsClient {
     offset?: number;
     query?: string;
     status?: string;
+    providerId?: string;
+    subscriptionId?: string;
+    harnessId?: string;
+    projectId?: string;
   }): Promise<{ total: number; events: Array<Record<string, unknown>> }> {
     const qs = new URLSearchParams({
       start_ms: String(params.startMs),
@@ -128,6 +192,11 @@ export class AnalyticsClient {
     });
     if (params.query) qs.set('q', params.query);
     if (params.status && params.status !== 'all') qs.set('status', params.status);
+    if (params.providerId && params.providerId !== 'all') qs.set('provider_id', params.providerId);
+    if (params.subscriptionId && params.subscriptionId !== 'all')
+      qs.set('subscription_id', params.subscriptionId);
+    if (params.harnessId && params.harnessId !== 'all') qs.set('harness_id', params.harnessId);
+    if (params.projectId && params.projectId !== 'all') qs.set('project_id', params.projectId);
     return this.req('GET', `/api/v1/requests?${qs.toString()}`);
   }
 

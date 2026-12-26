@@ -13,7 +13,7 @@ services:
       - FINOPS_PROXY_INSTANCE_ID=${PROXY_INSTANCE_ID:-proxy-primary}
       - FINOPS_SPOOL_DIR=/var/spool/finops-usage-observer
     volumes:
-      - ./config.yaml:/CLIProxyAPI/config.yaml:ro
+      - ./config.yaml:/CLIProxyAPI/config.yaml:rw
       - ./plugin-out:/CLIProxyAPI/plugins:ro
       - cliproxy_auths:/root/.cli-proxy-api
       - plugin_spool:/var/spool/finops-usage-observer

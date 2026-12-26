@@ -349,14 +349,24 @@ export const ModelComparisonScreen: React.FC = () => {
 };
 
 export const RequestExplorerScreen: React.FC = () => {
-  const { dataMode, dateRange, analyticsClient, liveRequests, syntheticSnapshot, globalSearch } = useConsole();
+  const {
+    dataMode,
+    dateRange,
+    providerId,
+    subscriptionId,
+    harnessId,
+    analyticsClient,
+    liveRequests,
+    syntheticSnapshot,
+    globalSearch,
+  } = useConsole();
   const [query, setQuery] = useState(globalSearch);
   const [statusFilter, setStatusFilter] = useState('all');
   const [selected, setSelected] = useState<Record<string, unknown> | null>(null);
   const [serverRows, setServerRows] = useState<Array<Record<string, unknown>> | null>(null);
   const [serverTotal, setServerTotal] = useState<number>(0);
 
-  // Server-side filtered query in Live Mode
+  // Server-side filtered query in Live Mode inheriting all global dashboard filters
   useEffect(() => {
     if (dataMode !== 'live') {
       setServerRows(null);
@@ -372,6 +382,9 @@ export const RequestExplorerScreen: React.FC = () => {
         offset: 0,
         query: query.trim() || undefined,
         status: statusFilter,
+        providerId,
+        subscriptionId,
+        harnessId,
       })
       .then((res) => {
         if (!cancelled) {
@@ -385,7 +398,7 @@ export const RequestExplorerScreen: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [dataMode, dateRange, analyticsClient, query, statusFilter]);
+  }, [dataMode, dateRange, providerId, subscriptionId, harnessId, analyticsClient, query, statusFilter]);
 
   const normalizedRows = useMemo(() => {
     if (dataMode === 'live') {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -133,6 +134,57 @@ func TestRPCRegisterAndManagementHealth(t *testing.T) {
 	healthRaw, ok := handleRPC("management.handle", []byte(`{"Method":"GET","Path":"finops-usage-observer/health"}`))
 	if !ok || !containsBytes(healthRaw, []byte(`"StatusCode":200`)) {
 		t.Fatalf("management.handle failed: %s", string(healthRaw))
+	}
+	var healthEnv struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			StatusCode int    `json:"StatusCode"`
+			Body       string `json:"Body"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(healthRaw, &healthEnv); err != nil {
+		t.Fatalf("unmarshal health rpc: %v", err)
+	}
+	bodyBytes, err := base64.StdEncoding.DecodeString(healthEnv.Result.Body)
+	if err != nil {
+		t.Fatalf("decode base64 health body: %v", err)
+	}
+	if containsBytes(bodyBytes, []byte("lossless_guarantee")) {
+		t.Fatalf("health payload must not claim lossless_guarantee: %s", string(bodyBytes))
+	}
+	if !containsBytes(bodyBytes, []byte("completeness_pct")) || !containsBytes(bodyBytes, []byte("financial_reporting_status")) {
+		t.Fatalf("health payload missing measurable completeness fields: %s", string(bodyBytes))
+	}
+}
+
+func TestCollectionCompletenessReportsIncompleteOnDrops(t *testing.T) {
+	cfg := PluginConfig{
+		AnalyticsEndpoint: "",
+		HMACSalt:          "salt-drop-test",
+		ProxyInstanceID:   "proxy-drop",
+		SpoolDir:          t.TempDir(),
+		BufferSize:        64,
+		BatchSize:         10,
+		FlushInterval:     time.Hour,
+	}
+	c := NewCollector(cfg)
+	// Fill bounded channel completely without starting consumer so additional events drop cleanly
+	for i := 0; i < 80; i++ {
+		c.Enqueue(UpstreamUsageRecord{
+			RequestID: "drop-req",
+			Provider:  "claude",
+			Model:     "claude-sonnet-4-6",
+		})
+	}
+	snap := c.HealthSnapshot()
+	if snap["events_received"].(int64) != 80 || snap["events_accepted"].(int64) != 64 || snap["events_dropped"].(int64) != 16 {
+		t.Fatalf("unexpected drop counters: %+v", snap)
+	}
+	if snap["completeness_pct"].(float64) != 80.0 {
+		t.Fatalf("expected 80.0%% completeness, got %v", snap["completeness_pct"])
+	}
+	if snap["financial_reporting_status"] != "incomplete" {
+		t.Fatalf("expected financial_reporting_status=incomplete, got %v", snap["financial_reporting_status"])
 	}
 }
 

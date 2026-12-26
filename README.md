@@ -10,14 +10,14 @@ An independent, production-grade **Operations Console, Observability Platform, a
 
 - **Operations + AI FinOps Dual-Lens Console (`apps/console`):** Built with `@gravity-ui/uikit`, `@gravity-ui/navigation`, `@gravity-ui/table`, `@gravity-ui/charts`, and `@gravity-ui/icons` (Dark & Light themes, desktop & mobile responsive).
   - Gravity UI Sign-In screen with live `/v8`→`/v0` capability detection, Home Mode awareness, `sessionStorage`-only secret handling, and one-click 92-day Synthetic Preview.
-  - Full management parity: Providers, Credentials/OAuth, Client Key HMAC Attribution, Native Plugins, Versioned Pricing Catalogue, Raw YAML Config Editor, and Logs & Diagnostics.
-  - Ships both as a standalone SPA (`dist/`) and as a **2.0 MiB self-contained `management.html`** drop-in compatible with CLIProxyAPI's `panel-github-repository` updater (< 50 MiB limit).
+  - Management workflows: Live `/v8`→`/v0` Config YAML editor (with auto-load, diff preview, concurrent-write guard, and backup download), Credential listing & Enable/Disable, OAuth URL launcher, Upstream Account → Subscription assignment, Client Key HMAC Attribution, Native Plugin health, Versioned Pricing Catalogue, and Logs & Diagnostics. Dedicated visual provider/routing/budget builders are tracked in the [Feature Parity Matrix](docs/compatibility/02-feature-parity-matrix.md).
+  - Ships both as a standalone SPA (`dist/`) and as a **self-contained `management.html`** drop-in compatible with CLIProxyAPI's `panel-github-repository` updater (< 50 MiB limit).
 - **Non-Blocking Native C-ABI Usage Observer Plugin (`plugins/usage-observer`):**
   - Zero imports of `CLIProxyAPI` packages; compiles to a standalone `c-shared` library (`finops-usage-observer.so`).
-  - Panic-recovered CGo FFI boundaries, bounded `16,384`-slot non-blocking ring buffer, HMAC-SHA256 client key hashing, allowlisted safe headers only, failure body stripping, and bounded NDJSON local disk spooling with automatic replay on analytics recovery.
+  - Panic-recovered CGo FFI boundaries, bounded `16,384`-slot non-blocking ring buffer, HMAC-SHA256 client key hashing, allowlisted safe headers only, failure body stripping, bounded NDJSON local disk spooling with automatic replay on recovery, and measurable collection health (`completeness_pct`, `financial_reporting_status`).
 - **Independent Go Analytics Service (`services/analytics`):**
-  - Pure-Go SQLite WAL (single-instance default, `CGO_ENABLED=0`) or PostgreSQL 15+ (`pgx/v5`) with forward-only embedded migrations and online SQLite `VACUUM INTO` backups.
-  - Exact integer micro-USD financial engine (`1 USD = 1,000,000 micros`, `math/big` overflow-safe math), canonical v2 provider token normalization (`independent` / `separate_reasoning` / `subset`), unpriced-never-zero semantics, and exact 0-micro Hamilton allocation reconciliation.
+  - Pure-Go SQLite WAL (single-instance default, `CGO_ENABLED=0`) or PostgreSQL 15+ (`pgx/v5`) with forward-only embedded migrations, incremental hourly rollups + logarithmic latency histograms (tested at 1,000,000+ events with zero truncation), and online SQLite `VACUUM INTO` backups.
+  - Exact integer micro-USD financial engine (`1 USD = 1,000,000 micros`, `math/big` overflow-safe math), calendar-accurate Billing Period Ledger (`billing_periods` & confirmed `subscription_charges`), time-windowed multi-seat upstream account attribution (`upstream_accounts` + `account_subscription_links`), allocation-before-filtering Hamilton chargebacks (0-micro residual), canonical v2 provider token normalization, and unpriced-never-zero semantics.
   - Authenticated REST API (`/api/v1/*`), short-lived single-use SSE tickets (`/api/v1/stream/live`), and optional Component D single-consumer Queue Collector (HTTP + Redis RESP).
 
 ---
