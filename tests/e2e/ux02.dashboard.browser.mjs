@@ -567,8 +567,8 @@ async function run() {
     // 3. Costs view + Subscription x Harness Matrix (Allocated / Tokens / API-Equiv + Currency Isolation + Cell Drawer)
     console.log('[UX-02 3/8] Verifying Costs view, Subscription x Harness Matrix, metric toggles & interactive cell drawer...');
     await cdp.eval(`document.querySelector('input[type="radio"][value="finops"]').click()`);
-    await cdp.waitForText('PERIOD EXPENDITURE');
-    await cdp.waitForText('Subscription × Harness Cost & Usage Matrix');
+    await cdp.waitForText('PERIOD COST');
+    await cdp.waitForText('Cost by subscription and harness');
     await cdp.waitForText('Total (USD)');
     await cdp.waitForText('Total (EUR)');
     await cdp.waitForText('Total (AOA)');
@@ -582,10 +582,10 @@ async function run() {
     await cdp.clickText('Dark');
     await sleep(180);
 
-    // Switch Matrix metric: Tokens -> API-Equiv -> Allocated Cost
+    // Switch Matrix metric: Tokens -> Estimated API -> Allocated Cost
     await cdp.clickText('Tokens', '.cpa-panel label');
     await cdp.waitForText('Total Tokens');
-    await cdp.clickText('API-Equiv', '.cpa-panel label');
+    await cdp.clickText('Estimated API', '.cpa-panel label');
     await cdp.waitForText('$420.00');
     await cdp.clickText('Allocated Cost', '.cpa-panel label');
     await cdp.waitForText('$120.00');

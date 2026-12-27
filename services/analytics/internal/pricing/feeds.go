@@ -30,6 +30,7 @@ type StagedQuote struct {
 	CacheWrite5mMicrosPer1M int64
 	CacheWrite1hMicrosPer1M int64
 	ReasoningMicrosPer1M   *int64
+	CacheReadSupported     bool
 	CacheWrite5mSupported  bool
 	CacheWrite1hSupported  bool
 	ReasoningRateMode      string // "explicit" | "inherit_output" | "included_in_output"
@@ -53,11 +54,11 @@ func computeQuoteDigest(q StagedQuote) string {
 		reas = strconv.FormatInt(*q.ReasoningMicrosPer1M, 10)
 	}
 	unsup := strings.Join(q.UnsupportedDimensions, ",")
-	payload := fmt.Sprintf("%s|%s|%s|%s|%s|%d|%s|%d|%d|%d|%d|%d|%s|%t|%t|%s|%s|%s",
+	payload := fmt.Sprintf("%s|%s|%s|%s|%s|%d|%s|%d|%d|%d|%d|%d|%s|%t|%t|%t|%s|%s|%s",
 		q.LocalProviderID, q.LocalModelID, q.PricingSource, q.SourceProviderID, q.SourceModelID,
 		q.ContextTierMinTokens, q.Currency, q.InputMicrosPer1M, q.OutputMicrosPer1M,
 		q.CacheReadMicrosPer1M, q.CacheWrite5mMicrosPer1M, q.CacheWrite1hMicrosPer1M,
-		reas, q.CacheWrite5mSupported, q.CacheWrite1hSupported, q.ReasoningRateMode, q.Status, unsup)
+		reas, q.CacheReadSupported, q.CacheWrite5mSupported, q.CacheWrite1hSupported, q.ReasoningRateMode, q.Status, unsup)
 	sum := sha256.Sum256([]byte(payload))
 	return hex.EncodeToString(sum[:16])
 }
@@ -215,8 +216,10 @@ func ParseModelsDev(body []byte, discoveredLocalPairs map[string]string) (*Parse
 				if cw5Supported {
 					cw5Val = cwR.MicrosPer1M
 				}
+				// F05: Distinguish explicit free cache_read ("0") from unavailable/missing cache_read!
+				crSupported := crR.Kind == RatePresent || crR.Kind == RateFree
 				crVal := int64(0)
-				if crR.Kind == RatePresent || crR.Kind == RateFree {
+				if crSupported {
 					crVal = crR.MicrosPer1M
 				}
 
@@ -242,6 +245,7 @@ func ParseModelsDev(body []byte, discoveredLocalPairs map[string]string) (*Parse
 					CacheWrite5mMicrosPer1M: cw5Val,
 					CacheWrite1hMicrosPer1M: 0,
 					ReasoningMicrosPer1M:    reasPtr,
+					CacheReadSupported:      crSupported,
 					CacheWrite5mSupported:   cw5Supported,
 					CacheWrite1hSupported:   cw1Supported,
 					ReasoningRateMode:       reasMode,
@@ -388,8 +392,10 @@ func ParseOpenRouter(body []byte, discoveredUnpriced map[string]struct{}) (*Pars
 		cw1R := ParseDecimalToMicrosPer1M(rawTokenToString(item.Pricing["input_cache_write_1h"]), 12)
 		reasR := ParseDecimalToMicrosPer1M(rawTokenToString(item.Pricing["internal_reasoning"]), 12)
 
+		// F05: Distinguish explicit free input_cache_read ("0") from absent/unavailable!
+		crSupported := crR.Kind == RatePresent || crR.Kind == RateFree
 		crVal := int64(0)
-		if crR.Kind == RatePresent || crR.Kind == RateFree {
+		if crSupported {
 			crVal = crR.MicrosPer1M
 		}
 		cw5Supported := cw5R.Kind == RatePresent || cw5R.Kind == RateFree
@@ -429,6 +435,7 @@ func ParseOpenRouter(body []byte, discoveredUnpriced map[string]struct{}) (*Pars
 				CacheWrite5mMicrosPer1M: cw5Val,
 				CacheWrite1hMicrosPer1M: cw1Val,
 				ReasoningMicrosPer1M:    reasPtr,
+				CacheReadSupported:      crSupported,
 				CacheWrite5mSupported:   cw5Supported,
 				CacheWrite1hSupported:   cw1Supported,
 				ReasoningRateMode:       reasMode,

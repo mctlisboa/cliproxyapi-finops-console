@@ -1015,7 +1015,7 @@ export const PricingConfigScreen: React.FC = () => {
   };
 
   const handleConfirmReprice = async () => {
-    if (isDemo) return;
+    if (isDemo || !repricePreview) return;
     setRepriceExecuting(true);
     setErrorMsg(null);
     try {
@@ -1024,6 +1024,7 @@ export const PricingConfigScreen: React.FC = () => {
         model_id: repriceModel.trim() || undefined,
         allow_current_estimate: repriceAllowEst,
         reason: repriceReason.trim() || 'Operator confirmed repricing',
+        preview_digest: repricePreview.preview_digest,
       });
       await refreshLive();
       setNotice(
@@ -1059,7 +1060,8 @@ export const PricingConfigScreen: React.FC = () => {
       return;
     }
     const effectiveFromMs = Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]));
-    const id = `prc-custom-${provider.trim().toLowerCase()}-${model.trim().replace(/[^a-z0-9]+/gi, '-')}`;
+    const versionSuffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const id = `prc-custom-${provider.trim().toLowerCase()}-${model.trim().replace(/[^a-z0-9]+/gi, '-')}-${versionSuffix}`;
     const inM = Math.round(inVal * 1_000_000);
     const outM = Math.round(outVal * 1_000_000);
     const crM = Math.round(crVal * 1_000_000);
@@ -1079,6 +1081,7 @@ export const PricingConfigScreen: React.FC = () => {
           cache_read_micros_per_1m: crM,
           cache_write_5m_micros_per_1m: cw5M,
           cache_write_1h_micros_per_1m: cw1M,
+          cache_read_supported: true,
           cache_write_5m_supported: true,
           cache_write_1h_supported: cw1M > 0,
           reasoning_micros_per_1m: null,
@@ -1469,10 +1472,32 @@ export const PricingConfigScreen: React.FC = () => {
             <Text variant="caption-2" color="secondary">
               Repricing is resumable, auditable, and strictly skips closed billing periods and confirmed invoices. Expired post-retention hourly rollups are preserved.
             </Text>
-            <TextInput label="Filter Provider (optional)" placeholder="Leave blank for all providers" value={repriceProvider} onUpdate={setRepriceProvider} />
-            <TextInput label="Filter Model (optional)" placeholder="Leave blank for all models" value={repriceModel} onUpdate={setRepriceModel} />
+            <TextInput
+              label="Filter Provider (optional)"
+              placeholder="Leave blank for all providers"
+              value={repriceProvider}
+              onUpdate={(v) => {
+                setRepriceProvider(v);
+                setRepricePreview(null);
+              }}
+            />
+            <TextInput
+              label="Filter Model (optional)"
+              placeholder="Leave blank for all models"
+              value={repriceModel}
+              onUpdate={(v) => {
+                setRepriceModel(v);
+                setRepricePreview(null);
+              }}
+            />
             <TextInput label="Audit Reason" value={repriceReason} onUpdate={setRepriceReason} />
-            <Checkbox checked={repriceAllowEst} onUpdate={setRepriceAllowEst}>
+            <Checkbox
+              checked={repriceAllowEst}
+              onUpdate={(v) => {
+                setRepriceAllowEst(v);
+                setRepricePreview(null);
+              }}
+            >
               Estimate older unpriced events using current active quote (labelled as historical estimate)
             </Checkbox>
             <Button view="outlined" size="m" loading={repriceLoading} onClick={() => void handlePreviewReprice()}>

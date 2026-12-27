@@ -86,11 +86,12 @@ type PricingSchedule struct {
 	ObservedAt             *int64
 	ValidatedAt            *int64
 	IsLegacyBaseline       bool
+	CacheReadSupported     bool
 	CacheWrite5mSupported  bool
 	CacheWrite1hSupported  bool
 	ReasoningRateMode      string // "explicit" | "inherit_output" | "included_in_output"
 	UnsupportedDimensions  []string
-	Status                 string // "active" | "superseded" | "quarantined" | "unsupported"
+	Status                 string // "active" | "superseded" | "retired" | "quarantined" | "unsupported"
 	Notes                  string
 }
 
@@ -261,6 +262,22 @@ func PriceEvent(b CanonicalTokenBreakdown, schedule *PricingSchedule, failed boo
 	ver := schedule.Version
 	if ver <= 0 {
 		ver = 1
+	}
+
+	// F05: Never silently price cached input as free ($0) when the schedule lacks a verified cache_read tariff!
+	// Explicit free cache_read ("0") sets CacheReadSupported=true; absent/unavailable sets CacheReadSupported=false.
+	if b.CacheReadTokens > 0 && !schedule.CacheReadSupported && schedule.CacheReadMicrosPer1M == 0 {
+		return PricingResult{
+			Status:            PricingStatusPartialUnsupported,
+			Micros:            nil,
+			ScheduleID:        &sid,
+			ScheduleVersion:   &ver,
+			PricingSource:     schedule.PricingSource,
+			MatchReason:       schedule.MatchReason,
+			ValidatedAt:       schedule.ValidatedAt,
+			Currency:          cur,
+			UnsupportedReason: "missing_cache_read_rate",
+		}
 	}
 
 	// Never silently price 1h cache writes with 0 or 5m rate when the schedule lacks a verified 1h tariff!

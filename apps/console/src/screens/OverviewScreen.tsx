@@ -81,6 +81,7 @@ export const OverviewScreen: React.FC = () => {
   } = useConsole();
 
   const [attentionExpanded, setAttentionExpanded] = useState(false);
+  const [reconDetailsOpen, setReconDetailsOpen] = useState(false);
 
   const hasManagement = accessMode === 'full' || accessMode === 'management_only' || accessMode === 'demo';
 
@@ -97,6 +98,8 @@ export const OverviewScreen: React.FC = () => {
         ov.collection_history_complete !== undefined
           ? ov.collection_history_complete
           : (ov.financial_reporting_status ?? liveHealth?.financial_reporting_status) === 'complete';
+      const collectionHistoryStatus =
+        ov.collection_history_status ?? (collectionHistoryComplete ? 'complete' : ov.financial_reporting_status ?? 'unknown');
       const finStatus = ov.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? 'unknown';
       const unpricedReqs = ov.unpriced_requests ?? 0;
       const pricedReqs = ov.priced_requests ?? Math.max(0, ov.total_requests - unpricedReqs);
@@ -144,6 +147,7 @@ export const OverviewScreen: React.FC = () => {
             ? ov.collection_completeness_pct
             : liveHealth?.collection_completeness_pct ?? null,
         collectionHistoryComplete,
+        collectionHistoryStatus,
         historicalDroppedEvents: ov.historical_dropped_events ?? 0,
         latestCollectorStatus: ov.latest_collector_status ?? finStatus,
         financialReportingStatus: finStatus,
@@ -209,6 +213,7 @@ export const OverviewScreen: React.FC = () => {
       attributionCoveragePct: ov.attributionCoveragePct,
       completenessPct: 100 as number | null,
       collectionHistoryComplete: true,
+      collectionHistoryStatus: 'complete' as const,
       historicalDroppedEvents: 0,
       latestCollectorStatus: 'complete' as const,
       financialReportingStatus: 'complete' as const,
@@ -550,7 +555,7 @@ export const OverviewScreen: React.FC = () => {
       });
     }
 
-    if (metrics.financialReportingStatus === 'incomplete' || !metrics.collectionHistoryComplete) {
+    if (metrics.financialReportingStatus === 'incomplete' || metrics.collectionHistoryStatus === 'incomplete') {
       items.push({
         id: 'telemetry-incomplete',
         theme: 'danger',
@@ -563,20 +568,26 @@ export const OverviewScreen: React.FC = () => {
         onAction: hasManagement ? () => setRoute('plugins') : undefined,
       });
     } else if (
+      metrics.collectionHistoryStatus === 'unknown' ||
       metrics.financialReportingStatus === 'unknown' ||
       metrics.financialReportingStatus === 'stale' ||
       metrics.financialReportingStatus === 'migrating'
     ) {
+      const effectiveStatus =
+        metrics.collectionHistoryStatus === 'unknown' ? 'unknown' : metrics.financialReportingStatus;
       items.push({
-        id: `telemetry-${metrics.financialReportingStatus}`,
+        id: `telemetry-${effectiveStatus}`,
         theme: 'warning',
-        title: `Collection Telemetry Status: ${metrics.financialReportingStatus.toUpperCase()}`,
+        title:
+          effectiveStatus === 'unknown'
+            ? 'Collection History Unknown for This Period'
+            : `Collection Telemetry Status: ${effectiveStatus.toUpperCase()}`,
         message:
-          metrics.financialReportingStatus === 'migrating'
+          effectiveStatus === 'migrating'
             ? 'Historical hourly rollup backfill is in progress. Totals will reconcile once migration completes.'
-            : metrics.financialReportingStatus === 'stale'
+            : effectiveStatus === 'stale'
             ? 'No collector heartbeat received in the last 2 minutes. Verify the Usage Observer plugin or queue collector is running.'
-            : 'No telemetry collector heartbeat has been recorded yet. Completeness cannot be verified until a collector connects.',
+            : 'No collector heartbeats were recorded during this reporting window. Historical completeness cannot be verified for this period.',
         actionLabel: hasManagement ? 'Inspect Collector Health' : undefined,
         onAction: hasManagement ? () => setRoute('plugins') : undefined,
       });
@@ -732,12 +743,16 @@ export const OverviewScreen: React.FC = () => {
       }
       return `Non-zero residual: ${metrics.residualMicros ?? 'unknown'} micro-units`;
     }
+    return 'All amounts reconciled';
+  })();
+
+  const reconciliationTechnicalDetail = (() => {
     if (metrics.mixedCurrencies && metrics.reconByCurrency.length > 0) {
-      return `Per-currency verified (${metrics.reconByCurrency.map((e) => `${e.currency}: ${e.fleet.residual_micros}μ`).join(' · ')})`;
+      return `Hamilton per period · ${metrics.reconByCurrency.map((e) => `${e.currency}: fleet ${e.fleet.residual_micros}μ / scoped ${e.scoped.residual_micros}μ`).join(' · ')}`;
     }
     const fleetRes = metrics.residualMicros ?? 0;
     const scopedRes = metrics.scopedResidualMicros ?? 0;
-    return `Fleet ${fleetRes}μ · Scoped ${scopedRes}μ · Hamilton per period`;
+    return `Hamilton per period · Fleet ${fleetRes}μ · Scoped ${scopedRes}μ`;
   })();
 
   const renderNeedsAttention = () => {
@@ -814,15 +829,16 @@ export const OverviewScreen: React.FC = () => {
           {overviewLens === 'finops' && (
             <Select
               size="s"
+              label="Allocation method"
               value={[allocationMethod]}
               onUpdate={(v) =>
                 setAllocationMethod((v[0] ?? 'subscription_default') as AllocationMethod | 'subscription_default')
               }
               options={[
-                { value: 'subscription_default', content: 'Alloc: Subscription default' },
-                { value: 'api_equivalent', content: 'Alloc: API-Equivalent' },
-                { value: 'tokens', content: 'Alloc: Tokens' },
-                { value: 'requests', content: 'Alloc: Requests' },
+                { value: 'subscription_default', content: 'Subscription default' },
+                { value: 'api_equivalent', content: 'Estimated API cost' },
+                { value: 'tokens', content: 'Tokens' },
+                { value: 'requests', content: 'Requests' },
               ]}
             />
           )}
@@ -1080,7 +1096,7 @@ export const OverviewScreen: React.FC = () => {
           {/* 1. Key Financial Figures (2x2 on phone so visible above the fold!) */}
           <div className="cpa-hero-ledger" data-testid="costs-kpi-ledger">
             <div className="cpa-hero-cell">
-              <Text variant="caption-2" color="secondary">PERIOD EXPENDITURE</Text>
+              <Text variant="caption-2" color="secondary">PERIOD COST</Text>
               {metrics.mixedCurrencies ? (
                 <Flex direction="column" gap="spacing-half">
                   <Text variant="header-2" className="cpa-num">Per-Currency</Text>
@@ -1109,7 +1125,7 @@ export const OverviewScreen: React.FC = () => {
             </div>
 
             <div className="cpa-hero-cell">
-              <Text variant="caption-2" color="secondary">API-EQUIVALENT VALUE</Text>
+              <Text variant="caption-2" color="secondary">ESTIMATED API COST</Text>
               {metrics.mixedCurrencies ? (
                 <Flex direction="column" gap="spacing-half">
                   <Text variant="header-2" className="cpa-num">Per-Currency</Text>
@@ -1137,11 +1153,11 @@ export const OverviewScreen: React.FC = () => {
             </div>
 
             <div className="cpa-hero-cell">
-              <Text variant="caption-2" color="secondary">ESTIMATED SAVINGS &amp; BREAK-EVEN</Text>
+              <Text variant="caption-2" color="secondary">ESTIMATED DIFFERENCE</Text>
               {metrics.mixedCurrencies ? (
                 <>
                   <Text variant="header-2" className="cpa-num">Separated (FX)</Text>
-                  <Text variant="caption-2" color="secondary">Filter to one currency for savings &amp; ROI</Text>
+                  <Text variant="caption-2" color="secondary">Filter to one currency to compare</Text>
                 </>
               ) : !metrics.comparisonTrustworthy ? (
                 <>
@@ -1149,28 +1165,50 @@ export const OverviewScreen: React.FC = () => {
                   <Text variant="caption-2" color="secondary">
                     {metrics.unpricedRequests > 0
                       ? 'Unpriced requests excluded'
+                      : metrics.collectionHistoryStatus === 'unknown'
+                      ? 'Collection history unknown for period'
                       : !metrics.collectionHistoryComplete
                       ? 'Collection history incomplete'
                       : 'Stale or incomplete telemetry'}
                   </Text>
                 </>
-              ) : (
-                <>
-                  <Text
-                    variant="header-1"
-                    className="cpa-num"
-                    color={(metrics.netSavingsMicros ?? 0) >= 0 ? 'positive' : 'danger'}
-                  >
-                    {(metrics.netSavingsMicros ?? 0) >= 0 ? '+' : ''}
-                    {formatMicrosCurrency(metrics.netSavingsMicros, metrics.currency)}
-                  </Text>
-                  <Text variant="caption-2" color="secondary">
-                    {(metrics.actualSpendMicros ?? 0) > 0 && metrics.apiEquivMicros != null
-                      ? `${(metrics.apiEquivMicros / (metrics.actualSpendMicros ?? 1)).toFixed(2)}x break-even`
-                      : 'Undefined at $0 cost'}
-                  </Text>
-                </>
-              )}
+              ) : (() => {
+                const net = metrics.netSavingsMicros ?? 0;
+                const actual = metrics.actualSpendMicros ?? 0;
+                const apiVal = metrics.apiEquivMicros ?? 0;
+                const ratio = actual > 0 ? apiVal / actual : null;
+                const ratioCopy =
+                  ratio == null
+                    ? 'Undefined at $0 cost'
+                    : ratio > 0 && ratio < 0.01
+                    ? 'Less than 1% of subscription cost'
+                    : ratio === 0
+                    ? '0% of subscription cost'
+                    : `${ratio.toFixed(2)}x break-even`;
+                if (net < 0) {
+                  return (
+                    <>
+                      <Text variant="header-2" className="cpa-num" color="danger">
+                        {formatMicrosCurrency(Math.abs(net), metrics.currency)} above API pricing
+                      </Text>
+                      <Text variant="caption-2" color="secondary">
+                        Subscription cost {formatMicrosCurrency(actual, metrics.currency)} · Estimated API cost {formatMicrosCurrency(apiVal, metrics.currency)}
+                        {ratio != null && ratio < 0.01 ? ' · Less than 1% of subscription cost' : ''}
+                      </Text>
+                    </>
+                  );
+                }
+                return (
+                  <>
+                    <Text variant="header-1" className="cpa-num" color="positive">
+                      +{formatMicrosCurrency(net, metrics.currency)}
+                    </Text>
+                    <Text variant="caption-2" color="secondary">
+                      {ratioCopy}
+                    </Text>
+                  </>
+                );
+              })()}
             </div>
 
             <div className="cpa-hero-cell" data-testid="reconciliation-card">
@@ -1186,9 +1224,24 @@ export const OverviewScreen: React.FC = () => {
                   {metrics.allocationStatus.toUpperCase()}
                 </Label>
               </Flex>
-              <Text variant="caption-2" color={metrics.reconciled ? 'secondary' : 'danger'}>
-                {reconciliationSubtitle}
-              </Text>
+              <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+                <Text variant="caption-2" color={metrics.reconciled ? 'secondary' : 'danger'}>
+                  {reconciliationSubtitle}
+                </Text>
+                <Button
+                  view="flat-secondary"
+                  size="xs"
+                  onClick={() => setReconDetailsOpen((v) => !v)}
+                  aria-expanded={reconDetailsOpen}
+                >
+                  {reconDetailsOpen ? 'Hide details' : 'Calculation details'}
+                </Button>
+              </Flex>
+              {reconDetailsOpen && (
+                <Text variant="caption-2" color="secondary" className="cpa-mono">
+                  {reconciliationTechnicalDetail}
+                </Text>
+              )}
             </div>
           </div>
 
@@ -1303,7 +1356,7 @@ export const OverviewScreen: React.FC = () => {
                         size="xs"
                         icon={r.underutilized ? <Icon data={TriangleExclamation} size={12} /> : undefined}
                       >
-                        {r.breakEvenRatio.toFixed(2)}x
+                        {r.breakEvenRatio > 0 && r.breakEvenRatio < 0.01 ? '<1%' : `${r.breakEvenRatio.toFixed(2)}x`}
                       </Label>
                     ),
                 },

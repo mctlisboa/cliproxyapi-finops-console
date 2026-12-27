@@ -304,6 +304,7 @@ export interface PricingScheduleDTO {
   observed_at_ms?: number | null;
   validated_at_ms?: number | null;
   is_legacy_baseline?: boolean;
+  cache_read_supported?: boolean;
   cache_write_5m_supported?: boolean;
   cache_write_1h_supported?: boolean;
   reasoning_rate_mode?: string;
@@ -383,6 +384,7 @@ export interface RepriceRequestDTO {
   end_ms?: number | null;
   allow_current_estimate?: boolean;
   reason?: string;
+  preview_digest?: string;
 }
 
 export interface RepricePreviewResponse {
@@ -395,6 +397,7 @@ export interface RepricePreviewResponse {
   affected_subscriptions: string[];
   affected_harnesses: string[];
   uses_current_estimate: boolean;
+  preview_digest?: string;
 }
 
 export interface RepriceJobDTO {
@@ -412,6 +415,9 @@ export interface RepriceJobDTO {
   excluded_closed_events: number;
   old_totals: Record<string, number>;
   new_totals: Record<string, number>;
+  preview_digest?: string;
+  min_affected_bucket?: number | null;
+  rollups_rebuilt_at_ms?: number | null;
   created_at_ms: number;
   completed_at_ms: number | null;
   last_error: string;

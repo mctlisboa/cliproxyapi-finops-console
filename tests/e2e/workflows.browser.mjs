@@ -586,7 +586,7 @@ async function run() {
 
     console.log('[E2E 8/8] Analytics Service Outage -> Stale Telemetry Warning -> Recovery...');
     await cdp.clickText('Overview');
-    await cdp.waitForText('PERIOD EXPENDITURE');
+    await cdp.waitForText('PERIOD COST');
     const exited = new Promise((resolve) => anaProc.once('exit', resolve));
     anaProc.kill('SIGKILL');
     await exited;

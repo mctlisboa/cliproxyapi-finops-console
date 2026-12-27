@@ -441,7 +441,7 @@ async function main() {
     // 2. Switch to Costs at 1280x720 -> verify Matrix first rows visible ABOVE THE FOLD without dismissing alerts!
     await cdp.waitForText('Costs');
     await cdp.clickText('Costs');
-    await cdp.waitForText('Subscription × Harness Cost & Usage Matrix');
+    await cdp.waitForText('Cost by subscription and harness');
     await cdp.waitForText('Claude Max 1');
     await sleep(300);
 
@@ -463,11 +463,15 @@ async function main() {
     );
     await cdp.screenshot('01-costs-1280x720-dark.png');
 
-    // Verify zero hardcoded "0 (All FX)" or "0-micro residual" text!
+    // Verify zero hardcoded "0 (All FX)" or "0-micro residual" text, and F09 simplified wording!
     const costsBody = await cdp.eval('document.body.innerText');
     assert.ok(!costsBody.includes('0 (All FX)'), 'Must NOT contain hardcoded "0 (All FX)"');
     assert.ok(!costsBody.includes('0-micro residual'), 'Must NOT contain hardcoded "0-micro residual"');
     assert.ok(costsBody.includes('EXACT'), 'Expected real EXACT reconciliation badge');
+    assert.ok(costsBody.includes('All amounts reconciled'), 'Expected F09 "All amounts reconciled" copy');
+    assert.ok(costsBody.includes('PERIOD COST'), 'Expected F09 "PERIOD COST" label');
+    assert.ok(costsBody.includes('ESTIMATED API COST'), 'Expected F09 "ESTIMATED API COST" label');
+    assert.ok(costsBody.includes('ESTIMATED DIFFERENCE'), 'Expected F09 "ESTIMATED DIFFERENCE" label');
 
     // 3. Switch to 1440x900 Light theme screenshot
     await cdp.setViewport(1440, 900);
@@ -512,7 +516,7 @@ async function main() {
 
     // 6. Mobile 390x844 & 375x667: NO permanent icon rail, 2x2 KPI grid ABOVE THE FOLD, hamburger nav drawer!
     await cdp.clickText('Overview');
-    await cdp.waitForText('Subscription × Harness Cost & Usage Matrix');
+    await cdp.waitForText('Cost by subscription and harness');
     await cdp.setViewport(390, 844);
     await sleep(350);
 

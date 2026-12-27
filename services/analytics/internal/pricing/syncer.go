@@ -291,40 +291,48 @@ func (s *Syncer) SyncNow(ctx context.Context, triggerKind string) (*SyncRunDTO, 
 	var errs []string
 
 	// 1. Primary feed: models.dev
-	primaryRes, primaryStatus, primaryErr := s.fetchAndParsePrimary(ctx, nowMs, nextRunMs, discoveredProviders)
+	primaryRes, primaryMeta, primaryStatus, primaryErr := s.fetchAndParsePrimary(ctx, nowMs, nextRunMs, discoveredProviders)
 	run.PrimaryStatus = primaryStatus
 	if primaryErr != nil {
 		errs = append(errs, "primary(models.dev): "+primaryErr.Error())
 	}
 
 	// 2. Fallback feed: OpenRouter (bulk fetch at most once per run)
-	fallbackRes, fallbackStatus, fallbackErr := s.fetchAndParseFallback(ctx, nowMs, nextRunMs, discoveredUnpriced)
+	fallbackRes, fallbackMeta, fallbackStatus, fallbackErr := s.fetchAndParseFallback(ctx, nowMs, nextRunMs, discoveredUnpriced)
 	run.FallbackStatus = fallbackStatus
 	if fallbackErr != nil {
 		errs = append(errs, "fallback(openrouter): "+fallbackErr.Error())
 	}
 
-	// Publish staged quotes atomically with quarantine checks
-	if primaryRes != nil {
-		if pubErr := s.publishStagedQuotes(ctx, primaryRes, nowMs, run); pubErr != nil {
+	// F06: Publish staged quotes AND feed metadata (ETag, last_success_at) ATOMICALLY in the same SQL transaction!
+	if primaryRes != nil && primaryMeta != nil {
+		if pubErr := s.publishStagedQuotes(ctx, primaryRes, primaryMeta, nowMs, run); pubErr != nil {
+			primaryStatus = "error"
+			run.PrimaryStatus = "error"
 			errs = append(errs, "publish primary: "+pubErr.Error())
+			s.updateFeedState(ctx, FeedIDModelsDev, primaryMeta.feedURL, "error", "", "", "publish failed: "+pubErr.Error(), "", nowMs, nil, nextRunMs, 0, primaryMeta.prevPublished, primaryRes.QuarantinedCount)
 		}
-	} else if primaryStatus == "not_modified" {
-		// 304 Not Modified: refresh validated_at ONLY on primary models_dev quotes!
-		_, _ = s.store.SQL.ExecContext(ctx, s.store.Rebind(`
-			UPDATE pricing_schedules SET validated_at = ? WHERE pricing_source = 'models_dev' AND effective_to IS NULL AND status = 'active'
-		`), nowMs)
+	} else if primaryStatus == "not_modified" && primaryMeta != nil {
+		if nmErr := s.commitNotModified(ctx, primaryMeta, "pricing_source = 'models_dev'", nowMs); nmErr != nil {
+			primaryStatus = "error"
+			run.PrimaryStatus = "error"
+			errs = append(errs, "commit primary 304: "+nmErr.Error())
+		}
 	}
 
-	if fallbackRes != nil {
-		if pubErr := s.publishStagedQuotes(ctx, fallbackRes, nowMs, run); pubErr != nil {
+	if fallbackRes != nil && fallbackMeta != nil {
+		if pubErr := s.publishStagedQuotes(ctx, fallbackRes, fallbackMeta, nowMs, run); pubErr != nil {
+			fallbackStatus = "error"
+			run.FallbackStatus = "error"
 			errs = append(errs, "publish fallback: "+pubErr.Error())
+			s.updateFeedState(ctx, FeedIDOpenRouter, fallbackMeta.feedURL, "error", "", "", "publish failed: "+pubErr.Error(), "", nowMs, nil, nextRunMs, 0, fallbackMeta.prevPublished, fallbackRes.QuarantinedCount)
 		}
-	} else if fallbackStatus == "not_modified" {
-		// 304 Not Modified on fallback: refresh validated_at ONLY on openrouter quotes (NEVER primary!)
-		_, _ = s.store.SQL.ExecContext(ctx, s.store.Rebind(`
-			UPDATE pricing_schedules SET validated_at = ? WHERE pricing_source IN ('openrouter_estimate','openrouter_catalog') AND effective_to IS NULL AND status = 'active'
-		`), nowMs)
+	} else if fallbackStatus == "not_modified" && fallbackMeta != nil {
+		if nmErr := s.commitNotModified(ctx, fallbackMeta, "pricing_source IN ('openrouter_estimate','openrouter_catalog')", nowMs); nmErr != nil {
+			fallbackStatus = "error"
+			run.FallbackStatus = "error"
+			errs = append(errs, "commit fallback 304: "+nmErr.Error())
+		}
 	}
 
 	completedAt := s.clock().UnixMilli()
@@ -507,16 +515,56 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (s *Syncer) fetchAndParsePrimary(ctx context.Context, nowMs, nextRunMs int64, discoveredProviders map[string]string) (*ParseFeedResult, string, error) {
+type stagedFeedMeta struct {
+	feedID        string
+	feedURL       string
+	etag          string
+	lastMod       string
+	digest        string
+	parsedCount   int
+	pubCount      int
+	prevPublished int
+	quarantined   int
+	nextRunMs     int64
+}
+
+func (s *Syncer) updateFeedStateTx(ctx context.Context, tx *sql.Tx, meta *stagedFeedMeta, nowMs int64) error {
+	_, err := tx.ExecContext(ctx, s.store.Rebind(`
+		UPDATE pricing_feed_state
+		SET feed_url = ?, status = 'ok', etag = ?, last_modified = ?, last_attempt_at = ?, last_success_at = ?,
+		    last_error = '', next_run_at = ?, models_parsed = ?, models_published = ?, models_quarantined = ?, last_digest = ?
+		WHERE feed_id = ?
+	`), meta.feedURL, meta.etag, meta.lastMod, nowMs, nowMs, meta.nextRunMs, meta.parsedCount, meta.pubCount, meta.quarantined, meta.digest, meta.feedID)
+	return err
+}
+
+func (s *Syncer) commitNotModified(ctx context.Context, meta *stagedFeedMeta, whereSourceSQL string, nowMs int64) error {
+	tx, err := s.store.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, s.store.Rebind(
+		`UPDATE pricing_schedules SET validated_at = ? WHERE `+whereSourceSQL+` AND effective_to IS NULL AND status = 'active'`,
+	), nowMs); err != nil {
+		return err
+	}
+	if err := s.updateFeedStateTx(ctx, tx, meta, nowMs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Syncer) fetchAndParsePrimary(ctx context.Context, nowMs, nextRunMs int64, discoveredProviders map[string]string) (*ParseFeedResult, *stagedFeedMeta, string, error) {
 	url := strings.TrimSpace(s.cfg.PricingPrimaryURL)
 	if url == "" {
-		return nil, "skipped", nil
+		return nil, nil, "skipped", nil
 	}
 	etag, lastMod, prevPub := s.getFeedMeta(ctx, FeedIDModelsDev)
 	body, newETag, newLM, notMod, err := s.fetchBounded(ctx, url, etag, lastMod, "")
 	if err != nil {
 		s.updateFeedState(ctx, FeedIDModelsDev, url, "error", etag, lastMod, err.Error(), "", nowMs, nil, nextRunMs, 0, prevPub, 0)
-		return nil, "error", err
+		return nil, nil, "error", err
 	}
 	if notMod {
 		if newETag == "" {
@@ -525,36 +573,44 @@ func (s *Syncer) fetchAndParsePrimary(ctx context.Context, nowMs, nextRunMs int6
 		if newLM == "" {
 			newLM = lastMod
 		}
-		s.updateFeedState(ctx, FeedIDModelsDev, url, "ok", newETag, newLM, "", "", nowMs, &nowMs, nextRunMs, prevPub, prevPub, 0)
-		return nil, "not_modified", nil
+		meta := &stagedFeedMeta{
+			feedID: FeedIDModelsDev, feedURL: url, etag: newETag, lastMod: newLM,
+			parsedCount: prevPub, pubCount: prevPub, prevPublished: prevPub, nextRunMs: nextRunMs,
+		}
+		return nil, meta, "not_modified", nil
 	}
 	parsed, pErr := ParseModelsDev(body, discoveredProviders)
 	if pErr != nil {
 		s.updateFeedState(ctx, FeedIDModelsDev, url, "quarantined", etag, lastMod, pErr.Error(), "", nowMs, nil, nextRunMs, 0, prevPub, 1)
-		return nil, "quarantined", pErr
+		return nil, nil, "quarantined", pErr
 	}
 	// Implausible truncation guard: if a healthy catalogue previously had >= 4 published quotes
 	// and the new payload drops by > 50% (or to 0), quarantine instead of replacing healthy prices!
 	if len(parsed.Quotes) == 0 || (prevPub >= 4 && len(parsed.Quotes)*2 < prevPub) {
 		msg := fmt.Sprintf("quarantined implausibly truncated models.dev payload (%d quotes vs %d previously published)", len(parsed.Quotes), prevPub)
 		s.updateFeedState(ctx, FeedIDModelsDev, url, "quarantined", etag, lastMod, msg, "", nowMs, nil, nextRunMs, parsed.RawModelCount, prevPub, len(parsed.Quotes)+1)
-		return nil, "quarantined", errors.New(msg)
+		return nil, nil, "quarantined", errors.New(msg)
 	}
 	sum := sha256.Sum256(body)
-	s.updateFeedState(ctx, FeedIDModelsDev, url, "ok", newETag, newLM, "", hex.EncodeToString(sum[:16]), nowMs, &nowMs, nextRunMs, parsed.RawModelCount, len(parsed.Quotes), parsed.QuarantinedCount)
-	return parsed, "ok", nil
+	// F06: Defer committing ETag & last_success_at until publishStagedQuotes commits in the same transaction!
+	meta := &stagedFeedMeta{
+		feedID: FeedIDModelsDev, feedURL: url, etag: newETag, lastMod: newLM,
+		digest: hex.EncodeToString(sum[:16]), parsedCount: parsed.RawModelCount,
+		pubCount: len(parsed.Quotes), prevPublished: prevPub, quarantined: parsed.QuarantinedCount, nextRunMs: nextRunMs,
+	}
+	return parsed, meta, "ok", nil
 }
 
-func (s *Syncer) fetchAndParseFallback(ctx context.Context, nowMs, nextRunMs int64, discoveredUnpriced map[string]struct{}) (*ParseFeedResult, string, error) {
+func (s *Syncer) fetchAndParseFallback(ctx context.Context, nowMs, nextRunMs int64, discoveredUnpriced map[string]struct{}) (*ParseFeedResult, *stagedFeedMeta, string, error) {
 	url := strings.TrimSpace(s.cfg.PricingFallbackURL)
 	if url == "" {
-		return nil, "skipped", nil
+		return nil, nil, "skipped", nil
 	}
 	etag, lastMod, prevPub := s.getFeedMeta(ctx, FeedIDOpenRouter)
 	body, newETag, newLM, notMod, err := s.fetchBounded(ctx, url, etag, lastMod, s.cfg.PricingFallbackAPIKey)
 	if err != nil {
 		s.updateFeedState(ctx, FeedIDOpenRouter, url, "error", etag, lastMod, err.Error(), "", nowMs, nil, nextRunMs, 0, prevPub, 0)
-		return nil, "error", err
+		return nil, nil, "error", err
 	}
 	if notMod {
 		if newETag == "" {
@@ -563,25 +619,32 @@ func (s *Syncer) fetchAndParseFallback(ctx context.Context, nowMs, nextRunMs int
 		if newLM == "" {
 			newLM = lastMod
 		}
-		s.updateFeedState(ctx, FeedIDOpenRouter, url, "ok", newETag, newLM, "", "", nowMs, &nowMs, nextRunMs, prevPub, prevPub, 0)
-		return nil, "not_modified", nil
+		meta := &stagedFeedMeta{
+			feedID: FeedIDOpenRouter, feedURL: url, etag: newETag, lastMod: newLM,
+			parsedCount: prevPub, pubCount: prevPub, prevPublished: prevPub, nextRunMs: nextRunMs,
+		}
+		return nil, meta, "not_modified", nil
 	}
 	parsed, pErr := ParseOpenRouter(body, discoveredUnpriced)
 	if pErr != nil {
 		s.updateFeedState(ctx, FeedIDOpenRouter, url, "quarantined", etag, lastMod, pErr.Error(), "", nowMs, nil, nextRunMs, 0, prevPub, 1)
-		return nil, "quarantined", pErr
+		return nil, nil, "quarantined", pErr
 	}
 	if len(parsed.Quotes) == 0 || (prevPub >= 4 && len(parsed.Quotes)*2 < prevPub) {
 		msg := fmt.Sprintf("quarantined implausibly truncated openrouter payload (%d quotes vs %d previously published)", len(parsed.Quotes), prevPub)
 		s.updateFeedState(ctx, FeedIDOpenRouter, url, "quarantined", etag, lastMod, msg, "", nowMs, nil, nextRunMs, parsed.RawModelCount, prevPub, len(parsed.Quotes)+1)
-		return nil, "quarantined", errors.New(msg)
+		return nil, nil, "quarantined", errors.New(msg)
 	}
 	sum := sha256.Sum256(body)
-	s.updateFeedState(ctx, FeedIDOpenRouter, url, "ok", newETag, newLM, "", hex.EncodeToString(sum[:16]), nowMs, &nowMs, nextRunMs, parsed.RawModelCount, len(parsed.Quotes), parsed.QuarantinedCount)
-	return parsed, "ok", nil
+	meta := &stagedFeedMeta{
+		feedID: FeedIDOpenRouter, feedURL: url, etag: newETag, lastMod: newLM,
+		digest: hex.EncodeToString(sum[:16]), parsedCount: parsed.RawModelCount,
+		pubCount: len(parsed.Quotes), prevPublished: prevPub, quarantined: parsed.QuarantinedCount, nextRunMs: nextRunMs,
+	}
+	return parsed, meta, "ok", nil
 }
 
-func (s *Syncer) publishStagedQuotes(ctx context.Context, parsed *ParseFeedResult, nowMs int64, run *SyncRunDTO) error {
+func (s *Syncer) publishStagedQuotes(ctx context.Context, parsed *ParseFeedResult, meta *stagedFeedMeta, nowMs int64, run *SyncRunDTO) error {
 	run.QuarantinedCount += parsed.QuarantinedCount
 
 	tx, err := s.store.SQL.BeginTx(ctx, nil)
@@ -703,6 +766,13 @@ func (s *Syncer) publishStagedQuotes(ctx context.Context, parsed *ParseFeedResul
 		}
 	}
 
+	// F06: Commit feed metadata (ETag, last_success_at, counts) atomically in the SAME transaction as quotes!
+	if meta != nil {
+		if mErr := s.updateFeedStateTx(ctx, tx, meta, nowMs); mErr != nil {
+			return mErr
+		}
+	}
+
 	return tx.Commit()
 }
 
@@ -710,6 +780,10 @@ func insertVersionedSchedule(ctx context.Context, store *db.Store, tx *sql.Tx, q
 	unsupJSON, _ := json.Marshal(q.UnsupportedDimensions)
 	if len(q.UnsupportedDimensions) == 0 {
 		unsupJSON = []byte("[]")
+	}
+	crInt := 0
+	if q.CacheReadSupported {
+		crInt = 1
 	}
 	cw5Int := 0
 	if q.CacheWrite5mSupported {
@@ -734,20 +808,16 @@ func insertVersionedSchedule(ctx context.Context, store *db.Store, tx *sql.Tx, q
 			cache_write_5m_micros_per_1m, cache_write_1h_micros_per_1m, reasoning_micros_per_1m,
 			effective_from, effective_to, pricing_source, version, content_digest,
 			observed_at, validated_at, is_legacy_baseline,
-			cache_write_5m_supported, cache_write_1h_supported, reasoning_rate_mode,
+			cache_read_supported, cache_write_5m_supported, cache_write_1h_supported, reasoning_rate_mode,
 			unsupported_dimensions_json, status, notes
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			validated_at = excluded.validated_at,
-			content_digest = excluded.content_digest,
-			status = excluded.status
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
 	`), schedID, q.LocalProviderID, q.LocalModelID, q.SourceProviderID, q.SourceModelID, q.MatchReason, q.Unit,
 		q.ServiceTier, q.ContextTierMinTokens, q.Currency,
 		q.InputMicrosPer1M, q.OutputMicrosPer1M, q.CacheReadMicrosPer1M,
 		q.CacheWrite5mMicrosPer1M, q.CacheWrite1hMicrosPer1M, q.ReasoningMicrosPer1M,
 		nowMs, q.PricingSource, version, q.ContentDigest,
 		nowMs, nowMs,
-		cw5Int, cw1Int, q.ReasoningRateMode,
+		crInt, cw5Int, cw1Int, q.ReasoningRateMode,
 		string(unsupJSON), q.Status, q.Notes)
 	return err
 }

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -363,6 +364,8 @@ type PricingScheduleDTO struct {
 	EffectiveFromMs         int64  `json:"effective_from_ms"`
 	EffectiveToMs           *int64 `json:"effective_to_ms"`
 	PricingSource           string `json:"pricing_source"`
+	Version                 int    `json:"version,omitempty"`
+	CacheReadSupported      *bool  `json:"cache_read_supported,omitempty"`
 	CacheWrite5mSupported   *bool  `json:"cache_write_5m_supported,omitempty"`
 	CacheWrite1hSupported   *bool  `json:"cache_write_1h_supported,omitempty"`
 	ReasoningRateMode       string `json:"reasoning_rate_mode,omitempty"`
@@ -415,7 +418,7 @@ func (s *Server) handleLiveness(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) loadCollectorHealth(ctx context.Context) ([]collectorHealthSummary, *float64, string) {
 	collectors := []collectorHealthSummary{}
-	now := time.Now().UnixMilli()
+	now := s.nowMs()
 	rows, err := s.store.SQL.QueryContext(ctx, `
 		SELECT h.proxy_instance_id, h.collector_kind, h.status, h.reported_at, h.buffer_depth, h.spool_bytes,
 		       h.events_received, h.events_accepted, h.events_persisted, h.events_rejected, h.events_pending, h.events_dropped, h.avg_callback_us
@@ -564,7 +567,7 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if req.EventsPersisted == 0 && req.EventsAccepted > 0 && req.EventsPending == 0 && req.EventsRejected == 0 {
 		req.EventsPersisted = req.EventsAccepted
 	}
-	now := time.Now().UnixMilli()
+	now := s.nowMs()
 	ctx := r.Context()
 	s.ensureProxyInstance(ctx, s.store.SQL, req.ProxyInstanceID, req.CollectorKind, now)
 
@@ -884,9 +887,9 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 			latency_ms, ttft_ms, failed, http_status, failure_category,
 			token_quality, input_uncached_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
 			output_non_reason_tokens, reasoning_tokens, unclassified_tokens, total_tokens,
-			pricing_schedule_id, pricing_schedule_version, pricing_source, pricing_match_reason, pricing_validated_at,
+			pricing_schedule_id, pricing_schedule_version, pricing_source, pricing_match_reason, pricing_validated_at, pricing_fresh_at_ingest,
 			pricing_status, api_equiv_currency, api_equiv_micros, metered_actual_micros, safe_headers_json
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	if s.store.Driver == "sqlite" {
 		insertQ = strings.Replace(insertQ, "INSERT INTO ", "INSERT OR IGNORE INTO ", 1)
@@ -1031,6 +1034,19 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 		if priced.ValidatedAt != nil {
 			schedValAt = sql.NullInt64{Int64: *priced.ValidatedAt, Valid: true}
 		}
+		var freshAtIngest sql.NullInt64
+		if sched != nil {
+			fVal := int64(0)
+			// F04: Record whether the quote was fresh AT INGESTION/PRICING TIME (not wall-clock weeks later!)
+			evalRef := now
+			if reqAt < now-staleAfter {
+				evalRef = reqAt
+			}
+			if isScheduleFreshAt(sched, evalRef, staleAfter) {
+				fVal = 1
+			}
+			freshAtIngest = sql.NullInt64{Int64: fVal, Valid: true}
+		}
 		var apiMicrosVal, meteredVal sql.NullInt64
 		var evApiMicros, evMeteredMicros int64
 		if priced.Micros != nil {
@@ -1051,7 +1067,7 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 			ev.LatencyMs, ttftVal, failedInt, httpStatus, ev.FailureCategory,
 			string(breakdown.Quality), breakdown.InputUncachedTokens, breakdown.CacheReadTokens, breakdown.CacheWrite5mTokens, breakdown.CacheWrite1hTokens,
 			breakdown.OutputNonReasonTokens, breakdown.ReasoningTokens, breakdown.UnclassifiedTokens, breakdown.TotalTokens,
-			schedIDVal, schedVerVal, priced.PricingSource, priced.MatchReason, schedValAt,
+			schedIDVal, schedVerVal, priced.PricingSource, priced.MatchReason, schedValAt, freshAtIngest,
 			string(priced.Status), priced.Currency, apiMicrosVal, meteredVal, string(headersJSON),
 		)
 		if execErr != nil {
@@ -1330,17 +1346,16 @@ func (s *Server) loadSummaryFacts(ctx context.Context, startMs, endMs int64) ([]
 	return out, nil
 }
 
-// loadWindowCollectionHistory inspects ALL heartbeats in [startMs, endMs] separately from the
-// latest heartbeat so past dropped/rejected events or queue-mode gaps in the selected period
-// are NEVER hidden by a later healthy heartbeat (UX-02.1 Section 2).
-func (s *Server) loadWindowCollectionHistory(ctx context.Context, startMs, endMs int64) (historyComplete bool, historicalDropped int64, historicalRejected int64, hadQueueCollector bool, heartbeatCount int64) {
+// loadWindowCollectionHistory inspects ALL heartbeats in [startMs, endMs] strictly by evidence (F07).
+// A healthy collector today NEVER proves completeness for a historical window with zero recorded heartbeats!
+func (s *Server) loadWindowCollectionHistory(ctx context.Context, startMs, endMs int64) (historyStatus string, historyComplete bool, historicalDropped int64, historicalRejected int64, hadQueueCollector bool, heartbeatCount int64) {
 	rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
 		SELECT collector_kind, events_dropped, events_rejected
 		FROM collector_heartbeats
 		WHERE reported_at >= ? AND reported_at <= ?
 	`), startMs, endMs)
 	if err != nil {
-		return false, 0, 0, false, 0
+		return "unknown", false, 0, 0, false, 0
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -1359,30 +1374,25 @@ func (s *Server) loadWindowCollectionHistory(ctx context.Context, startMs, endMs
 			}
 		}
 	}
+	// F07: Zero heartbeats inside the selected historical window -> strictly "unknown" (never infer from today's heartbeat!)
 	if heartbeatCount == 0 {
-		// Check if ANY collector has ever reported (if none, history is unknown/not proven complete)
-		var anyCount int64
-		_ = s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM collector_heartbeats`).Scan(&anyCount)
-		if anyCount == 0 {
-			return false, 0, 0, false, 0
-		}
-		// Fallback to latest collector state when window precedes heartbeat retention or has sparse heartbeats
-		_, _, latestStatus := s.loadCollectorHealth(ctx)
-		return latestStatus == "complete", 0, 0, false, 0
+		return "unknown", false, 0, 0, false, 0
 	}
-	historyComplete = historicalDropped == 0 && historicalRejected == 0 && !hadQueueCollector
-	return historyComplete, historicalDropped, historicalRejected, hadQueueCollector, heartbeatCount
+	if historicalDropped > 0 || historicalRejected > 0 || hadQueueCollector {
+		return "incomplete", false, historicalDropped, historicalRejected, hadQueueCollector, heartbeatCount
+	}
+	return "complete", true, 0, 0, false, heartbeatCount
 }
 
 type windowPricingProvenance struct {
-	RawTotalReqs            int64
-	PricedTokens            int64
-	UnpricedTokens          int64
-	FallbackEstimateReqs    int64
-	StaleQuoteReqs          int64
-	LegacyBaselineReqs      int64
-	OverrideReqs            int64
-	PartialUnsupportedReqs  int64
+	RawTotalReqs           int64
+	PricedTokens           int64
+	UnpricedTokens         int64
+	FallbackEstimateReqs   int64
+	StaleQuoteReqs         int64
+	LegacyBaselineReqs     int64
+	OverrideReqs           int64
+	PartialUnsupportedReqs int64
 }
 
 func (s *Server) loadWindowPricingProvenance(ctx context.Context, startMs, endMs int64, provFilter, subFilter, harnessFilter, projectFilter string) windowPricingProvenance {
@@ -1404,10 +1414,10 @@ func (s *Server) loadWindowPricingProvenance(ctx context.Context, startMs, endMs
 		where = append(where, "COALESCE(project_id,'unattributed') = ?")
 		args = append(args, projectFilter)
 	}
-	staleCutoff := s.nowMs() - s.staleAfterMs()
+	staleAfter := s.staleAfterMs()
 	var out windowPricingProvenance
 	rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
-		SELECT pricing_status, COALESCE(pricing_source,''), pricing_validated_at, total_tokens
+		SELECT pricing_status, COALESCE(pricing_source,''), pricing_validated_at, pricing_fresh_at_ingest, ingested_at, total_tokens
 		FROM usage_events
 		WHERE `+strings.Join(where, " AND ")), args...)
 	if err != nil {
@@ -1416,9 +1426,9 @@ func (s *Server) loadWindowPricingProvenance(ctx context.Context, startMs, endMs
 	defer rows.Close()
 	for rows.Next() {
 		var status, source string
-		var valAt sql.NullInt64
-		var tok int64
-		if rows.Scan(&status, &source, &valAt, &tok) != nil {
+		var valAt, freshAtIngest sql.NullInt64
+		var ingestedAt, tok int64
+		if rows.Scan(&status, &source, &valAt, &freshAtIngest, &ingestedAt, &tok) != nil {
 			continue
 		}
 		out.RawTotalReqs++
@@ -1438,8 +1448,13 @@ func (s *Server) loadWindowPricingProvenance(ctx context.Context, startMs, endMs
 		case "custom_override":
 			out.OverrideReqs++
 		}
+		// F04: Evaluate whether the quote was fresh AT INGESTION TIME (not vs wall-clock nowMs days/months later!)
 		if source != "" && source != "custom_override" && source != "legacy_seed" && source != "official_vendor_list" {
-			if !valAt.Valid || valAt.Int64 < staleCutoff {
+			if freshAtIngest.Valid {
+				if freshAtIngest.Int64 == 0 {
+					out.StaleQuoteReqs++
+				}
+			} else if !valAt.Valid || (ingestedAt-valAt.Int64 > staleAfter) {
 				out.StaleQuoteReqs++
 			}
 		}
@@ -1501,7 +1516,7 @@ func (s *Server) loadPostedChargesByDay(ctx context.Context, startMs, endMs int6
 //   - Currency-aware totals, true provider P95 from histograms, live quota snapshots & collection completeness.
 func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	now := time.Now().UnixMilli()
+	now := s.nowMs()
 	startMs := parseInt64Query(r, "start_ms", now-30*24*3600*1000)
 	endMs := parseInt64Query(r, "end_ms", now)
 	if endMs <= startMs {
@@ -2147,11 +2162,13 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Precompute collection history & pricing provenance before evaluating recommendations (UX-02.1 Section 2)
+	// Precompute evidence-based collection history & ingestion-time pricing provenance (F04 & F07)
 	_, compPct, latestCollectorStatus := s.loadCollectorHealth(ctx)
-	collectionHistoryComplete, historicalDropped, historicalRejected, hadQueueCollector, _ := s.loadWindowCollectionHistory(ctx, startMs, endMs)
-	finRepStatus := latestCollectorStatus
-	if !collectionHistoryComplete && (historicalDropped > 0 || historicalRejected > 0 || hadQueueCollector) {
+	collectionHistoryStatus, collectionHistoryComplete, historicalDropped, historicalRejected, hadQueueCollector, _ := s.loadWindowCollectionHistory(ctx, startMs, endMs)
+	finRepStatus := collectionHistoryStatus
+	if collectionHistoryStatus == "complete" && latestCollectorStatus != "complete" {
+		finRepStatus = latestCollectorStatus
+	} else if !collectionHistoryComplete && (historicalDropped > 0 || historicalRejected > 0 || hadQueueCollector) {
 		finRepStatus = "incomplete"
 	}
 	backfill := s.GetRollupBackfillStatus(ctx)
@@ -2882,6 +2899,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			"pricing_token_coverage_pct":   pricingTokenCov,
 			"attribution_coverage_pct":     attrCov,
 			"collection_completeness_pct":  compPct,
+			"collection_history_status":    collectionHistoryStatus,
 			"collection_history_complete":  collectionHistoryComplete,
 			"historical_dropped_events":    historicalDropped,
 			"latest_collector_status":      latestCollectorStatus,
@@ -4026,6 +4044,7 @@ func (s *Server) handleListPricing(w http.ResponseWriter, r *http.Request) {
 			ObservedAtMs:            sc.ObservedAt,
 			ValidatedAtMs:           sc.ValidatedAt,
 			IsLegacyBaseline:        sc.IsLegacyBaseline,
+			CacheReadSupported:      sc.CacheReadSupported,
 			CacheWrite5mSupported:   sc.CacheWrite5mSupported,
 			CacheWrite1hSupported:   sc.CacheWrite1hSupported,
 			ReasoningRateMode:       sc.ReasoningRateMode,
@@ -4042,6 +4061,11 @@ func (s *Server) handleListPricing(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleUpsertPricing creates a NEW IMMUTABLE pricing schedule version (F01).
+// Prior versions are NEVER overwritten in place:
+//   - Active versions with effective_from < newEffectiveFrom have their half-open validity closed (effective_to = newEffectiveFrom).
+//   - Active versions with effective_from >= newEffectiveFrom are marked superseded (effective_to = effective_from) while keeping their original tariff intact for historical audit.
+//   - Every version receives a distinct persistent ID so delayed events in earlier periods still resolve the original tariff!
 func (s *Server) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var dto PricingScheduleDTO
@@ -4056,6 +4080,10 @@ func (s *Server) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id, provider_id, model_id, and non-negative rates are required"})
 		return
 	}
+	if dto.EffectiveToMs != nil && dto.EffectiveFromMs > 0 && *dto.EffectiveToMs <= dto.EffectiveFromMs {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "effective_to_ms must be greater than effective_from_ms"})
+		return
+	}
 	if dto.ServiceTier == "" {
 		dto.ServiceTier = "standard"
 	}
@@ -4066,13 +4094,16 @@ func (s *Server) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
 		dto.PricingSource = "custom_override"
 	}
 	now := s.nowMs()
-	// UX-02.1: Manual entries default effective_from to now (NEVER backdated to Jan 2025!)
 	if dto.EffectiveFromMs == 0 {
 		dto.EffectiveFromMs = now
 	}
 	matchReason := "manual_override"
 	if dto.PricingSource != "custom_override" {
 		matchReason = "exact_canonical"
+	}
+	crSup := 1
+	if dto.CacheReadSupported != nil && !*dto.CacheReadSupported {
+		crSup = 0
 	}
 	cw5Sup := 1
 	if dto.CacheWrite5mSupported != nil && !*dto.CacheWrite5mSupported {
@@ -4090,58 +4121,135 @@ func (s *Server) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
 			reasMode = "included_in_output"
 		}
 	}
-	s.ensureProvider(r.Context(), s.store.SQL, dto.ProviderID, now)
 
-	_, err := s.store.SQL.ExecContext(r.Context(), s.store.Rebind(`
+	ctx := r.Context()
+	tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+	if txErr != nil {
+		internalError(w, "begin pricing tx", txErr)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	s.ensureProvider(ctx, tx, dto.ProviderID, now)
+
+	// Find max existing version and any open/active schedules for the same logical key
+	var maxVer int
+	_ = tx.QueryRowContext(ctx, s.store.Rebind(`
+		SELECT COALESCE(MAX(version), 0) FROM pricing_schedules
+		WHERE provider_id = ? AND model_id = ? AND service_tier = ? AND context_tier_min_tokens = ? AND pricing_source = ?
+	`), dto.ProviderID, dto.ModelID, dto.ServiceTier, dto.ContextTierMinTokens, dto.PricingSource).Scan(&maxVer)
+	nextVer := maxVer + 1
+
+	// Close validity intervals of active prior versions without modifying their rates or IDs!
+	priorRows, pErr := tx.QueryContext(ctx, s.store.Rebind(`
+		SELECT id, effective_from, effective_to FROM pricing_schedules
+		WHERE provider_id = ? AND model_id = ? AND service_tier = ? AND context_tier_min_tokens = ?
+		  AND pricing_source = ? AND status = 'active'
+	`), dto.ProviderID, dto.ModelID, dto.ServiceTier, dto.ContextTierMinTokens, dto.PricingSource)
+	if pErr != nil {
+		internalError(w, "query prior pricing versions", pErr)
+		return
+	}
+	type priorRec struct {
+		id      string
+		effFrom int64
+		effTo   sql.NullInt64
+	}
+	var priors []priorRec
+	for priorRows.Next() {
+		var pr priorRec
+		if priorRows.Scan(&pr.id, &pr.effFrom, &pr.effTo) == nil {
+			priors = append(priors, pr)
+		}
+	}
+	_ = priorRows.Close()
+
+	for _, pr := range priors {
+		// Only adjust prior schedules whose validity interval overlaps [dto.EffectiveFromMs, +inf)
+		if pr.effTo.Valid && pr.effTo.Int64 <= dto.EffectiveFromMs {
+			continue
+		}
+		if pr.effFrom < dto.EffectiveFromMs {
+			// Preserve historical validity [pr.effFrom, dto.EffectiveFromMs) cleanly!
+			if _, uErr := tx.ExecContext(ctx, s.store.Rebind(`
+				UPDATE pricing_schedules SET effective_to = ?, status = 'superseded' WHERE id = ?
+			`), dto.EffectiveFromMs, pr.id); uErr != nil {
+				internalError(w, "close prior pricing version", uErr)
+				return
+			}
+		} else {
+			// Prior schedule starts at or after new version -> supersede with zero-width [t, t) while keeping immutable row!
+			if _, uErr := tx.ExecContext(ctx, s.store.Rebind(`
+				UPDATE pricing_schedules SET effective_to = effective_from, status = 'superseded' WHERE id = ?
+			`), pr.id); uErr != nil {
+				internalError(w, "supersede overlapping pricing version", uErr)
+				return
+			}
+		}
+	}
+
+	// Ensure distinct persistent ID (never overwrite an existing immutable row!)
+	var idCollision int
+	_ = tx.QueryRowContext(ctx, s.store.Rebind(`SELECT COUNT(*) FROM pricing_schedules WHERE id = ?`), dto.ID).Scan(&idCollision)
+	if idCollision > 0 {
+		rb := make([]byte, 4)
+		_, _ = rand.Read(rb)
+		dto.ID = fmt.Sprintf("%s-v%d-%s", dto.ID, nextVer, hex.EncodeToString(rb))
+	}
+	dto.Version = nextVer
+
+	_, err := tx.ExecContext(ctx, s.store.Rebind(`
 		INSERT INTO pricing_schedules(
 			id, provider_id, model_id, source_provider_id, source_model_id, match_reason, unit,
 			service_tier, context_tier_min_tokens, currency,
 			input_micros_per_1m, output_micros_per_1m, cache_read_micros_per_1m,
 			cache_write_5m_micros_per_1m, cache_write_1h_micros_per_1m, reasoning_micros_per_1m,
 			effective_from, effective_to, pricing_source, version, observed_at, validated_at,
-			is_legacy_baseline, cache_write_5m_supported, cache_write_1h_supported, reasoning_rate_mode,
+			is_legacy_baseline, cache_read_supported, cache_write_5m_supported, cache_write_1h_supported, reasoning_rate_mode,
 			unsupported_dimensions_json, status, notes
 		)
-		VALUES(?, ?, ?, ?, ?, ?, 'usd_per_1m_tokens', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, ?, ?, '[]', 'active', ?)
-		ON CONFLICT(id) DO UPDATE SET
-			provider_id=excluded.provider_id, model_id=excluded.model_id,
-			source_provider_id=excluded.source_provider_id, source_model_id=excluded.source_model_id,
-			match_reason=excluded.match_reason,
-			service_tier=excluded.service_tier, context_tier_min_tokens=excluded.context_tier_min_tokens,
-			currency=excluded.currency,
-			input_micros_per_1m=excluded.input_micros_per_1m, output_micros_per_1m=excluded.output_micros_per_1m,
-			cache_read_micros_per_1m=excluded.cache_read_micros_per_1m,
-			cache_write_5m_micros_per_1m=excluded.cache_write_5m_micros_per_1m,
-			cache_write_1h_micros_per_1m=excluded.cache_write_1h_micros_per_1m,
-			reasoning_micros_per_1m=excluded.reasoning_micros_per_1m,
-			effective_from=excluded.effective_from, effective_to=excluded.effective_to,
-			pricing_source=excluded.pricing_source,
-			version=pricing_schedules.version + 1,
-			observed_at=excluded.observed_at, validated_at=excluded.validated_at,
-			is_legacy_baseline=0,
-			cache_write_5m_supported=excluded.cache_write_5m_supported,
-			cache_write_1h_supported=excluded.cache_write_1h_supported,
-			reasoning_rate_mode=excluded.reasoning_rate_mode,
-			status='active',
-			notes=excluded.notes
+		VALUES(?, ?, ?, ?, ?, ?, 'usd_per_1m_tokens', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '[]', 'active', ?)
 	`), dto.ID, dto.ProviderID, dto.ModelID, dto.ProviderID, dto.ModelID, matchReason,
 		dto.ServiceTier, dto.ContextTierMinTokens, dto.Currency,
 		dto.InputMicrosPer1M, dto.OutputMicrosPer1M, dto.CacheReadMicrosPer1M,
 		dto.CacheWrite5mMicrosPer1M, dto.CacheWrite1hMicrosPer1M, dto.ReasoningMicrosPer1M,
-		dto.EffectiveFromMs, dto.EffectiveToMs, dto.PricingSource, now, now,
-		cw5Sup, cw1Sup, reasMode, dto.Notes)
+		dto.EffectiveFromMs, dto.EffectiveToMs, dto.PricingSource, nextVer, now, now,
+		crSup, cw5Sup, cw1Sup, reasMode, dto.Notes)
 	if err != nil {
-		internalError(w, "upsert pricing", err)
+		internalError(w, "insert immutable pricing version", err)
 		return
 	}
-	// UX-02.1: Never unconditionally reprice historical events on upsert.
-	// Operators preview & confirm historical repricing explicitly via /api/v1/pricing/reprice/preview + /api/v1/pricing/reprice.
+	if cErr := tx.Commit(); cErr != nil {
+		internalError(w, "commit pricing version", cErr)
+		return
+	}
 	writeJSON(w, http.StatusOK, dto)
 }
 
+// handleDeletePricing retires a schedule whenever historical usage_events reference it (F01),
+// preserving full auditability of past priced events.
 func (s *Server) handleDeletePricing(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	_, err := s.store.SQL.ExecContext(r.Context(), s.store.Rebind(`DELETE FROM pricing_schedules WHERE id = ?`), id)
+	ctx := r.Context()
+	var refCount int64
+	_ = s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`SELECT COUNT(*) FROM usage_events WHERE pricing_schedule_id = ?`), id).Scan(&refCount)
+	if refCount > 0 {
+		now := s.nowMs()
+		res, err := s.store.SQL.ExecContext(ctx, s.store.Rebind(`
+			UPDATE pricing_schedules SET status = 'retired', effective_to = COALESCE(effective_to, ?) WHERE id = ?
+		`), now, id)
+		if err != nil {
+			internalError(w, "retire pricing schedule", err)
+			return
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "pricing schedule not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"retired": id, "referenced_events": refCount})
+		return
+	}
+	_, err := s.store.SQL.ExecContext(ctx, s.store.Rebind(`DELETE FROM pricing_schedules WHERE id = ?`), id)
 	if err != nil {
 		internalError(w, "delete pricing", err)
 		return
@@ -4150,12 +4258,21 @@ func (s *Server) handleDeletePricing(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReprice(w http.ResponseWriter, r *http.Request) {
-	var req RepriceRequestDTO
-	if r.Body != nil {
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req)
+	req, decErr := decodeOptionalRepriceRequest(w, r)
+	if decErr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": decErr.Error()})
+		return
 	}
 	job, err := s.executeResumableReprice(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, ErrRepriceJobNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, ErrPreviewStale) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+			return
+		}
 		internalError(w, "reprice events", err)
 		return
 	}
@@ -4672,7 +4789,7 @@ func (s *Server) loadPricingSchedules(ctx context.Context) []engine.PricingSched
 		       cache_write_5m_micros_per_1m, cache_write_1h_micros_per_1m, reasoning_micros_per_1m,
 		       effective_from, effective_to, pricing_source, COALESCE(version,1),
 		       observed_at, validated_at, COALESCE(is_legacy_baseline,0),
-		       COALESCE(cache_write_5m_supported,1), COALESCE(cache_write_1h_supported,1),
+		       COALESCE(cache_read_supported,1), COALESCE(cache_write_5m_supported,1), COALESCE(cache_write_1h_supported,1),
 		       COALESCE(reasoning_rate_mode,'included_in_output'), COALESCE(unsupported_dimensions_json,'[]'),
 		       COALESCE(status,'active'), notes
 		FROM pricing_schedules ORDER BY effective_from DESC, version DESC, id DESC
@@ -4685,7 +4802,7 @@ func (s *Server) loadPricingSchedules(ctx context.Context) []engine.PricingSched
 	for rows.Next() {
 		var sc engine.PricingSchedule
 		var reas, effTo, obsAt, valAt sql.NullInt64
-		var isLeg, cw5Sup, cw1Sup int
+		var isLeg, crSup, cw5Sup, cw1Sup int
 		var unsupJSON string
 		if err := rows.Scan(
 			&sc.ID, &sc.ProviderID, &sc.ModelID, &sc.SourceProviderID, &sc.SourceModelID,
@@ -4695,7 +4812,7 @@ func (s *Server) loadPricingSchedules(ctx context.Context) []engine.PricingSched
 			&sc.CacheWrite5mMicrosPer1M, &sc.CacheWrite1hMicrosPer1M, &reas,
 			&sc.EffectiveFrom, &effTo, &sc.PricingSource, &sc.Version,
 			&obsAt, &valAt, &isLeg,
-			&cw5Sup, &cw1Sup, &sc.ReasoningRateMode, &unsupJSON, &sc.Status, &sc.Notes,
+			&crSup, &cw5Sup, &cw1Sup, &sc.ReasoningRateMode, &unsupJSON, &sc.Status, &sc.Notes,
 		); err == nil {
 			if reas.Valid {
 				v := reas.Int64
@@ -4714,6 +4831,7 @@ func (s *Server) loadPricingSchedules(ctx context.Context) []engine.PricingSched
 				sc.ValidatedAt = &v
 			}
 			sc.IsLegacyBaseline = isLeg != 0
+			sc.CacheReadSupported = crSup != 0
 			sc.CacheWrite5mSupported = cw5Sup != 0
 			sc.CacheWrite1hSupported = cw1Sup != 0
 			_ = json.Unmarshal([]byte(unsupJSON), &sc.UnsupportedDimensions)

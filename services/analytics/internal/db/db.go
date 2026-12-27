@@ -141,6 +141,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"0002_rollups_and_ledger", "migrations/0002_rollups_and_ledger.sql"},
 		{"0003_rollup_backfill_and_integrity", "migrations/0003_rollup_backfill_and_integrity.sql"},
 		{"0004_pricing_sync_and_provenance", "migrations/0004_pricing_sync_and_provenance.sql"},
+		{"0005_pricing_immutability_and_reprice_durability", "migrations/0005_pricing_immutability_and_reprice_durability.sql"},
 	}
 
 	for _, m := range migrations {

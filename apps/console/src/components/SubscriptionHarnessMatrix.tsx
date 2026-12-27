@@ -543,7 +543,7 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
       <div className="cpa-panel-header">
         <Flex direction="column" gap="spacing-half">
           <Flex alignItems="center" gap="spacing-2" wrap="wrap">
-            <Text variant="subheader-2">Subscription × Harness Cost &amp; Usage Matrix</Text>
+            <Text variant="subheader-2">Cost by subscription and harness</Text>
             {consumerFiltered && (
               <Label size="xs" theme="info">
                 Scoped to filters
@@ -561,7 +561,7 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
         >
           <SegmentedRadioGroup.Option value="allocated">Allocated Cost</SegmentedRadioGroup.Option>
           <SegmentedRadioGroup.Option value="tokens">Tokens</SegmentedRadioGroup.Option>
-          <SegmentedRadioGroup.Option value="api_equiv">API-Equiv</SegmentedRadioGroup.Option>
+          <SegmentedRadioGroup.Option value="api_equiv">Estimated API</SegmentedRadioGroup.Option>
         </SegmentedRadioGroup>
       </div>
 

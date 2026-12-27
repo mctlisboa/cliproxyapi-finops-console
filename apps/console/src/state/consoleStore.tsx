@@ -159,6 +159,7 @@ export interface LiveSummaryPayload {
     attribution_coverage_pct: number;
     collection_completeness_pct?: number | null;
     collection_history_complete?: boolean;
+    collection_history_status?: FinancialReportingStatus;
     historical_dropped_events?: number;
     latest_collector_status?: FinancialReportingStatus;
     financial_reporting_status?: FinancialReportingStatus;
