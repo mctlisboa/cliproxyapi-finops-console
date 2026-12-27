@@ -396,3 +396,31 @@ export function extractConfiguredPluginConfigs(
   }
   return out;
 }
+
+/**
+ * Computes a deterministic pre-save fingerprint across BOTH routing/api-key config
+ * AND credential priorities/weights/disabled flags retrieved from `/credentials` (Q04).
+ * Any concurrent operator modification to config OR credential scheduling fields
+ * changes this fingerprint and aborts the save before writing.
+ */
+export function buildRoutingFingerprint(
+  rawConfig: unknown,
+  credentialFiles: readonly Record<string, unknown>[]
+): string {
+  const creds = credentialFiles
+    .filter(isRecord)
+    .map((f) => ({
+      name: readText(f.name),
+      priority: readInt(f.priority) ?? 0,
+      weight: readInt(f.weight),
+      disabled: f.disabled === true,
+    }))
+    .filter((c) => Boolean(c.name))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  return JSON.stringify({
+    routing: isRecord(rawConfig) ? (rawConfig.routing ?? null) : null,
+    'api-keys': isRecord(rawConfig) ? (rawConfig['api-keys'] ?? null) : null,
+    credentials: creds,
+  });
+}

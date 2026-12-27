@@ -522,6 +522,36 @@ func TestQuotaIdleAccountPersistenceAndReconciliation(t *testing.T) {
 	if !subAfter.Valid || subAfter.String != "sub-retro" || countAfter != 1 {
 		t.Fatalf("P1.5 failure: expected 1 snapshot reconciled to sub-retro with 0 duplicates, got sub=%v count=%d", subAfter, countAfter)
 	}
+
+	// --- Q03: Multi-instance ambiguity guard on idle account writes ---
+	// Register a second proxy instance so >1 proxy instances exist in the store
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/ingest/heartbeat", map[string]any{
+		"proxy_instance_id": "proxy-eu-02",
+		"collector_kind":    "native_plugin",
+		"status":            "healthy",
+	}, nil)
+	ambigBody, _ := json.Marshal(map[string]any{
+		"snapshots": []api.QuotaSnapshotDTO{
+			{
+				ProxyInstanceID: "", // Omitted while 2 proxy instances exist -> MUST be rejected!
+				ProviderID:      "codex",
+				AuthID:          "auth-ambig-idle",
+				ObservedAtMs:    now,
+				WindowKind:      "rolling_5h",
+				ModelScope:      "*",
+				UtilizationPct:  &u18,
+				UnitLabel:       "percent",
+			},
+		},
+	})
+	ambigResp, err := http.Post(ts.URL+"/api/v1/quotas/batch", "application/json", bytes.NewReader(ambigBody))
+	if err != nil {
+		t.Fatalf("ambiguous post: %v", err)
+	}
+	defer ambigResp.Body.Close()
+	if ambigResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("Q03 failure: expected HTTP 400 when proxy_instance_id omitted with multiple instances, got %d", ambigResp.StatusCode)
+	}
 }
 
 func TestQuotaUnifiedHeaders_PostgresMigrationAndBackfill(t *testing.T) {

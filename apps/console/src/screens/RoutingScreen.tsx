@@ -26,6 +26,7 @@ import { ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
 import { useConsole } from '../state/consoleStore';
 import {
   buildRoutingBoard,
+  buildRoutingFingerprint,
   extractConfiguredPluginConfigs,
   groupMembersByPriority,
   previewRouteForModel,
@@ -142,12 +143,7 @@ export const RoutingScreen: React.FC = () => {
         })),
       ]);
       const nextBoard = buildRoutingBoard(cfg, credsRes.files ?? []);
-      setLoadedConfigFingerprint(
-        JSON.stringify({
-          routing: (cfg as Record<string, unknown>)?.routing ?? null,
-          'api-keys': (cfg as Record<string, unknown>)?.['api-keys'] ?? null,
-        })
-      );
+      setLoadedConfigFingerprint(buildRoutingFingerprint(cfg, credsRes.files ?? []));
       setBoard(nextBoard);
       setDraftSettings(nextBoard.settings);
       setDraftPriorities({});
@@ -296,18 +292,18 @@ export const RoutingScreen: React.FC = () => {
       });
     }
 
-    // Pre-save concurrent configuration change detection (snapshot comparison)
+    // Q04: Pre-save concurrent change detection covering BOTH config AND credential priorities/weights!
     try {
-      const latestCfg = await mgmtAdapter.getConfig();
-      const latestFp = JSON.stringify({
-        routing: (latestCfg as Record<string, unknown>)?.routing ?? null,
-        'api-keys': (latestCfg as Record<string, unknown>)?.['api-keys'] ?? null,
-      });
+      const [latestCfg, latestCreds] = await Promise.all([
+        mgmtAdapter.getConfig(),
+        mgmtAdapter.listCredentials(),
+      ]);
+      const latestFp = buildRoutingFingerprint(latestCfg, latestCreds.files ?? []);
       if (loadedConfigFingerprint && latestFp !== loadedConfigFingerprint) {
         setReviewOpen(false);
         setSaving(false);
         setError(
-          'Concurrent configuration change detected on CLIProxyAPI since this board loaded. No changes were applied — click Reload to fetch the latest configuration before editing.'
+          'Concurrent configuration or credential routing change detected on CLIProxyAPI since this board loaded. No changes were applied — click Reload Live Config to fetch the latest state before editing.'
         );
         return;
       }
@@ -315,7 +311,7 @@ export const RoutingScreen: React.FC = () => {
       setReviewOpen(false);
       setSaving(false);
       setError(
-        `Pre-save configuration check failed (no changes applied): ${
+        `Pre-save configuration/credential check failed (no changes applied): ${
           err instanceof Error ? err.message : String(err)
         }`
       );

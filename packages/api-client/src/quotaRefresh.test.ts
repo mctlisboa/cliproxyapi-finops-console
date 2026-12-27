@@ -4,9 +4,11 @@ import type { UpstreamAccountDTO } from '@cliproxy-finops/analytics-contracts';
 import {
   FIXED_PROVIDER_QUOTA_URLS,
   QuotaRefreshCoordinator,
+  computeCanonicalAccountKey,
   parseAntigravityQuotaSnapshots,
   parseClaudeQuotaSnapshots,
   parseCodexQuotaSnapshots,
+  resolveActiveProxyInstance,
   resolveCredentialIdentity,
   type ManagementCredentialFile,
   type ProxyApiCaller,
@@ -458,4 +460,106 @@ test('normalizePluginListResponse preserves menus, config_fields, quota and oaut
   assert.equal(norm.plugins.length, 1);
   assert.equal(norm.plugins[0].supportsQuota, true);
   assert.equal(norm.plugins[0].menus.length, 0);
+});
+
+test('Q03: Two proxies sharing identical credentials, different subscriptions & alternating heartbeat order never cross-attribute', async () => {
+  // Alternating heartbeat order: [proxy-eu, proxy-us] vs [proxy-us, proxy-eu]
+  const amb1 = resolveActiveProxyInstance({ collectorInstanceIds: ['proxy-eu', 'proxy-us'] });
+  const amb2 = resolveActiveProxyInstance({ collectorInstanceIds: ['proxy-us', 'proxy-eu'] });
+  assert.equal(amb1.status, 'ambiguous');
+  assert.equal(amb2.status, 'ambiguous');
+  assert.deepEqual(amb1.candidates, ['proxy-eu', 'proxy-us']);
+  assert.deepEqual(amb2.candidates, ['proxy-eu', 'proxy-us']);
+
+  // Single unambiguous instance auto-resolves
+  const single = resolveActiveProxyInstance({ collectorInstanceIds: ['proxy-eu'] });
+  assert.equal(single.status, 'resolved');
+  assert.equal(single.instanceId, 'proxy-eu');
+
+  // Authoritative management plugin config or explicit binding overrides alternating heartbeat order
+  const boundEu = resolveActiveProxyInstance({
+    explicitInstanceId: 'proxy-eu',
+    collectorInstanceIds: ['proxy-us', 'proxy-eu'],
+  });
+  const cfgUs = resolveActiveProxyInstance({
+    managementPluginInstanceId: 'proxy-us',
+    collectorInstanceIds: ['proxy-eu', 'proxy-us'],
+  });
+  assert.equal(boundEu.status, 'resolved');
+  assert.equal(boundEu.instanceId, 'proxy-eu');
+  assert.equal(cfgUs.status, 'resolved');
+  assert.equal(cfgUs.instanceId, 'proxy-us');
+
+  // Two proxies with IDENTICAL auth_id & auth_index linked to DIFFERENT subscriptions
+  const sharedAccounts: UpstreamAccountDTO[] = [
+    {
+      id: 'acct-eu-shared',
+      proxy_instance_id: 'proxy-eu',
+      provider_id: 'claude',
+      auth_id: 'shared-auth-01',
+      auth_index: 'idx-1',
+      account_label: 'seat@corp.com',
+      auth_type: 'oauth',
+      status: 'active',
+      first_seen_at_ms: 1000,
+      active_subscription_id: 'sub-eu',
+    },
+    {
+      id: 'acct-us-shared',
+      proxy_instance_id: 'proxy-us',
+      provider_id: 'claude',
+      auth_id: 'shared-auth-01',
+      auth_index: 'idx-1',
+      account_label: 'seat@corp.com',
+      auth_type: 'oauth',
+      status: 'active',
+      first_seen_at_ms: 1000,
+      active_subscription_id: 'sub-us',
+    },
+  ];
+  const cred: ManagementCredentialFile = {
+    name: 'claude.json',
+    type: 'claude',
+    auth_id: 'shared-auth-01',
+    auth_index: 'idx-1',
+  };
+
+  let callCount = 0;
+  const caller: ProxyApiCaller = {
+    async proxyApiCall() {
+      callCount++;
+      const util = callCount === 1 ? 20 : 70;
+      return { status_code: 200, body: { five_hour: { utilization: util, resets_at: '2026-12-27T22:00:00Z' } } };
+    },
+  };
+
+  const coord = new QuotaRefreshCoordinator();
+  const resEu = (
+    await coord.refreshCredentials(caller, [cred], sharedAccounts, {
+      proxyInstanceId: 'proxy-eu',
+      force: true,
+      maxRetries: 0,
+      sleep: async () => {},
+    })
+  )[0];
+  const resUs = (
+    await coord.refreshCredentials(caller, [cred], sharedAccounts, {
+      proxyInstanceId: 'proxy-us',
+      force: true,
+      maxRetries: 0,
+      sleep: async () => {},
+    })
+  )[0];
+
+  assert.equal(resEu.upstreamAccountId, 'acct-eu-shared');
+  assert.equal(resEu.subscriptionId, 'sub-eu');
+  assert.equal(resEu.snapshots[0].remaining_pct, 80);
+
+  assert.equal(resUs.upstreamAccountId, 'acct-us-shared');
+  assert.equal(resUs.subscriptionId, 'sub-us');
+  assert.equal(resUs.snapshots[0].remaining_pct, 30);
+
+  // Verify reconcileAccountId migrates cache entry cleanly without duplicates
+  const tempKey = computeCanonicalAccountKey({ proxyInstanceId: 'proxy-eu', providerId: 'codex', authId: 'idle-1' });
+  assert.equal(coord.reconcileAccountId(tempKey, 'acct-codex-canon'), 'acct:acct-codex-canon');
 });

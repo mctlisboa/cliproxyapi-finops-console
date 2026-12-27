@@ -61,6 +61,147 @@ export type QuotaRefreshOutcome =
   | 'error'
   | 'cached';
 
+export type ProxyInstanceResolutionSource =
+  | 'explicit_binding'
+  | 'management_config'
+  | 'server_id'
+  | 'single_known_instance'
+  | 'ambiguous_multiple'
+  | 'local_only';
+
+export interface ProxyInstanceResolution {
+  status: 'resolved' | 'ambiguous';
+  instanceId: string;
+  source: ProxyInstanceResolutionSource;
+  candidates: string[];
+  reason?: string;
+}
+
+/**
+ * Resolves the active proxy_instance_id for a Management API connection without
+ * relying on heartbeat arrival order (`collectors[0]`) (Q03).
+ *
+ * Precedence:
+ *   1. Explicit operator binding for this management connection.
+ *   2. Authoritative instance ID read directly from the connected proxy's
+ *      Usage Observer plugin config / health (`proxy_instance_id`).
+ *   3. Exact match of the proxy's `/server/server-id` against known instances.
+ *   4. Single unambiguous known instance across collectors & upstream accounts.
+ *   5. When >1 known instances exist with no binding or config match -> `ambiguous`
+ *      (blocks persistence writes while preserving read-only visibility).
+ */
+export function resolveActiveProxyInstance(params: {
+  explicitInstanceId?: string | null;
+  managementPluginInstanceId?: string | null;
+  managementServerId?: string | null;
+  collectorInstanceIds?: readonly string[];
+  accountInstanceIds?: readonly string[];
+}): ProxyInstanceResolution {
+  const candidates = Array.from(
+    new Set(
+      [...(params.collectorInstanceIds ?? []), ...(params.accountInstanceIds ?? [])]
+        .map((id) => (id ?? '').trim())
+        .filter(Boolean)
+    )
+  ).sort();
+
+  const explicit = (params.explicitInstanceId ?? '').trim();
+  if (explicit) {
+    return {
+      status: 'resolved',
+      instanceId: explicit,
+      source: 'explicit_binding',
+      candidates,
+    };
+  }
+
+  const fromPlugin = (params.managementPluginInstanceId ?? '').trim();
+  if (fromPlugin) {
+    return {
+      status: 'resolved',
+      instanceId: fromPlugin,
+      source: 'management_config',
+      candidates,
+    };
+  }
+
+  const serverId = (params.managementServerId ?? '').trim();
+  if (serverId && candidates.includes(serverId)) {
+    return {
+      status: 'resolved',
+      instanceId: serverId,
+      source: 'server_id',
+      candidates,
+    };
+  }
+
+  if (candidates.length === 1) {
+    return {
+      status: 'resolved',
+      instanceId: candidates[0],
+      source: 'single_known_instance',
+      candidates,
+    };
+  }
+
+  if (candidates.length > 1) {
+    return {
+      status: 'ambiguous',
+      instanceId: '',
+      source: 'ambiguous_multiple',
+      candidates,
+      reason: `Multiple proxy instances (${candidates.join(', ')}) report to Analytics. Bind this management connection to a specific proxy instance before persisting quota snapshots.`,
+    };
+  }
+
+  return {
+    status: 'resolved',
+    instanceId: serverId || 'local-management',
+    source: 'local_only',
+    candidates: [],
+  };
+}
+
+/**
+ * Single canonical account key shared across stored snapshots, live refresh
+ * snapshots, credential inventory, refresh results, coordinator cache, and
+ * fleet quota rows (Q01).
+ *
+ * - Canonical persisted accounts always use `acct:<upstream_account_id>`.
+ * - Unregistered/idle credentials always use `cred:<instance>:<provider>:<discriminator>`
+ *   where `<discriminator>` is the exact stable identifier (auth_id -> auth_index ->
+ *   account_id -> file_name; NEVER email or display label).
+ */
+export function computeCanonicalAccountKey(input: {
+  upstreamAccountId?: string | null;
+  proxyInstanceId?: string | null;
+  providerId?: string | null;
+  authId?: string | null;
+  authIndex?: string | null;
+  accountId?: string | null;
+  fileName?: string | null;
+  reconciledMap?: ReadonlyMap<string, string>;
+}): string {
+  const upstreamId = (input.upstreamAccountId ?? '').trim();
+  if (upstreamId) {
+    return `acct:${upstreamId}`;
+  }
+  const inst = (input.proxyInstanceId ?? '').trim() || '_';
+  const prov = (input.providerId ?? '').trim().toLowerCase() || 'unknown';
+  const disc =
+    (input.authId ?? '').trim() ||
+    (input.authIndex ?? '').trim() ||
+    (input.accountId ?? '').trim() ||
+    (input.fileName ?? '').trim() ||
+    'unknown';
+  const tempKey = `cred:${inst}:${prov}:${disc}`;
+  const reconciled = input.reconciledMap?.get(tempKey);
+  if (reconciled) {
+    return reconciled.startsWith('acct:') ? reconciled : `acct:${reconciled}`;
+  }
+  return tempKey;
+}
+
 export interface ManagementCredentialFile {
   name: string;
   id?: string;
@@ -448,8 +589,14 @@ export function resolveCredentialIdentity(
     return true;
   });
 
-  const stableDiscriminator = authId || authIndex || accountId || fileName || 'unknown';
-  const credentialKey = `${instFilter || 'default'}:${providerId}:${stableDiscriminator}`;
+  const tempCredentialKey = computeCanonicalAccountKey({
+    proxyInstanceId: instFilter,
+    providerId,
+    authId,
+    authIndex,
+    accountId,
+    fileName,
+  });
 
   const tryExactStep = (
     stepName: string,
@@ -487,9 +634,9 @@ export function resolveCredentialIdentity(
       identityStatus: 'ambiguous',
       ambiguityReason: resolved.ambiguous,
       proxyInstanceId: instFilter,
-      credentialKey,
+      credentialKey: tempCredentialKey,
       upstreamAccountId: '',
-      localAccountKey: credentialKey,
+      localAccountKey: tempCredentialKey,
       subscriptionId: '',
       accountLabel,
       authId: authId || fileName,
@@ -503,9 +650,9 @@ export function resolveCredentialIdentity(
     return {
       identityStatus: 'matched',
       proxyInstanceId: m.proxy_instance_id || instFilter,
-      credentialKey,
+      credentialKey: tempCredentialKey,
       upstreamAccountId: m.id,
-      localAccountKey: m.id,
+      localAccountKey: computeCanonicalAccountKey({ upstreamAccountId: m.id }),
       subscriptionId: m.active_subscription_id ?? '',
       accountLabel: m.account_label || accountLabel,
       authId: m.auth_id || authId || fileName,
@@ -517,9 +664,9 @@ export function resolveCredentialIdentity(
   return {
     identityStatus: 'idle_unregistered',
     proxyInstanceId: instFilter,
-    credentialKey,
+    credentialKey: tempCredentialKey,
     upstreamAccountId: '',
-    localAccountKey: credentialKey,
+    localAccountKey: tempCredentialKey,
     subscriptionId: '',
     accountLabel,
     authId: authId || fileName,
@@ -946,21 +1093,75 @@ interface AccountWindowCache {
 
 export class QuotaRefreshCoordinator {
   private readonly cache = new Map<string, AccountWindowCache>();
+  /** Maps temporary credential keys (`cred:...`) to canonical account keys (`acct:...`) after persistence (Q01). */
+  private readonly reconciledKeys = new Map<string, string>();
+
+  private resolveCacheKey(rawKey: string): string {
+    return this.reconciledKeys.get(rawKey) ?? rawKey;
+  }
 
   private getOrCreateCache(key: string): AccountWindowCache {
-    let entry = this.cache.get(key);
+    const resolved = this.resolveCacheKey(key);
+    let entry = this.cache.get(resolved);
     if (!entry) {
       entry = { lastSuccessMs: null, planType: null, windows: new Map() };
-      this.cache.set(key, entry);
+      this.cache.set(resolved, entry);
     }
     return entry;
+  }
+
+  /**
+   * Reconciles a temporary credential key with its canonical Analytics
+   * `upstream_account_id` immediately after persistence, merging cached windows
+   * without leaving duplicate cache entries (Q01).
+   */
+  public reconcileAccountId(tempKey: string, canonicalAccountId: string): string {
+    const canonKey = computeCanonicalAccountKey({ upstreamAccountId: canonicalAccountId });
+    if (!tempKey || tempKey === canonKey) return canonKey;
+    this.reconciledKeys.set(tempKey, canonKey);
+    const oldEntry = this.cache.get(tempKey);
+    if (oldEntry) {
+      const target = this.getOrCreateCache(canonKey);
+      for (const [wk, snap] of oldEntry.windows) {
+        const updatedSnap: QuotaSnapshotDTO = {
+          ...snap,
+          upstream_account_id: canonicalAccountId,
+        };
+        const prev = target.windows.get(wk);
+        if (!prev || updatedSnap.observed_at_ms >= prev.observed_at_ms) {
+          target.windows.set(wk, updatedSnap);
+        }
+      }
+      if (
+        oldEntry.lastSuccessMs !== null &&
+        (target.lastSuccessMs === null || oldEntry.lastSuccessMs > target.lastSuccessMs)
+      ) {
+        target.lastSuccessMs = oldEntry.lastSuccessMs;
+      }
+      if (!target.planType && oldEntry.planType) {
+        target.planType = oldEntry.planType;
+      }
+      this.cache.delete(tempKey);
+    }
+    return canonKey;
+  }
+
+  public getReconciledMap(): ReadonlyMap<string, string> {
+    return this.reconciledKeys;
   }
 
   public seedKnownSnapshots(snapshots: readonly QuotaSnapshotDTO[]): void {
     for (const s of snapshots) {
       if (!isSnapshotValidReading(s)) continue;
-      const acctKey = s.upstream_account_id;
-      if (!acctKey) continue;
+      const acctKey = computeCanonicalAccountKey({
+        upstreamAccountId: s.upstream_account_id,
+        proxyInstanceId: s.proxy_instance_id,
+        providerId: s.provider_id,
+        authId: s.auth_id,
+        authIndex: s.auth_index,
+        accountId: s.account_id,
+        reconciledMap: this.reconciledKeys,
+      });
       const entry = this.getOrCreateCache(acctKey);
       const wk = windowDedupKey(s);
       const prev = entry.windows.get(wk);
@@ -976,6 +1177,7 @@ export class QuotaRefreshCoordinator {
 
   public clearCache(): void {
     this.cache.clear();
+    this.reconciledKeys.clear();
   }
 
   public async refreshCredentials(
@@ -1016,7 +1218,11 @@ export class QuotaRefreshCoordinator {
           upstreamAccounts,
           proxyInstanceId
         );
-        const cacheKey = identity.localAccountKey;
+        const reconciledKey = this.resolveCacheKey(identity.localAccountKey);
+        const resolvedUpstreamId =
+          identity.upstreamAccountId ||
+          (reconciledKey.startsWith('acct:') ? reconciledKey.slice(5) : '');
+        const cacheKey = reconciledKey;
         const cached = this.cache.get(cacheKey);
         const priorWindows = cached ? Array.from(cached.windows.values()) : [];
         const priorLastGoodMs = cached?.lastSuccessMs ?? null;
@@ -1100,7 +1306,7 @@ export class QuotaRefreshCoordinator {
           const retryOpts = { timeoutMs, maxRetries, baseBackoffMs, sleep: sleepFn };
           const meta: BaseSnapshotMeta = {
             proxyInstanceId: identity.proxyInstanceId,
-            upstreamAccountId: identity.upstreamAccountId,
+            upstreamAccountId: resolvedUpstreamId,
             subscriptionId: identity.subscriptionId,
             providerId,
             accountLabel: identity.accountLabel,
@@ -1243,7 +1449,7 @@ export class QuotaRefreshCoordinator {
               providerId,
               proxyInstanceId: identity.proxyInstanceId,
               identityStatus: identity.identityStatus,
-              upstreamAccountId: identity.upstreamAccountId,
+              upstreamAccountId: resolvedUpstreamId,
               subscriptionId: identity.subscriptionId,
               accountLabel: identity.accountLabel,
               status: 'ok',
@@ -1282,7 +1488,7 @@ export class QuotaRefreshCoordinator {
             providerId,
             proxyInstanceId: identity.proxyInstanceId,
             identityStatus: identity.identityStatus,
-            upstreamAccountId: identity.upstreamAccountId,
+            upstreamAccountId: resolvedUpstreamId,
             subscriptionId: identity.subscriptionId,
             accountLabel: identity.accountLabel,
             status: 'ok',

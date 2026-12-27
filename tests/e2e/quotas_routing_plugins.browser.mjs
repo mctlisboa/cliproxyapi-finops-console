@@ -691,9 +691,13 @@ async function main() {
       const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.toLowerCase().includes('continue with management'));
       if (btn) btn.click();
     })()`);
-    await cdp.waitForText('Management-only mode');
+    await cdp.waitForText('Connected Credentials (2 of 2)');
     await cdp.evalJS(`document.querySelector('[data-testid="quota-refresh-live-btn"]').click()`);
-    await cdp.waitForText('65% left');
+    const mgmtOnlyRefreshed = await cdp.waitForText('65% left');
+    assert.ok(
+      mgmtOnlyRefreshed.includes('Connected Credentials (2 of 2)'),
+      'Q01 Management-only: refreshing 2 credentials MUST remain exactly 2 rows (zero duplicates)'
+    );
     assert.equal(
       state.analyticsQuotaWrites.length,
       writesBeforeMgmtOnly,

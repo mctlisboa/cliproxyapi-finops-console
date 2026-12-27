@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Flex, Icon, Label, Select, Text } from '@gravity-ui/uikit';
 import { ArrowsRotateLeft, ShieldCheck } from '@gravity-ui/icons';
-import type { QuotaSnapshotDTO } from '@cliproxy-finops/analytics-contracts';
+import type { QuotaSnapshotDTO, SubscriptionDTO } from '@cliproxy-finops/analytics-contracts';
 import {
   QuotaRefreshCoordinator,
-  detectQuotaProvider,
-  resolveCredentialIdentity,
+  computeCanonicalAccountKey,
+  resolveActiveProxyInstance,
   type CredentialQuotaRefreshResult,
   type ManagementCredentialFile,
 } from '@cliproxy-finops/api-client';
@@ -16,70 +16,15 @@ import {
   formatCountdown,
   formatLocalResetTime,
   formatObservationAge,
-  normalizeQuotaWindow,
-  sortNormalizedWindows,
   type NormalizedQuotaWindow,
 } from '../utils/quotaDisplay';
+import {
+  buildFleetQuotaModel,
+  type FleetSeatRow,
+} from '../utils/quotaFleet';
+import { extractConfiguredPluginConfigs } from '../utils/routingBoard';
 
-type SeatFleetStatus = 'exhausted' | 'constrained' | 'available' | 'stale' | 'unknown';
 type QuotaSortMode = 'remaining_asc' | 'reset_asc' | 'name_asc';
-
-interface FleetSeatRow {
-  key: string;
-  isSubscription: boolean;
-  subscriptionId: string;
-  upstreamAccountIds: string[];
-  title: string;
-  providerId: string;
-  planType: string;
-  accountLabel: string;
-  snapshots: QuotaSnapshotDTO[];
-  planWindows: NormalizedQuotaWindow[];
-  fiveHourLeft: NormalizedQuotaWindow | null;
-  sevenDayLeft: NormalizedQuotaWindow | null;
-  monthlyLeft: NormalizedQuotaWindow | null;
-  mostConstrained: NormalizedQuotaWindow | null;
-  minRemainingPct: number | null;
-  nearestResetMs: number | null;
-  lastObservedAtMs: number | null;
-  fleetStatus: SeatFleetStatus;
-  statusLabel: string;
-  refreshResult?: CredentialQuotaRefreshResult;
-  matchingCredNames: string[];
-}
-
-function deriveSeatFleetStatus(
-  planWindows: readonly NormalizedQuotaWindow[],
-  fiveHour: NormalizedQuotaWindow | null,
-  sevenDay: NormalizedQuotaWindow | null,
-  monthly: NormalizedQuotaWindow | null
-): { status: SeatFleetStatus; label: string } {
-  if (planWindows.length === 0) {
-    return { status: 'unknown', label: 'Awaiting refresh' };
-  }
-  const freshValid = planWindows.filter(
-    (w) => !w.isExpired && !w.isStale && w.remainingPct !== null
-  );
-  if (freshValid.length === 0) {
-    const anyValid = planWindows.some((w) => w.remainingPct !== null);
-    if (!anyValid) return { status: 'unknown', label: 'Unavailable' };
-    return { status: 'stale', label: planWindows.every((w) => w.isExpired) ? 'Reset elapsed' : 'Stale (>30m)' };
-  }
-  const exhausted = freshValid.find((w) => w.isRejected || (w.remainingPct ?? 100) <= 0);
-  if (exhausted) {
-    return { status: 'exhausted', label: `${exhausted.shortLabel} exhausted` };
-  }
-  const constrained = freshValid.find((w) => (w.remainingPct ?? 100) <= 25);
-  if (constrained) {
-    return { status: 'constrained', label: `${constrained.shortLabel} constrained` };
-  }
-  const hasModelSpecificOnly =
-    !fiveHour && !sevenDay && !monthly && freshValid.some((w) => Boolean(w.modelScopeLabel));
-  if (hasModelSpecificOnly) {
-    return { status: 'available', label: 'Model-specific' };
-  }
-  return { status: 'available', label: 'Available' };
-}
 
 function formatCellWindow(w: NormalizedQuotaWindow | null): React.ReactNode {
   if (!w) return <Text variant="body-1" color="secondary">—</Text>;
@@ -100,10 +45,28 @@ function formatCellWindow(w: NormalizedQuotaWindow | null): React.ReactNode {
   );
 }
 
+function statusTheme(
+  status: FleetSeatRow['fleetStatus']
+): 'danger' | 'warning' | 'success' | 'normal' {
+  switch (status) {
+    case 'exhausted':
+      return 'danger';
+    case 'partially_restricted':
+    case 'constrained':
+    case 'stale':
+      return 'warning';
+    case 'available':
+      return 'success';
+    default:
+      return 'normal';
+  }
+}
+
 export const QuotasScreen: React.FC = () => {
   const {
     dataMode,
     accessMode,
+    connection,
     analyticsClient,
     mgmtAdapter,
     mgmtCaps,
@@ -120,14 +83,22 @@ export const QuotasScreen: React.FC = () => {
   const hasAnalytics = accessMode === 'full' || accessMode === 'analytics_only';
   const hasManagement = accessMode === 'full' || accessMode === 'management_only';
 
-  const activeProxyInstanceId = liveHealth?.collectors?.[0]?.proxy_instance_id ?? '';
+  const bindingStorageKey = `cpa_proxy_instance_binding::${connection.proxyBaseUrl || 'local'}`;
 
   const coordinatorRef = useRef<QuotaRefreshCoordinator>(new QuotaRefreshCoordinator());
+  const [reconcileVersion, setReconcileVersion] = useState(0);
 
   const [storedQuotas, setStoredQuotas] = useState<QuotaSnapshotDTO[]>([]);
   const [liveRefreshSnapshots, setLiveRefreshSnapshots] = useState<QuotaSnapshotDTO[]>([]);
   const [refreshResults, setRefreshResults] = useState<Record<string, CredentialQuotaRefreshResult>>({});
   const [mgmtCredentials, setMgmtCredentials] = useState<ManagementCredentialFile[]>([]);
+  const [mgmtPluginInstanceId, setMgmtPluginInstanceId] = useState<string>('');
+  const [mgmtServerId, setMgmtServerId] = useState<string>('');
+  const [explicitInstanceId, setExplicitInstanceId] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    return window.sessionStorage.getItem(bindingStorageKey) ?? '';
+  });
+
   const [loadingStored, setLoadingStored] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [refreshingSeatKey, setRefreshingSeatKey] = useState<string | null>(null);
@@ -139,15 +110,30 @@ export const QuotasScreen: React.FC = () => {
   const [sortMode, setSortMode] = useState<QuotaSortMode>('remaining_asc');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
+  // Reset all server-scoped quota state whenever server connection changes
   useEffect(() => {
     coordinatorRef.current.clearCache();
+    setReconcileVersion((v) => v + 1);
     setStoredQuotas([]);
     setLiveRefreshSnapshots([]);
     setRefreshResults({});
     setMgmtCredentials([]);
+    setMgmtPluginInstanceId('');
+    setMgmtServerId('');
     setLoadError(null);
     setNotice(null);
-  }, [connectionVersion]);
+    if (typeof window !== 'undefined') {
+      setExplicitInstanceId(window.sessionStorage.getItem(bindingStorageKey) ?? '');
+    }
+  }, [connectionVersion, bindingStorageKey]);
+
+  const handleBindProxyInstance = (nextId: string) => {
+    setExplicitInstanceId(nextId);
+    if (typeof window !== 'undefined') {
+      if (nextId) window.sessionStorage.setItem(bindingStorageKey, nextId);
+      else window.sessionStorage.removeItem(bindingStorageKey);
+    }
+  };
 
   useEffect(() => {
     const t = setInterval(() => setNowMs(Date.now()), 30_000);
@@ -170,22 +156,27 @@ export const QuotasScreen: React.FC = () => {
     }
   }, [dataMode, hasAnalytics, analyticsClient]);
 
-  // Read-only credential list for per-seat refresh matching when Management is connected
+  // Q03: Read management credential inventory + authoritative proxy instance metadata
+  // directly from the active Management API connection (never guessing from collectors[0]!).
   useEffect(() => {
     if (dataMode !== 'live' || !hasManagement || (!mgmtCaps && accessMode !== 'management_only')) {
       return;
     }
     let cancelled = false;
-    mgmtAdapter
-      .listCredentials()
-      .then((res) => {
-        if (!cancelled) {
-          setMgmtCredentials((res.files ?? []) as unknown as ManagementCredentialFile[]);
-        }
-      })
-      .catch(() => {
-        // Non-fatal: explicit Refresh will retry and surface any error
-      });
+    Promise.all([
+      mgmtAdapter.listCredentials().catch(() => ({ files: [] })),
+      mgmtAdapter.getConfig().catch(() => ({})),
+      mgmtAdapter.getServerId().catch(() => ({ server_id: '' })),
+    ]).then(([credsRes, cfgRes, srvRes]) => {
+      if (cancelled) return;
+      setMgmtCredentials((credsRes.files ?? []) as unknown as ManagementCredentialFile[]);
+      const pluginCfgs = extractConfiguredPluginConfigs(cfgRes);
+      const obsCfg = pluginCfgs['finops-usage-observer'] ?? {};
+      const fromCfg = typeof obsCfg.proxy_instance_id === 'string' ? obsCfg.proxy_instance_id.trim() : '';
+      setMgmtPluginInstanceId(fromCfg);
+      const sid = typeof srvRes.server_id === 'string' ? srvRes.server_id.trim() : '';
+      setMgmtServerId(sid);
+    });
     return () => {
       cancelled = true;
     };
@@ -196,6 +187,22 @@ export const QuotasScreen: React.FC = () => {
       void loadStoredQuotas();
     }
   }, [dataMode, hasAnalytics, loadStoredQuotas]);
+
+  // Q03: Explicit, heartbeat-order-independent proxy instance resolution
+  const instanceResolution = useMemo(
+    () =>
+      resolveActiveProxyInstance({
+        explicitInstanceId,
+        managementPluginInstanceId: mgmtPluginInstanceId,
+        managementServerId: mgmtServerId,
+        collectorInstanceIds: (liveHealth?.collectors ?? []).map((c) => c.proxy_instance_id),
+        accountInstanceIds: liveUpstreamAccounts.map((a) => a.proxy_instance_id),
+      }),
+    [explicitInstanceId, mgmtPluginInstanceId, mgmtServerId, liveHealth, liveUpstreamAccounts]
+  );
+
+  const activeProxyInstanceId = instanceResolution.instanceId;
+  const instanceAmbiguous = hasAnalytics && instanceResolution.status === 'ambiguous';
 
   const handleBackfillFromHeaders = async () => {
     if (!hasAnalytics) return;
@@ -221,6 +228,7 @@ export const QuotasScreen: React.FC = () => {
     else setRefreshingAll(true);
     setNotice(null);
     setLoadError(null);
+
     try {
       const credsRes = await mgmtAdapter.listCredentials();
       const allFiles = (credsRes.files ?? []) as unknown as ManagementCredentialFile[];
@@ -233,7 +241,7 @@ export const QuotasScreen: React.FC = () => {
       const results = await coordinatorRef.current.refreshCredentials(
         mgmtAdapter,
         selectedFiles,
-        hasAnalytics ? liveUpstreamAccounts : [],
+        hasAnalytics && !instanceAmbiguous ? liveUpstreamAccounts : [],
         {
           proxyInstanceId: activeProxyInstanceId,
           force: true,
@@ -241,53 +249,135 @@ export const QuotasScreen: React.FC = () => {
         }
       );
 
+      // Pair every fresh snapshot with its originating temporary credentialKey so
+      // resolved_account_ids from POST /api/v1/quotas/batch reconciles identity immediately (Q01)!
+      const freshWithOrigin: Array<{ snap: QuotaSnapshotDTO; tempKey: string }> = [];
+      for (const r of results) {
+        if (r.status === 'ok' && r.freshSnapshots.length > 0) {
+          for (const snap of r.freshSnapshots) {
+            freshWithOrigin.push({ snap, tempKey: r.credentialKey });
+          }
+        }
+      }
+
+      let persistedNote = '';
+      const reconciledPairs = new Map<string, string>(); // tempKey -> canonical upstream_account_id
+
+      if (hasAnalytics && freshWithOrigin.length > 0) {
+        if (instanceAmbiguous) {
+          // Q03: Block ambiguous persistence writes while retaining read-only visibility!
+          persistedNote =
+            ' Persistence blocked: bind this management connection to a specific proxy instance above to persist snapshots.';
+        } else {
+          const batchRes = await analyticsClient.recordQuotaSnapshotsBatch(
+            freshWithOrigin.map((x) => x.snap)
+          );
+          const resolvedIds = batchRes.resolved_account_ids ?? [];
+          for (let i = 0; i < freshWithOrigin.length; i++) {
+            const canonId = resolvedIds[i];
+            if (canonId) {
+              reconciledPairs.set(freshWithOrigin[i].tempKey, canonId);
+              coordinatorRef.current.reconcileAccountId(freshWithOrigin[i].tempKey, canonId);
+            }
+          }
+          if (reconciledPairs.size > 0) {
+            setReconcileVersion((v) => v + 1);
+          }
+
+          if (batchRes.failed && batchRes.failed > 0) {
+            const firstErr = batchRes.errors?.[0]?.error ?? 'validation error';
+            setLoadError(
+              `Persisted ${batchRes.recorded} snapshot(s), but ${batchRes.failed} failed (${firstErr}).`
+            );
+          } else {
+            persistedNote = ` Persisted ${batchRes.recorded} sanitized snapshot(s) to Analytics.`;
+          }
+        }
+      } else if (!hasAnalytics) {
+        persistedNote =
+          ' Displayed directly from Proxy Management (zero Analytics writes in Management-only mode).';
+      }
+
+      // Reconcile refreshResults & liveRefreshSnapshots using the canonical account key (Q01)
+      const reconciledMap = coordinatorRef.current.getReconciledMap();
+
       setRefreshResults((prev) => {
-        const next = { ...prev };
+        const next: Record<string, CredentialQuotaRefreshResult> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          const mapped = reconciledMap.get(k);
+          const canonId = mapped?.startsWith('acct:') ? mapped.slice(5) : v.upstreamAccountId;
+          const nextKey = mapped ?? k;
+          next[nextKey] = canonId ? { ...v, upstreamAccountId: canonId } : v;
+        }
         for (const r of results) {
-          next[r.upstreamAccountId || r.credentialKey] = r;
+          const canonId = reconciledPairs.get(r.credentialKey) ?? r.upstreamAccountId;
+          const canonKey = computeCanonicalAccountKey({
+            upstreamAccountId: canonId,
+            proxyInstanceId: r.proxyInstanceId || activeProxyInstanceId,
+            providerId: r.providerId,
+            fileName: r.credentialName,
+            reconciledMap,
+          });
+          const key = canonId ? `acct:${canonId}` : r.credentialKey;
+          next[key] = {
+            ...r,
+            upstreamAccountId: canonId || '',
+            snapshots: r.snapshots.map((s) =>
+              canonId ? { ...s, upstream_account_id: canonId } : s
+            ),
+          };
+          void canonKey;
         }
         return next;
       });
 
-      const freshToPersist: QuotaSnapshotDTO[] = [];
-      const displayUpdates: QuotaSnapshotDTO[] = [];
-      for (const r of results) {
-        displayUpdates.push(...r.snapshots);
-        if (r.status === 'ok' && r.freshSnapshots.length > 0) {
-          freshToPersist.push(...r.freshSnapshots);
-        }
-      }
-
-      setLiveRefreshSnapshots((prev) => {
-        const map = new Map<string, QuotaSnapshotDTO>();
-        const keyOf = (s: QuotaSnapshotDTO) =>
-          `${s.upstream_account_id || s.auth_id || s.account_label}|${s.window_kind}|${s.unit_label || 'percent'}|${s.model_scope || '*'}`;
-        for (const s of prev) map.set(keyOf(s), s);
-        for (const s of displayUpdates) {
-          const k = keyOf(s);
-          const existing = map.get(k);
-          if (!existing || s.observed_at_ms >= existing.observed_at_ms) {
-            map.set(k, s);
+      if (hasAnalytics && !instanceAmbiguous && freshWithOrigin.length > 0) {
+        // Reload authoritative stored quotas + upstream accounts from Analytics and clear
+        // superseded temporary liveRefreshSnapshots so ZERO duplicate rows can ever appear!
+        await Promise.all([loadStoredQuotas(), refreshLive()]);
+        setLiveRefreshSnapshots((prev) =>
+          prev
+            .map((s) => {
+              const tempK = computeCanonicalAccountKey({
+                upstreamAccountId: s.upstream_account_id,
+                proxyInstanceId: s.proxy_instance_id || activeProxyInstanceId,
+                providerId: s.provider_id,
+                authId: s.auth_id,
+                authIndex: s.auth_index,
+                accountId: s.account_id,
+              });
+              const resolved = reconciledPairs.get(tempK);
+              return resolved ? { ...s, upstream_account_id: resolved } : s;
+            })
+            .filter((s) => Boolean(s.upstream_account_id))
+        );
+      } else {
+        // Management-only or ambiguous read-only preview: store merged snapshots under ONE canonical key
+        const displayUpdates = results.flatMap((r) => r.snapshots);
+        setLiveRefreshSnapshots((prev) => {
+          const map = new Map<string, QuotaSnapshotDTO>();
+          const keyOf = (s: QuotaSnapshotDTO) => {
+            const ak = computeCanonicalAccountKey({
+              upstreamAccountId: s.upstream_account_id,
+              proxyInstanceId: s.proxy_instance_id || activeProxyInstanceId,
+              providerId: s.provider_id,
+              authId: s.auth_id,
+              authIndex: s.auth_index,
+              accountId: s.account_id,
+              reconciledMap,
+            });
+            return `${ak}|${s.window_kind}|${s.unit_label || 'percent'}|${s.model_scope || '*'}`;
+          };
+          for (const s of prev) map.set(keyOf(s), s);
+          for (const s of displayUpdates) {
+            const k = keyOf(s);
+            const existing = map.get(k);
+            if (!existing || s.observed_at_ms >= existing.observed_at_ms) {
+              map.set(k, s);
+            }
           }
-        }
-        return Array.from(map.values());
-      });
-
-      let persistedNote = '';
-      if (hasAnalytics && freshToPersist.length > 0) {
-        const batchRes = await analyticsClient.recordQuotaSnapshotsBatch(freshToPersist);
-        await loadStoredQuotas();
-        void refreshLive();
-        if (batchRes.failed && batchRes.failed > 0) {
-          const firstErr = batchRes.errors?.[0]?.error ?? 'validation error';
-          setLoadError(
-            `Persisted ${batchRes.recorded} snapshot(s), but ${batchRes.failed} failed (${firstErr}).`
-          );
-        } else {
-          persistedNote = ` Persisted ${batchRes.recorded} sanitized snapshot(s) to Analytics.`;
-        }
-      } else if (!hasAnalytics) {
-        persistedNote = ' Displayed directly from Proxy Management (zero Analytics writes in Management-only mode).';
+          return Array.from(map.values());
+        });
       }
 
       const okCount = results.filter((r) => r.status === 'ok').length;
@@ -304,405 +394,246 @@ export const QuotasScreen: React.FC = () => {
     }
   };
 
-  // Merge all stored + live refreshed snapshots (latest observed_at wins per account/window/unit/scope)
-  const mergedSnapshots = useMemo<QuotaSnapshotDTO[]>(() => {
-    if (dataMode === 'synthetic') {
-      const out: QuotaSnapshotDTO[] = [];
-      for (const s of syntheticSnapshot.subscriptions) {
-        for (const qw of s.subscription.quotaWindows) {
-          out.push({
-            upstream_account_id: `acct-${s.subscription.id}`,
-            subscription_id: s.subscription.id,
-            subscription_name: s.subscription.name,
-            provider_id: s.subscription.providerId,
-            account_label: s.subscription.name,
-            observed_at_ms: nowMs - 45_000,
-            window_kind: qw.windowKind,
-            model_scope: qw.modelScope || '*',
-            provenance: qw.provenance,
-            utilization_pct: qw.utilizationPct,
-            remaining_pct: qw.utilizationPct != null ? 100 - qw.utilizationPct : null,
-            remaining_units: qw.remainingUnits ?? null,
-            limit_units: qw.limitUnits ?? null,
-            unit_label: qw.unitLabel || 'percent',
-            resets_at_ms: qw.resetsAtMs ?? null,
-            rate_limited: (qw.utilizationPct ?? 0) >= 100,
-          });
-        }
-      }
-      return out;
-    }
-
-    const byKey = new Map<string, QuotaSnapshotDTO>();
-    const consider = (q: QuotaSnapshotDTO) => {
-      const acctKey = q.upstream_account_id || `${q.provider_id || ''}:${q.auth_id || q.auth_index || q.account_label || ''}`;
-      const key = `${acctKey}|${q.window_kind}|${q.unit_label || 'percent'}|${q.model_scope || '*'}`;
-      const prev = byKey.get(key);
-      if (!prev || q.observed_at_ms >= prev.observed_at_ms) {
-        byKey.set(key, q);
-      }
-    };
-    for (const q of storedQuotas) consider(q);
-    for (const q of liveRefreshSnapshots) consider(q);
-    return Array.from(byKey.values());
-  }, [dataMode, syntheticSnapshot, storedQuotas, liveRefreshSnapshots, nowMs]);
-
-  // P1.2: Start from the COMPLETE subscription inventory so ZERO subscriptions can ever disappear!
-  // Attach snapshots, linked upstream accounts, and matching management credentials.
-  const allSeatRows = useMemo<FleetSeatRow[]>(() => {
-    const rowsByKey = new Map<string, FleetSeatRow>();
-
-    // Map management credentials -> resolved identity for per-seat refresh matching
-    const credByAcctId = new Map<string, string[]>();
-    const credBySubId = new Map<string, string[]>();
-    const unassignedCreds: Array<{
-      file: ManagementCredentialFile;
-      providerId: string;
-      key: string;
-      label: string;
-    }> = [];
-
-    for (const file of mgmtCredentials) {
-      if (file.disabled === true) continue;
-      const prov = detectQuotaProvider(file);
-      if (!prov) continue;
-      const ident = resolveCredentialIdentity(
-        file,
-        prov,
-        hasAnalytics ? liveUpstreamAccounts : [],
-        activeProxyInstanceId
-      );
-      if (ident.upstreamAccountId) {
-        const list = credByAcctId.get(ident.upstreamAccountId) ?? [];
-        list.push(file.name);
-        credByAcctId.set(ident.upstreamAccountId, list);
-      }
-      if (ident.subscriptionId) {
-        const list = credBySubId.get(ident.subscriptionId) ?? [];
-        list.push(file.name);
-        credBySubId.set(ident.subscriptionId, list);
-      } else if (!ident.upstreamAccountId) {
-        unassignedCreds.push({
-          file,
-          providerId: prov,
-          key: ident.credentialKey,
-          label: ident.accountLabel,
+  // Synthetic data conversion for Demo mode
+  const syntheticInputs = useMemo(() => {
+    if (dataMode !== 'synthetic') return null;
+    const subs: SubscriptionDTO[] = syntheticSubscriptions.map((s) => ({
+      id: s.id,
+      name: s.name,
+      provider_id: s.providerId,
+      plan_name: s.planName,
+      billing_mode: s.billingMode,
+      currency: s.currency ?? 'USD',
+      monthly_fee_micros: s.monthlyFeeMicros,
+      overage_micros: s.overageMicros,
+      billing_frequency: s.billingFrequency,
+      billing_anchor_day: s.billingAnchorDay,
+      cost_provenance: s.costProvenance,
+      allocation_method: s.allocationMethod,
+      labels: s.labels,
+    }));
+    const snaps: QuotaSnapshotDTO[] = [];
+    for (const s of syntheticSnapshot.subscriptions) {
+      for (const qw of s.subscription.quotaWindows) {
+        snaps.push({
+          upstream_account_id: `acct-${s.subscription.id}`,
+          subscription_id: s.subscription.id,
+          subscription_name: s.subscription.name,
+          provider_id: s.subscription.providerId,
+          account_label: s.subscription.name,
+          observed_at_ms: nowMs - 45_000,
+          window_kind: qw.windowKind,
+          model_scope: qw.modelScope || '*',
+          provenance: qw.provenance,
+          utilization_pct: qw.utilizationPct,
+          remaining_pct: qw.utilizationPct != null ? 100 - qw.utilizationPct : null,
+          remaining_units: qw.remainingUnits ?? null,
+          limit_units: qw.limitUnits ?? null,
+          unit_label: qw.unitLabel || 'percent',
+          resets_at_ms: qw.resetsAtMs ?? null,
+          rate_limited: (qw.utilizationPct ?? 0) >= 100,
         });
       }
     }
+    return { subs, snaps };
+  }, [dataMode, syntheticSubscriptions, syntheticSnapshot, nowMs]);
 
-    // 1. Seed EVERY subscription from inventory (all 14 subscriptions always visible!)
-    if (dataMode === 'synthetic') {
-      for (const s of syntheticSubscriptions) {
-        rowsByKey.set(s.id, {
-          key: s.id,
-          isSubscription: true,
-          subscriptionId: s.id,
-          upstreamAccountIds: [`acct-${s.id}`],
-          title: s.name,
-          providerId: s.providerId.toLowerCase(),
-          planType: s.planName,
-          accountLabel: s.name,
-          snapshots: [],
-          planWindows: [],
-          fiveHourLeft: null,
-          sevenDayLeft: null,
-          monthlyLeft: null,
-          mostConstrained: null,
-          minRemainingPct: null,
-          nearestResetMs: null,
-          lastObservedAtMs: null,
-          fleetStatus: 'unknown',
-          statusLabel: 'Awaiting refresh',
-          matchingCredNames: [],
-        });
-      }
-    } else if (hasAnalytics) {
-      const acctsBySub = new Map<string, typeof liveUpstreamAccounts>();
-      for (const a of liveUpstreamAccounts) {
-        if (a.active_subscription_id) {
-          const list = acctsBySub.get(a.active_subscription_id) ?? [];
-          list.push(a);
-          acctsBySub.set(a.active_subscription_id, list);
-        }
-      }
-      for (const sub of liveSubscriptions) {
-        const linkedAccts = acctsBySub.get(sub.id) ?? [];
-        const credNames = Array.from(
-          new Set([
-            ...(credBySubId.get(sub.id) ?? []),
-            ...linkedAccts.flatMap((a) => credByAcctId.get(a.id) ?? []),
-          ])
-        );
-        rowsByKey.set(sub.id, {
-          key: sub.id,
-          isSubscription: true,
-          subscriptionId: sub.id,
-          upstreamAccountIds: linkedAccts.map((a) => a.id),
-          title: sub.name,
-          providerId: sub.provider_id.toLowerCase(),
-          planType: sub.plan_name || '',
-          accountLabel:
-            linkedAccts.map((a) => a.account_label).filter(Boolean).join(', ') || 'No linked account yet',
-          snapshots: [],
-          planWindows: [],
-          fiveHourLeft: null,
-          sevenDayLeft: null,
-          monthlyLeft: null,
-          mostConstrained: null,
-          minRemainingPct: null,
-          nearestResetMs: null,
-          lastObservedAtMs: null,
-          fleetStatus: 'unknown',
-          statusLabel: 'Awaiting refresh',
-          matchingCredNames: credNames,
-        });
-      }
-    }
+  const fleetModel = useMemo(
+    () =>
+      buildFleetQuotaModel({
+        hasAnalytics: dataMode === 'synthetic' ? true : hasAnalytics,
+        subscriptions: syntheticInputs ? syntheticInputs.subs : liveSubscriptions,
+        upstreamAccounts: dataMode === 'synthetic' ? [] : liveUpstreamAccounts,
+        storedQuotas: syntheticInputs ? syntheticInputs.snaps : storedQuotas,
+        liveRefreshSnapshots: dataMode === 'synthetic' ? [] : liveRefreshSnapshots,
+        mgmtCredentials: dataMode === 'synthetic' ? [] : mgmtCredentials,
+        refreshResults: dataMode === 'synthetic' ? {} : refreshResults,
+        reconciledKeys: coordinatorRef.current.getReconciledMap(),
+        activeProxyInstanceId,
+        instanceAmbiguous,
+        nowMs,
+      }),
+    [
+      dataMode,
+      hasAnalytics,
+      syntheticInputs,
+      liveSubscriptions,
+      liveUpstreamAccounts,
+      storedQuotas,
+      liveRefreshSnapshots,
+      mgmtCredentials,
+      refreshResults,
+      reconcileVersion,
+      activeProxyInstanceId,
+      instanceAmbiguous,
+      nowMs,
+    ]
+  );
 
-    // 2. Attach all merged snapshots to their subscription (or create an unassigned account row)
-    for (const q of mergedSnapshots) {
-      const rowKey =
-        (q.subscription_id && rowsByKey.has(q.subscription_id) ? q.subscription_id : '') ||
-        q.subscription_id ||
-        q.upstream_account_id ||
-        `${q.provider_id || 'unknown'}:${q.auth_id || q.auth_index || q.account_label || 'seat'}`;
-
-      let row = rowsByKey.get(rowKey);
-      if (!row) {
-        row = {
-          key: rowKey,
-          isSubscription: Boolean(q.subscription_id),
-          subscriptionId: q.subscription_id || '',
-          upstreamAccountIds: q.upstream_account_id ? [q.upstream_account_id] : [],
-          title: q.subscription_name || q.account_label || q.upstream_account_id || rowKey,
-          providerId: (q.provider_id || 'unknown').toLowerCase(),
-          planType: q.plan_type || '',
-          accountLabel: q.account_label || q.upstream_account_id || rowKey,
-          snapshots: [],
-          planWindows: [],
-          fiveHourLeft: null,
-          sevenDayLeft: null,
-          monthlyLeft: null,
-          mostConstrained: null,
-          minRemainingPct: null,
-          nearestResetMs: null,
-          lastObservedAtMs: null,
-          fleetStatus: 'unknown',
-          statusLabel: 'Awaiting refresh',
-          matchingCredNames: q.upstream_account_id ? (credByAcctId.get(q.upstream_account_id) ?? []) : [],
-        };
-        rowsByKey.set(rowKey, row);
-      }
-      row.snapshots.push(q);
-      if (!row.planType && q.plan_type) row.planType = q.plan_type;
-      if (q.upstream_account_id && !row.upstreamAccountIds.includes(q.upstream_account_id)) {
-        row.upstreamAccountIds.push(q.upstream_account_id);
-      }
-    }
-
-    // 3. Attach refresh results (including errors / empty responses / newly discovered idle credentials)
-    for (const r of Object.values(refreshResults)) {
-      const rowKey =
-        (r.subscriptionId && rowsByKey.has(r.subscriptionId) ? r.subscriptionId : '') ||
-        r.upstreamAccountId ||
-        r.credentialKey;
-      let row = rowsByKey.get(rowKey);
-      if (!row) {
-        row = {
-          key: rowKey,
-          isSubscription: Boolean(r.subscriptionId),
-          subscriptionId: r.subscriptionId,
-          upstreamAccountIds: r.upstreamAccountId ? [r.upstreamAccountId] : [],
-          title: r.accountLabel || r.credentialName,
-          providerId: r.providerId,
-          planType: r.planType ?? '',
-          accountLabel: r.accountLabel || r.credentialName,
-          snapshots: r.snapshots,
-          planWindows: [],
-          fiveHourLeft: null,
-          sevenDayLeft: null,
-          monthlyLeft: null,
-          mostConstrained: null,
-          minRemainingPct: null,
-          nearestResetMs: null,
-          lastObservedAtMs: null,
-          fleetStatus: 'unknown',
-          statusLabel: 'Awaiting refresh',
-          matchingCredNames: [r.credentialName],
-        };
-        rowsByKey.set(rowKey, row);
-      }
-      row.refreshResult = r;
-      if (!row.matchingCredNames.includes(r.credentialName)) {
-        row.matchingCredNames.push(r.credentialName);
-      }
-    }
-
-    // 4. In Management-only mode (no subscription inventory), seed discovered credentials so they are visible before Refresh
-    if (!hasAnalytics && dataMode === 'live') {
-      for (const uc of unassignedCreds) {
-        if (!rowsByKey.has(uc.key)) {
-          rowsByKey.set(uc.key, {
-            key: uc.key,
-            isSubscription: false,
-            subscriptionId: '',
-            upstreamAccountIds: [],
-            title: uc.label,
-            providerId: uc.providerId,
-            planType: '',
-            accountLabel: uc.file.name,
-            snapshots: [],
-            planWindows: [],
-            fiveHourLeft: null,
-            sevenDayLeft: null,
-            monthlyLeft: null,
-            mostConstrained: null,
-            minRemainingPct: null,
-            nearestResetMs: null,
-            lastObservedAtMs: null,
-            fleetStatus: 'unknown',
-            statusLabel: 'Awaiting refresh',
-            matchingCredNames: [uc.file.name],
-          });
-        }
-      }
-    }
-
-    // 5. Compute per-window normalized metrics & fleet status for every row
-    const computed: FleetSeatRow[] = [];
-    for (const row of rowsByKey.values()) {
-      const normalized = sortNormalizedWindows(
-        row.snapshots.map((s) => normalizeQuotaWindow(s, nowMs))
-      );
-      const planWindows = normalized.filter((w) => !w.isGenericRateLimit);
-      const pickPrimary = (kind: string) =>
-        planWindows.find((w) => w.snapshot.window_kind === kind && !w.modelScopeLabel) ??
-        planWindows.find((w) => w.snapshot.window_kind === kind) ??
-        null;
-
-      const fiveHourLeft = pickPrimary('rolling_5h');
-      const sevenDayLeft = pickPrimary('rolling_7d');
-      const monthlyLeft = pickPrimary('rolling_monthly');
-
-      const validActive = planWindows.filter(
-        (w) => !w.isExpired && w.remainingPct !== null
-      );
-      const mostConstrained =
-        [...validActive].sort((a, b) => {
-          if (a.isRejected !== b.isRejected) return a.isRejected ? -1 : 1;
-          return (a.remainingPct ?? 101) - (b.remainingPct ?? 101);
-        })[0] ?? null;
-
-      const minRemainingPct = mostConstrained?.remainingPct ?? null;
-      const futureResets = planWindows
-        .map((w) => w.snapshot.resets_at_ms)
-        .filter((r): r is number => r != null && r > nowMs);
-      const nearestResetMs = futureResets.length > 0 ? Math.min(...futureResets) : null;
-      const obsTimes = row.snapshots.map((s) => s.observed_at_ms).filter((t) => t > 0);
-      const lastObservedAtMs = obsTimes.length > 0 ? Math.max(...obsTimes) : null;
-
-      const statusObj = deriveSeatFleetStatus(planWindows, fiveHourLeft, sevenDayLeft, monthlyLeft);
-      computed.push({
-        ...row,
-        planWindows,
-        fiveHourLeft,
-        sevenDayLeft,
-        monthlyLeft,
-        mostConstrained,
-        minRemainingPct,
-        nearestResetMs,
-        lastObservedAtMs,
-        fleetStatus: statusObj.status,
-        statusLabel: statusObj.label,
+  const filterAndSort = useCallback(
+    (rows: readonly FleetSeatRow[]) => {
+      const filtered = rows.filter((r) => {
+        if (providerFilter !== 'all' && r.providerId !== providerFilter) return false;
+        if (statusFilter !== 'all' && r.fleetStatus !== statusFilter) return false;
+        return true;
       });
-    }
-
-    return computed;
-  }, [
-    dataMode,
-    hasAnalytics,
-    syntheticSubscriptions,
-    liveSubscriptions,
-    liveUpstreamAccounts,
-    mergedSnapshots,
-    refreshResults,
-    mgmtCredentials,
-    activeProxyInstanceId,
-    nowMs,
-  ]);
-
-  // Fleet Provider Summary Table (counts by seat status, NEVER averaging percentages across seats!)
-  const fleetSummaryRows = useMemo(() => {
-    const primarySeats = allSeatRows.filter((r) => r.isSubscription || !hasAnalytics);
-    const byProvider = new Map<
-      string,
-      {
-        provider: string;
-        seats: number;
-        available: number;
-        constrained: number;
-        exhausted: number;
-        stale: number;
-        unknown: number;
-      }
-    >();
-    for (const r of primarySeats) {
-      const p = r.providerId || 'unknown';
-      const cur = byProvider.get(p) ?? {
-        provider: p,
-        seats: 0,
-        available: 0,
-        constrained: 0,
-        exhausted: 0,
-        stale: 0,
-        unknown: 0,
-      };
-      cur.seats++;
-      cur[r.fleetStatus]++;
-      byProvider.set(p, cur);
-    }
-    const list = Array.from(byProvider.values()).sort((a, b) => b.seats - a.seats || a.provider.localeCompare(b.provider));
-    if (list.length > 0) {
-      list.push({
-        provider: 'Total',
-        seats: list.reduce((a, b) => a + b.seats, 0),
-        available: list.reduce((a, b) => a + b.available, 0),
-        constrained: list.reduce((a, b) => a + b.constrained, 0),
-        exhausted: list.reduce((a, b) => a + b.exhausted, 0),
-        stale: list.reduce((a, b) => a + b.stale, 0),
-        unknown: list.reduce((a, b) => a + b.unknown, 0),
-      });
-    }
-    return list;
-  }, [allSeatRows, hasAnalytics]);
-
-  const filteredSeatRows = useMemo(() => {
-    const filtered = allSeatRows.filter((r) => {
-      if (providerFilter !== 'all' && r.providerId !== providerFilter) return false;
-      if (statusFilter !== 'all' && r.fleetStatus !== statusFilter) return false;
-      return true;
-    });
-    return [...filtered].sort((a, b) => {
-      if (sortMode === 'name_asc') return a.title.localeCompare(b.title);
-      if (sortMode === 'reset_asc') {
-        const ra = a.nearestResetMs ?? Number.MAX_SAFE_INTEGER;
-        const rb = b.nearestResetMs ?? Number.MAX_SAFE_INTEGER;
-        if (ra !== rb) return ra - rb;
+      return [...filtered].sort((a, b) => {
+        if (sortMode === 'name_asc') return a.title.localeCompare(b.title);
+        if (sortMode === 'reset_asc') {
+          const ra = a.nearestResetMs ?? Number.MAX_SAFE_INTEGER;
+          const rb = b.nearestResetMs ?? Number.MAX_SAFE_INTEGER;
+          if (ra !== rb) return ra - rb;
+          return a.title.localeCompare(b.title);
+        }
+        const rankOf = (r: FleetSeatRow) =>
+          r.fleetStatus === 'exhausted'
+            ? -2
+            : r.fleetStatus === 'partially_restricted'
+            ? -1
+            : r.minRemainingPct ?? 999;
+        const diff = rankOf(a) - rankOf(b);
+        if (diff !== 0) return diff;
         return a.title.localeCompare(b.title);
-      }
-      // Default: exhausted/lowest remaining quota first, unknown last
-      const aScore = a.fleetStatus === 'exhausted' ? -1 : a.minRemainingPct ?? 999;
-      const bScore = b.fleetStatus === 'exhausted' ? -1 : b.minRemainingPct ?? 999;
-      if (aScore !== bScore) return aScore - bScore;
-      return a.title.localeCompare(b.title);
-    });
-  }, [allSeatRows, providerFilter, statusFilter, sortMode]);
+      });
+    },
+    [providerFilter, statusFilter, sortMode]
+  );
+
+  const visibleSubscriptions = useMemo(
+    () => filterAndSort(fleetModel.subscriptionRows),
+    [fleetModel.subscriptionRows, filterAndSort]
+  );
+  const visibleUnassigned = useMemo(
+    () => filterAndSort(fleetModel.unassignedRows),
+    [fleetModel.unassignedRows, filterAndSort]
+  );
+
+  const allVisibleForCards = useMemo(
+    () => [...visibleSubscriptions, ...visibleUnassigned],
+    [visibleSubscriptions, visibleUnassigned]
+  );
 
   const providerOptions = useMemo(() => {
-    const provs = Array.from(new Set(allSeatRows.map((r) => r.providerId))).sort();
+    const provs = Array.from(
+      new Set([...fleetModel.subscriptionRows, ...fleetModel.unassignedRows].map((r) => r.providerId))
+    ).sort();
     return [{ value: 'all', content: 'All providers' }, ...provs.map((p) => ({ value: p, content: p }))];
-  }, [allSeatRows]);
+  }, [fleetModel.subscriptionRows, fleetModel.unassignedRows]);
+
+  const seatTableColumns = useMemo(
+    () => [
+      {
+        id: 'seat',
+        name: 'Subscription / Seat',
+        cell: (r: FleetSeatRow) => (
+          <Flex direction="column">
+            <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+              <Text variant="body-1">{r.title}</Text>
+              <Label size="xs" theme="info">{r.providerId}</Label>
+              {!r.isSubscription && <Label size="xs" theme="normal">Unassigned</Label>}
+              {r.proxyInstanceId && instanceResolution.candidates.length > 1 && (
+                <Label size="xs" theme="normal">{r.proxyInstanceId}</Label>
+              )}
+            </Flex>
+            <Text variant="caption-2" color="secondary" className="cpa-mono">
+              {r.planType ? `${r.planType} · ` : ''}{r.accountLabel}
+            </Text>
+          </Flex>
+        ),
+      },
+      { id: 'w5h', name: '5h left', cell: (r: FleetSeatRow) => formatCellWindow(r.fiveHourLeft) },
+      { id: 'w7d', name: '7d left', cell: (r: FleetSeatRow) => formatCellWindow(r.sevenDayLeft) },
+      { id: 'wmo', name: 'Monthly left', cell: (r: FleetSeatRow) => formatCellWindow(r.monthlyLeft) },
+      {
+        id: 'constrained',
+        name: 'Affected / Most Constrained Pool',
+        cell: (r: FleetSeatRow) =>
+          r.exhaustedModelPools.length > 0 ? (
+            <Flex gap="spacing-1" wrap="wrap">
+              {r.exhaustedModelPools.map((p) => (
+                <Label key={p.key} size="xs" theme="danger" className="cpa-mono">
+                  {p.modelScopeLabel ?? p.shortLabel}: 0%
+                </Label>
+              ))}
+            </Flex>
+          ) : r.mostConstrained ? (
+            <Text variant="caption-2" className="cpa-mono">
+              {r.mostConstrained.shortLabel}
+              {r.mostConstrained.modelScopeLabel ? ` · ${r.mostConstrained.modelScopeLabel}` : ''}
+              {r.mostConstrained.remainingPct != null ? ` (${Math.round(r.mostConstrained.remainingPct)}%)` : ''}
+            </Text>
+          ) : (
+            <Text variant="caption-2" color="secondary">—</Text>
+          ),
+      },
+      {
+        id: 'reset',
+        name: 'Next Reset',
+        cell: (r: FleetSeatRow) =>
+          r.nearestResetMs ? (
+            <Text variant="caption-2" className="cpa-mono">
+              {formatCountdown(r.nearestResetMs, nowMs)} ({formatLocalResetTime(r.nearestResetMs, nowMs)})
+            </Text>
+          ) : (
+            <Text variant="caption-2" color="secondary">—</Text>
+          ),
+      },
+      {
+        id: 'obs',
+        name: 'Last Refresh',
+        cell: (r: FleetSeatRow) =>
+          r.lastObservedAtMs ? (
+            <Text variant="caption-2" color="secondary">
+              {formatObservationAge(Math.max(0, nowMs - r.lastObservedAtMs))}
+            </Text>
+          ) : (
+            <Text variant="caption-2" color="secondary">Never</Text>
+          ),
+      },
+      {
+        id: 'status',
+        name: 'Status',
+        cell: (r: FleetSeatRow) => (
+          <Label size="xs" theme={statusTheme(r.fleetStatus)}>
+            {r.statusLabel}
+          </Label>
+        ),
+      },
+      {
+        id: 'actions',
+        name: 'Actions',
+        cell: (r: FleetSeatRow) => (
+          <Flex alignItems="center" gap="spacing-1">
+            {dataMode === 'live' && hasManagement && r.matchingCredNames.length > 0 && (
+              <Button
+                view="outlined"
+                size="xs"
+                loading={refreshingSeatKey === r.key}
+                onClick={() => void executeLiveRefresh(r.matchingCredNames, r.key)}
+                data-testid={`refresh-seat-btn-${r.key}`}
+              >
+                Refresh
+              </Button>
+            )}
+            {r.subscriptionId && hasAnalytics && (
+              <Button view="flat" size="xs" onClick={() => openSubscription(r.subscriptionId)}>
+                Expenditure
+              </Button>
+            )}
+          </Flex>
+        ),
+      },
+    ],
+    [
+      dataMode,
+      hasManagement,
+      hasAnalytics,
+      refreshingSeatKey,
+      nowMs,
+      openSubscription,
+      instanceResolution.candidates.length,
+    ]
+  );
 
   return (
     <Flex direction="column" gap="spacing-3">
@@ -710,10 +641,22 @@ export const QuotasScreen: React.FC = () => {
         <Flex direction="column" gap="spacing-half">
           <Text variant="header-2">Remaining Quotas by Seat, Window &amp; Model</Text>
           <Text variant="body-1" color="secondary">
-            Complete subscription inventory · Per-window remaining capacity (5h, 7d, monthly, and model pools) · Read-only provider refresh
+            Complete subscription inventory · General vs model-specific windows · Read-only provider refresh
           </Text>
         </Flex>
         <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+          {dataMode === 'live' && hasAnalytics && instanceResolution.candidates.length > 1 && (
+            <Select
+              size="s"
+              label="Proxy instance"
+              value={[explicitInstanceId || (instanceResolution.status === 'resolved' ? instanceResolution.instanceId : '')]}
+              onUpdate={(v) => handleBindProxyInstance(v[0] ?? '')}
+              options={[
+                { value: '', content: 'Auto-detect (requires unambiguous match)' },
+                ...instanceResolution.candidates.map((id) => ({ value: id, content: id })),
+              ]}
+            />
+          )}
           {dataMode === 'live' && hasAnalytics && (
             <Button
               view="outlined"
@@ -740,6 +683,17 @@ export const QuotasScreen: React.FC = () => {
         </Flex>
       </Flex>
 
+      {instanceAmbiguous && (
+        <Alert
+          theme="warning"
+          title="Multiple proxy instances detected — persistence writes blocked until bound"
+          message={
+            instanceResolution.reason ??
+            'Select the proxy instance matching this Management API connection above to enable quota persistence. Read-only inspection remains available.'
+          }
+        />
+      )}
+
       {accessMode === 'analytics_only' && (
         <Alert
           theme="info"
@@ -759,22 +713,30 @@ export const QuotasScreen: React.FC = () => {
       {loadError && <Alert theme="danger" title="Quota warning / error" message={loadError} />}
       {notice && <Alert theme="success" title={notice} />}
 
-      {/* Fleet Quota Overview Summary Table (by Provider — seat counts only, no misleading averaged %) */}
-      {fleetSummaryRows.length > 0 && (
+      {/* Fleet Quota Overview Summary Table (Paid Subscriptions Only; Never Averaged %) */}
+      {fleetModel.providerSummary.length > 0 && (
         <div className="cpa-panel" data-testid="fleet-quota-summary-panel">
           <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
             <Flex direction="column" gap="spacing-half">
               <Text variant="subheader-2">Fleet Quota Overview</Text>
               <Text variant="caption-2" color="secondary">
-                Seat counts by provider and live quota health · Percentages are never averaged across plans with different allowances
+                {hasAnalytics
+                  ? `Paid subscription counts by provider (${fleetModel.subscriptionRows.length} registered; ${fleetModel.unassignedRows.length} unassigned/idle separately below)`
+                  : 'Connected credential counts by provider'}
+                {' · Percentages are never averaged across seats'}
               </Text>
             </Flex>
-            <Label size="xs" theme="success" icon={<Icon data={ShieldCheck} size={12} />}>
-              READ-ONLY QUOTA
-            </Label>
+            <Flex alignItems="center" gap="spacing-1">
+              {activeProxyInstanceId && (
+                <Label size="xs" theme="info">Instance: {activeProxyInstanceId}</Label>
+              )}
+              <Label size="xs" theme="success" icon={<Icon data={ShieldCheck} size={12} />}>
+                READ-ONLY QUOTA
+              </Label>
+            </Flex>
           </Flex>
           <ConsoleTable
-            data={fleetSummaryRows}
+            data={fleetModel.providerSummary}
             emptyMessage="No subscriptions registered."
             columns={[
               {
@@ -798,6 +760,15 @@ export const QuotasScreen: React.FC = () => {
                 cell: (r) => <Label size="xs" theme={r.constrained > 0 ? 'warning' : 'normal'}>{r.constrained}</Label>,
               },
               {
+                id: 'partial',
+                name: 'Partially restricted',
+                cell: (r) => (
+                  <Label size="xs" theme={r.partiallyRestricted > 0 ? 'warning' : 'normal'}>
+                    {r.partiallyRestricted}
+                  </Label>
+                ),
+              },
+              {
                 id: 'exhausted',
                 name: 'Exhausted',
                 cell: (r) => <Label size="xs" theme={r.exhausted > 0 ? 'danger' : 'normal'}>{r.exhausted}</Label>,
@@ -817,166 +788,88 @@ export const QuotasScreen: React.FC = () => {
         </div>
       )}
 
-      {/* Consolidated Seat Table (ALL subscriptions always shown + filters & sorting) */}
-      <div className="cpa-panel" data-testid="fleet-quota-seats-table">
-        <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
-          <Text variant="subheader-2">
-            Subscription &amp; Account Quotas ({filteredSeatRows.length} of {allSeatRows.length})
-          </Text>
-          <Flex alignItems="center" gap="spacing-2" wrap="wrap">
-            <Select
-              size="s"
-              value={[providerFilter]}
-              onUpdate={(v) => setProviderFilter(v[0] ?? 'all')}
-              options={providerOptions}
-            />
-            <Select
-              size="s"
-              value={[statusFilter]}
-              onUpdate={(v) => setStatusFilter(v[0] ?? 'all')}
-              options={[
-                { value: 'all', content: 'All statuses' },
-                { value: 'exhausted', content: 'Exhausted' },
-                { value: 'constrained', content: 'Constrained' },
-                { value: 'available', content: 'Available' },
-                { value: 'stale', content: 'Stale / Expired' },
-                { value: 'unknown', content: 'Unknown / Awaiting' },
-              ]}
-            />
-            <Select
-              size="s"
-              value={[sortMode]}
-              onUpdate={(v) => setSortMode((v[0] ?? 'remaining_asc') as QuotaSortMode)}
-              options={[
-                { value: 'remaining_asc', content: 'Sort: Lowest remaining' },
-                { value: 'reset_asc', content: 'Sort: Nearest reset' },
-                { value: 'name_asc', content: 'Sort: Name A–Z' },
-              ]}
-            />
+      {/* Paid Subscription Inventory Table (ALL registered subscriptions always shown) */}
+      {(hasAnalytics || dataMode === 'synthetic') && (
+        <div className="cpa-panel" data-testid="fleet-quota-seats-table">
+          <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+            <Text variant="subheader-2">
+              Paid Subscriptions ({visibleSubscriptions.length} of {fleetModel.subscriptionRows.length})
+            </Text>
+            <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+              <Select
+                size="s"
+                value={[providerFilter]}
+                onUpdate={(v) => setProviderFilter(v[0] ?? 'all')}
+                options={providerOptions}
+              />
+              <Select
+                size="s"
+                value={[statusFilter]}
+                onUpdate={(v) => setStatusFilter(v[0] ?? 'all')}
+                options={[
+                  { value: 'all', content: 'All statuses' },
+                  { value: 'exhausted', content: 'Exhausted' },
+                  { value: 'partially_restricted', content: 'Partially restricted' },
+                  { value: 'constrained', content: 'Constrained' },
+                  { value: 'available', content: 'Available' },
+                  { value: 'stale', content: 'Stale / Expired' },
+                  { value: 'unknown', content: 'Unknown / Awaiting' },
+                ]}
+              />
+              <Select
+                size="s"
+                value={[sortMode]}
+                onUpdate={(v) => setSortMode((v[0] ?? 'remaining_asc') as QuotaSortMode)}
+                options={[
+                  { value: 'remaining_asc', content: 'Sort: Lowest remaining' },
+                  { value: 'reset_asc', content: 'Sort: Nearest reset' },
+                  { value: 'name_asc', content: 'Sort: Name A–Z' },
+                ]}
+              />
+            </Flex>
           </Flex>
-        </Flex>
 
-        {loadingStored && allSeatRows.length === 0 ? (
-          <StateNotice kind="loading" title="Loading quota snapshots..." description="Reading latest per-seat window observations." />
-        ) : (
+          {loadingStored && fleetModel.subscriptionRows.length === 0 ? (
+            <StateNotice kind="loading" title="Loading quota snapshots..." description="Reading latest per-seat window observations." />
+          ) : (
+            <ConsoleTable
+              data={visibleSubscriptions}
+              emptyMessage="No registered subscriptions match the active filter."
+              columns={seatTableColumns}
+            />
+          )}
+        </div>
+      )}
+
+      {/* Unassigned / Idle Credentials Table (strictly 1 row per logical credential; separate from paid seats) */}
+      {(visibleUnassigned.length > 0 || (!hasAnalytics && dataMode === 'live')) && (
+        <div className="cpa-panel" data-testid="unassigned-quota-seats-table">
+          <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+            <Flex direction="column" gap="spacing-half">
+              <Text variant="subheader-2">
+                {hasAnalytics
+                  ? `Unassigned & Idle Credentials (${visibleUnassigned.length} of ${fleetModel.unassignedRows.length})`
+                  : `Connected Credentials (${visibleUnassigned.length} of ${fleetModel.unassignedRows.length})`}
+              </Text>
+              <Text variant="caption-2" color="secondary">
+                {hasAnalytics
+                  ? 'Credentials not yet linked to a paid subscription · Assign in Credentials & Keys to attach to a subscription row'
+                  : 'Direct read-only view from CLIProxyAPI credentials'}
+              </Text>
+            </Flex>
+          </Flex>
           <ConsoleTable
-            data={filteredSeatRows}
-            emptyMessage="No subscriptions or credentials match the active filter."
-            columns={[
-              {
-                id: 'seat',
-                name: 'Subscription / Seat',
-                cell: (r) => (
-                  <Flex direction="column">
-                    <Flex alignItems="center" gap="spacing-1">
-                      <Text variant="body-1">{r.title}</Text>
-                      <Label size="xs" theme="info">{r.providerId}</Label>
-                      {!r.isSubscription && <Label size="xs" theme="normal">Unassigned</Label>}
-                    </Flex>
-                    <Text variant="caption-2" color="secondary" className="cpa-mono">
-                      {r.planType ? `${r.planType} · ` : ''}{r.accountLabel}
-                    </Text>
-                  </Flex>
-                ),
-              },
-              { id: 'w5h', name: '5h left', cell: (r) => formatCellWindow(r.fiveHourLeft) },
-              { id: 'w7d', name: '7d left', cell: (r) => formatCellWindow(r.sevenDayLeft) },
-              { id: 'wmo', name: 'Monthly left', cell: (r) => formatCellWindow(r.monthlyLeft) },
-              {
-                id: 'constrained',
-                name: 'Most Constrained / Model',
-                cell: (r) =>
-                  r.mostConstrained ? (
-                    <Text variant="caption-2" className="cpa-mono">
-                      {r.mostConstrained.shortLabel}
-                      {r.mostConstrained.modelScopeLabel ? ` · ${r.mostConstrained.modelScopeLabel}` : ''}
-                      {r.mostConstrained.remainingPct != null ? ` (${Math.round(r.mostConstrained.remainingPct)}%)` : ''}
-                    </Text>
-                  ) : (
-                    <Text variant="caption-2" color="secondary">—</Text>
-                  ),
-              },
-              {
-                id: 'reset',
-                name: 'Next Reset',
-                cell: (r) =>
-                  r.nearestResetMs ? (
-                    <Text variant="caption-2" className="cpa-mono">
-                      {formatCountdown(r.nearestResetMs, nowMs)} ({formatLocalResetTime(r.nearestResetMs, nowMs)})
-                    </Text>
-                  ) : (
-                    <Text variant="caption-2" color="secondary">—</Text>
-                  ),
-              },
-              {
-                id: 'obs',
-                name: 'Last Refresh',
-                cell: (r) =>
-                  r.lastObservedAtMs ? (
-                    <Text variant="caption-2" color="secondary">
-                      {formatObservationAge(Math.max(0, nowMs - r.lastObservedAtMs))}
-                    </Text>
-                  ) : (
-                    <Text variant="caption-2" color="secondary">Never</Text>
-                  ),
-              },
-              {
-                id: 'status',
-                name: 'Status',
-                cell: (r) => (
-                  <Label
-                    size="xs"
-                    theme={
-                      r.fleetStatus === 'exhausted'
-                        ? 'danger'
-                        : r.fleetStatus === 'constrained' || r.fleetStatus === 'stale'
-                        ? 'warning'
-                        : r.fleetStatus === 'available'
-                        ? 'success'
-                        : 'normal'
-                    }
-                  >
-                    {r.statusLabel}
-                  </Label>
-                ),
-              },
-              {
-                id: 'actions',
-                name: 'Actions',
-                cell: (r) => (
-                  <Flex alignItems="center" gap="spacing-1">
-                    {dataMode === 'live' && hasManagement && r.matchingCredNames.length > 0 && (
-                      <Button
-                        view="outlined"
-                        size="xs"
-                        loading={refreshingSeatKey === r.key}
-                        onClick={() => void executeLiveRefresh(r.matchingCredNames, r.key)}
-                        data-testid={`refresh-seat-btn-${r.key}`}
-                      >
-                        Refresh
-                      </Button>
-                    )}
-                    {r.subscriptionId && hasAnalytics && (
-                      <Button
-                        view="flat"
-                        size="xs"
-                        onClick={() => openSubscription(r.subscriptionId)}
-                      >
-                        Expenditure
-                      </Button>
-                    )}
-                  </Flex>
-                ),
-              },
-            ]}
+            data={visibleUnassigned}
+            emptyMessage="No unassigned or idle credentials discovered."
+            columns={seatTableColumns}
           />
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Detailed Per-Window Breakdown Cards */}
-      {filteredSeatRows.length > 0 && (
+      {allVisibleForCards.length > 0 && (
         <div className="cpa-grid-2">
-          {filteredSeatRows.map((seat) => (
+          {allVisibleForCards.map((seat) => (
             <div key={seat.key} className="cpa-panel" data-testid={`quota-seat-card-${seat.key}`}>
               <Flex justifyContent="space-between" alignItems="center" wrap="wrap" gap="spacing-2">
                 <Flex direction="column" gap="spacing-half">
@@ -984,6 +877,7 @@ export const QuotasScreen: React.FC = () => {
                     <Text variant="subheader-2">{seat.title}</Text>
                     <Label size="xs" theme="info">{seat.providerId}</Label>
                     {seat.planType && <Label size="xs" theme="normal">{seat.planType}</Label>}
+                    <Label size="xs" theme={statusTheme(seat.fleetStatus)}>{seat.statusLabel}</Label>
                   </Flex>
                   <Text variant="caption-2" color="secondary" className="cpa-mono">
                     {seat.accountLabel}

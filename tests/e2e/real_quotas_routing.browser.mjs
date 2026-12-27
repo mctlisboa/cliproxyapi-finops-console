@@ -244,10 +244,16 @@ async function main() {
   for (let i = 1; i <= 8; i++) {
     const authId = `auth-claude-${String(i).padStart(2, '0')}`;
     const headers = {
-      'anthropic-ratelimit-unified-7d-utilization': i === 1 ? '0.53' : String((0.15 + i * 0.05).toFixed(2)),
+      'anthropic-ratelimit-unified-7d-utilization': i === 1 ? '0.53' : i === 2 ? '0.35' : String((0.15 + i * 0.05).toFixed(2)),
       'anthropic-ratelimit-unified-7d-status': 'allowed',
       'anthropic-ratelimit-unified-7d-reset': String(Math.floor((now + 4 * 86400_000) / 1000)),
     };
+    if (i === 2) {
+      // Q02: Claude general weekly 65% left, Opus weekly 0% -> Partially restricted (opus)!
+      headers['anthropic-ratelimit-unified-7d_opus-utilization'] = '1.0';
+      headers['anthropic-ratelimit-unified-7d_opus-status'] = 'rejected';
+      headers['anthropic-ratelimit-unified-7d_opus-reset'] = String(Math.floor((now + 4 * 86400_000) / 1000));
+    }
     if (i <= 4) {
       headers['anthropic-ratelimit-unified-5h-utilization'] = i === 1 ? '1.0' : String((0.1 * i).toFixed(2));
       headers['anthropic-ratelimit-unified-5h-status'] = i === 1 ? 'rejected' : 'allowed';
@@ -394,8 +400,13 @@ async function main() {
             plan_type: 'team',
             rate_limit: {
               allowed: true,
-              primary_window: { used_percent: 20, limit_window_seconds: 18_000, reset_at: Math.floor((now + 7200_000) / 1000) },
+              primary_window: { used_percent: 11, limit_window_seconds: 18_000, reset_at: Math.floor((now + 7200_000) / 1000) },
               secondary_window: { used_percent: 35, limit_window_seconds: 30 * 24 * 3600, reset_at: Math.floor((now + 22 * 86400_000) / 1000) },
+            },
+            code_review_rate_limit: {
+              allowed: false,
+              limit_reached: true,
+              primary_window: { used_percent: 100, limit_window_seconds: 604_800, reset_at: Math.floor((now + 5 * 86400_000) / 1000) },
             },
           },
         }));
@@ -489,35 +500,57 @@ async function main() {
     await sleep(150);
     await cdp.evalJS(`document.querySelector('button[type="submit"]').click()`);
 
-    // 2. Verify ALL 14 subscriptions are visible (including seats without quota!) + Fleet summary + Seat 1 balances
-    const initialQuotaText = await cdp.waitForText('Claude Max 09 — Idle');
+    // 2. Verify ALL 14 paid subscriptions + exact 3 unassigned idle credentials (1 row per logical credential!)
+    const initialQuotaText = await cdp.waitForText('Unassigned & Idle Credentials (3 of 3)');
     assert.ok(initialQuotaText.includes('Fleet Quota Overview'), 'Expected Fleet Quota Overview panel');
-    assert.ok(initialQuotaText.includes('Subscription & Account Quotas (14 of 14)'), 'Expected all 14 subscriptions visible');
+    assert.ok(initialQuotaText.includes('Paid Subscriptions (14 of 14)'), 'Expected all 14 paid subscriptions visible');
+    assert.ok(initialQuotaText.includes('Partially restricted (opus)'), 'Q02: Expected Claude seat 2 Partially restricted (opus)');
     assert.ok(initialQuotaText.includes('Antigravity Pro 02 (No Data)'), 'Expected no-data subscription visible');
     assert.ok(initialQuotaText.includes('Awaiting refresh'), 'Expected explicit Awaiting refresh for missing quota');
     assert.ok(initialQuotaText.includes('0% left') && initialQuotaText.includes('47% left'), 'Expected Seat 1 5h=0% left & 7d=47% left');
 
-    // 3. Click Refresh All Seats -> persists newly discovered IDLE Claude, Codex, Antigravity credentials to REAL SQLite!
-    await cdp.evalJS(`document.querySelector('[data-testid="quota-refresh-live-btn"]').click()`);
-    const postRefreshText = await cdp.waitForText('Persisted 5 sanitized snapshot(s) to Analytics');
+    // 3. Click Refresh All Seats 3 TIMES -> persists to REAL SQLite and MUST keep EXACTLY 14 paid + 3 unassigned (ZERO duplicates!)
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await cdp.evalJS(`document.querySelector('[data-testid="quota-refresh-live-btn"]').click()`);
+      await cdp.waitForText('Persisted 6 sanitized snapshot(s) to Analytics');
+      await sleep(300);
+      const t = await cdp.evalJS('document.body.innerText');
+      assert.ok(t.includes('Paid Subscriptions (14 of 14)'), `Q01 attempt ${attempt}: paid count changed`);
+      assert.ok(t.includes('Unassigned & Idle Credentials (3 of 3)'), `Q01 attempt ${attempt}: duplicate unassigned rows created!\n${t.slice(0, 600)}`);
+    }
+    const postRefreshText = await cdp.evalJS('document.body.innerText');
     assert.ok(postRefreshText.includes('89% left'), 'Expected idle Claude 5h = 89% left');
     assert.ok(postRefreshText.includes('81% left'), 'Expected idle Claude 7d = 81% left');
     assert.ok(postRefreshText.includes('65% left'), 'Expected idle Codex 30d monthly = 65% left');
+    assert.ok(postRefreshText.includes('Partially restricted (code-review)'), 'Q02: Expected Codex code-review partially restricted');
     assert.ok(postRefreshText.includes('72% left'), 'Expected idle Antigravity = 72% left');
 
-    // 4. FULL BROWSER RELOAD -> all persisted readings MUST survive directly from REAL SQLite!
+    // 4. FULL BROWSER RELOAD -> exact same logical counts (14 paid, 3 unassigned) + readings preserved from SQLite!
     await cdp.evalJS('window.location.reload()');
     await sleep(800);
     const reloadedText = await cdp.waitForText('89% left');
+    assert.ok(reloadedText.includes('Paid Subscriptions (14 of 14)'), 'Expected 14 paid subscriptions after reload');
+    assert.ok(reloadedText.includes('Unassigned & Idle Credentials (3 of 3)'), 'Expected exactly 3 unassigned rows after reload');
     assert.ok(reloadedText.includes('65% left'), 'Expected Codex 65% left preserved after reload from SQLite');
     assert.ok(reloadedText.includes('72% left'), 'Expected Antigravity 72% left preserved after reload from SQLite');
-    assert.ok(reloadedText.includes('Antigravity Pro 02 (No Data)'), 'Expected missing-quota seat still explicitly visible after reload');
 
-    // Verify directly against real Analytics API that idle upstream accounts were created cleanly in SQLite
+    // 5. Assign idle Claude credential to sub-claude-09 -> standalone unassigned row MUST disappear (3 -> 2)!
     const persistedAccts = await apiReq(analyticsBase, analyticsToken, 'GET', '/api/v1/upstream-accounts');
-    assert.ok(persistedAccts.accounts.some((a) => a.auth_id === 'auth-claude-idle-09'), 'Expected idle Claude account in real SQLite');
+    const idleClaudeAcct = persistedAccts.accounts.find((a) => a.auth_id === 'auth-claude-idle-09');
+    assert.ok(idleClaudeAcct, 'Expected idle Claude account in real SQLite');
     assert.ok(persistedAccts.accounts.some((a) => a.auth_id === 'auth-codex-01'), 'Expected idle Codex account in real SQLite');
     assert.ok(persistedAccts.accounts.some((a) => a.auth_id === 'auth-ag-01'), 'Expected idle Antigravity account in real SQLite');
+
+    await apiReq(analyticsBase, analyticsToken, 'POST', `/api/v1/upstream-accounts/${idleClaudeAcct.id}/subscription-link`, {
+      subscription_id: 'sub-claude-09',
+      effective_mode: 'first_activity',
+      backfill_unlinked: true,
+    });
+    await cdp.evalJS('window.location.reload()');
+    await sleep(800);
+    const postLinkText = await cdp.waitForText('Unassigned & Idle Credentials (2 of 2)');
+    assert.ok(postLinkText.includes('Paid Subscriptions (14 of 14)'), 'Expected 14 paid subscriptions after idle assignment');
+    assert.ok(postLinkText.includes('89% left'), 'Expected assigned idle Claude quota now attached to sub-claude-09');
 
     // 5. Inspect #/routing & #/plugins -> ZERO proxy mutations!
     await cdp.evalJS(`window.location.hash = '#/routing'`);

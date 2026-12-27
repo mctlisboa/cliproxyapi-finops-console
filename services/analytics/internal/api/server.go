@@ -3952,6 +3952,22 @@ func (s *Server) insertManualQuotaSnapshot(ctx context.Context, tx *sql.Tx, dto 
 		if prov == "" {
 			return "", &quotaValidationError{"upstream_account_id does not exist and provider_id is required to register an idle account"}
 		}
+		// Q03: Block ambiguous idle-account writes when multiple proxy instances exist and caller omitted proxy_instance_id!
+		if strings.TrimSpace(dto.ProxyInstanceID) == "" {
+			var distinctInst int
+			if qErr := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM (
+					SELECT id AS inst_id FROM proxy_instances
+					UNION
+					SELECT proxy_instance_id AS inst_id FROM upstream_accounts WHERE proxy_instance_id != ''
+				) t
+			`).Scan(&distinctInst); qErr != nil {
+				return "", fmt.Errorf("check registered proxy instances: %w", qErr)
+			}
+			if distinctInst > 1 {
+				return "", &quotaValidationError{"proxy_instance_id is required when multiple proxy instances are registered"}
+			}
+		}
 		authID := strings.TrimSpace(dto.AuthID)
 		authIndex := strings.TrimSpace(dto.AuthIndex)
 		accountID := strings.TrimSpace(dto.AccountID)
