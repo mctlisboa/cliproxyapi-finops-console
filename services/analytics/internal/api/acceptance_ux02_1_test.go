@@ -596,6 +596,7 @@ func TestUX02_1_UpgradeOverrideZeroIngestionNetworkAndAuditableRepricing(t *test
 	}
 	doJSON(t, http.MethodPost, ts.URL+"/api/v1/pricing/reprice", api.RepriceRequestDTO{
 		ProviderID: "claude", ModelID: "claude-sonnet-4-6", Reason: "Apply contract override",
+		PreviewDigest: preview.PreviewDigest, MaxEventID: &preview.MaxEventID,
 	}, &repriceResp)
 	if repriceResp.Repriced != 1 || repriceResp.Job.ExcludedClosedEvents != 1 || repriceResp.Job.Status != "complete" {
 		t.Fatalf("unexpected reprice job result: %+v", repriceResp)

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"sort"
@@ -21,8 +22,11 @@ import (
 )
 
 var (
-	ErrRepriceJobNotFound = errors.New("reprice job not found")
-	ErrPreviewStale       = errors.New("pricing schedules or confirmed invoices changed since preview")
+	ErrRepriceJobNotFound     = errors.New("reprice job not found")
+	ErrPreviewStale           = errors.New("pricing schedules, event population, or confirmed invoices changed since preview")
+	ErrPreviewRequired        = errors.New("preview_digest is required for new repricing jobs; run POST /api/v1/pricing/reprice/preview first")
+	ErrRepriceRequestEmpty    = errors.New("reprice request body is required; supply preview_digest for a new job or job_id to resume")
+	ErrRepriceSnapshotMissing = errors.New("reprice job is missing its pinned pricing snapshot and cannot safely resume")
 )
 
 type PricingScheduleResponseDTO struct {
@@ -77,6 +81,7 @@ type RepriceRequestDTO struct {
 	AllowCurrentEstimate bool   `json:"allow_current_estimate,omitempty"`
 	Reason               string `json:"reason,omitempty"`
 	PreviewDigest        string `json:"preview_digest,omitempty"`
+	MaxEventID           *int64 `json:"max_event_id,omitempty"`
 	MaxBatches           int    `json:"-"` // internal test hook for deterministic crash-recovery simulation
 }
 
@@ -88,6 +93,8 @@ type RepriceCurrencyImpact struct {
 
 type RepricePreviewResponse struct {
 	PreviewDigest           string                           `json:"preview_digest"`
+	MaxEventID              int64                            `json:"max_event_id"`
+	ScannedEvents           int64                            `json:"scanned_events"`
 	AffectedEvents          int64                            `json:"affected_events"`
 	ExcludedClosedEvents    int64                            `json:"excluded_closed_events"`
 	ExpiredRawBucketsNotice bool                             `json:"expired_raw_buckets_preserved"`
@@ -109,6 +116,7 @@ type RepriceJobDTO struct {
 	AllowCurrentEstimate bool             `json:"allow_current_estimate"`
 	Reason               string           `json:"reason"`
 	PreviewDigest        string           `json:"preview_digest"`
+	MaxEventID           int64            `json:"max_event_id"`
 	LastEventID          int64            `json:"last_event_id"`
 	MinAffectedBucket    *int64           `json:"min_affected_bucket"`
 	AffectedEvents       int64            `json:"affected_events"`
@@ -389,9 +397,45 @@ func isInClosedBillingPeriod(closed map[string][][2]int64, subID string, ts int6
 	return false
 }
 
+func hashPopulationEvent(h hash.Hash, id, reqAt int64, prov, mod, subID, status, cur string, micros sql.NullInt64) {
+	mStr := "null"
+	if micros.Valid {
+		mStr = strconv.FormatInt(micros.Int64, 10)
+	}
+	_, _ = fmt.Fprintf(h, "%d|%d|%s|%s|%s|%s|%s|%s\n", id, reqAt, prov, mod, subID, status, cur, mStr)
+}
+
+func filterSchedulesForPopulation(allSchedules []engine.PricingSchedule, observedPairs map[string]struct{}) []engine.PricingSchedule {
+	out := make([]engine.PricingSchedule, 0, len(allSchedules))
+	for _, sc := range allSchedules {
+		if sc.Status == "quarantined" {
+			continue
+		}
+		key := strings.ToLower(sc.ProviderID) + "\x00" + strings.ToLower(sc.ModelID)
+		if _, ok := observedPairs[key]; ok {
+			out = append(out, sc)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ID != out[j].ID {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].Version < out[j].Version
+	})
+	return out
+}
+
 // computeRepricePreviewDigest binds repricing confirmation strictly to the exact previewed
-// filter scope, pricing schedule versions/intervals, and protected billing period state (F03).
-func computeRepricePreviewDigest(req RepriceRequestDTO, schedules []engine.PricingSchedule, closedFP []string) string {
+// filter scope, bounded event population (max_event_id + event state hash), pinned pricing
+// schedule versions/intervals, and protected billing period state (RC01 & RC02).
+func computeRepricePreviewDigest(
+	req RepriceRequestDTO,
+	maxEventID int64,
+	scannedEvents int64,
+	populationHashHex string,
+	pinnedSchedules []engine.PricingSchedule,
+	closedFP []string,
+) string {
 	h := sha256.New()
 	sStr := "nil"
 	if req.StartMs != nil {
@@ -401,10 +445,12 @@ func computeRepricePreviewDigest(req RepriceRequestDTO, schedules []engine.Prici
 	if req.EndMs != nil {
 		eStr = strconv.FormatInt(*req.EndMs, 10)
 	}
-	_, _ = fmt.Fprintf(h, "scope|%s|%s|%s|%s|%t\n", req.ProviderID, req.ModelID, sStr, eStr, req.AllowCurrentEstimate)
+	_, _ = fmt.Fprintf(h, "scope|%s|%s|%s|%s|%t|max=%d|cnt=%d|pop=%s\n",
+		req.ProviderID, req.ModelID, sStr, eStr, req.AllowCurrentEstimate,
+		maxEventID, scannedEvents, populationHashHex)
 
-	sParts := make([]string, 0, len(schedules))
-	for _, sc := range schedules {
+	sParts := make([]string, 0, len(pinnedSchedules))
+	for _, sc := range pinnedSchedules {
 		if sc.Status == "quarantined" {
 			continue
 		}
@@ -412,21 +458,37 @@ func computeRepricePreviewDigest(req RepriceRequestDTO, schedules []engine.Prici
 		if sc.EffectiveTo != nil {
 			toStr = strconv.FormatInt(*sc.EffectiveTo, 10)
 		}
-		sParts = append(sParts, fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s|%d|%d|%d|%d|%d|%t|%t|%t",
-			sc.ID, sc.ProviderID, sc.ModelID, sc.Version, sc.EffectiveFrom, toStr, sc.Status,
+		reasStr := "nil"
+		if sc.ReasoningMicrosPer1M != nil {
+			reasStr = strconv.FormatInt(*sc.ReasoningMicrosPer1M, 10)
+		}
+		sParts = append(sParts, fmt.Sprintf("%s|%s|%s|%s|%d|%d|%d|%s|%s|%s|%d|%d|%d|%d|%d|%s|%t|%t|%t|%s",
+			sc.ID, sc.ProviderID, sc.ModelID, sc.ServiceTier, sc.ContextTierMinTokens, sc.Version,
+			sc.EffectiveFrom, toStr, sc.Status, sc.Currency,
 			sc.InputMicrosPer1M, sc.OutputMicrosPer1M, sc.CacheReadMicrosPer1M,
-			sc.CacheWrite5mMicrosPer1M, sc.CacheWrite1hMicrosPer1M,
-			sc.CacheReadSupported, sc.CacheWrite5mSupported, sc.CacheWrite1hSupported))
+			sc.CacheWrite5mMicrosPer1M, sc.CacheWrite1hMicrosPer1M, reasStr,
+			sc.CacheReadSupported, sc.CacheWrite5mSupported, sc.CacheWrite1hSupported, sc.PricingSource))
 	}
 	sort.Strings(sParts)
 	for _, sp := range sParts {
 		_, _ = fmt.Fprintln(h, sp)
 	}
-	sort.Strings(closedFP)
-	for _, cp := range closedFP {
+	cpCopy := append([]string(nil), closedFP...)
+	sort.Strings(cpCopy)
+	for _, cp := range cpCopy {
 		_, _ = fmt.Fprintln(h, "closed|"+cp)
 	}
 	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+func validateRepriceRequestFields(req RepriceRequestDTO) error {
+	if req.StartMs != nil && req.EndMs != nil && *req.EndMs <= *req.StartMs {
+		return errors.New("end_ms must be greater than start_ms")
+	}
+	if req.MaxEventID != nil && *req.MaxEventID < 0 {
+		return errors.New("max_event_id must be non-negative")
+	}
+	return nil
 }
 
 func decodeOptionalRepriceRequest(w http.ResponseWriter, r *http.Request) (RepriceRequestDTO, error) {
@@ -442,8 +504,40 @@ func decodeOptionalRepriceRequest(w http.ResponseWriter, r *http.Request) (Repri
 		}
 		return req, fmt.Errorf("invalid reprice request JSON: %w", err)
 	}
-	if req.StartMs != nil && req.EndMs != nil && *req.EndMs <= *req.StartMs {
-		return req, errors.New("end_ms must be greater than start_ms")
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return req, errors.New("invalid reprice request JSON: unexpected trailing content")
+	}
+	if err := validateRepriceRequestFields(req); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// decodeRequiredRepriceRequest enforces RC01: execution requests MUST include a non-empty JSON body
+// containing either a persisted job_id (resume) or a preview_digest (new job).
+func decodeRequiredRepriceRequest(w http.ResponseWriter, r *http.Request) (RepriceRequestDTO, error) {
+	var req RepriceRequestDTO
+	if r.Body == nil {
+		return req, ErrRepriceRequestEmpty
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		if errors.Is(err, io.EOF) {
+			return req, ErrRepriceRequestEmpty
+		}
+		return req, fmt.Errorf("invalid reprice request JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return req, errors.New("invalid reprice request JSON: unexpected trailing content")
+	}
+	if err := validateRepriceRequestFields(req); err != nil {
+		return req, err
+	}
+	if strings.TrimSpace(req.JobID) == "" && strings.TrimSpace(req.PreviewDigest) == "" {
+		return req, ErrPreviewRequired
 	}
 	return req, nil
 }
@@ -463,13 +557,15 @@ func (s *Server) handlePreviewReprice(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) computeRepricePreview(ctx context.Context, req RepriceRequestDTO) (*RepricePreviewResponse, error) {
-	schedules := s.loadPricingSchedules(ctx)
+	allSchedules, err := s.loadPricingSchedulesErr(ctx)
+	if err != nil {
+		return nil, err
+	}
 	closedPeriods, closedFP, err := s.loadClosedBillingIntervals(ctx, s.store.SQL)
 	if err != nil {
 		return nil, err
 	}
 	staleAfter := s.staleAfterMs()
-	digest := computeRepricePreviewDigest(req, schedules, closedFP)
 
 	where := []string{"1=1"}
 	args := []any{}
@@ -489,6 +585,10 @@ func (s *Server) computeRepricePreview(ctx context.Context, req RepriceRequestDT
 		where = append(where, "requested_at < ?")
 		args = append(args, *req.EndMs)
 	}
+	if req.MaxEventID != nil {
+		where = append(where, "id <= ?")
+		args = append(args, *req.MaxEventID)
+	}
 
 	rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
 		SELECT id, provider_id, executed_model, service_tier, requested_at, failed, token_quality,
@@ -506,7 +606,6 @@ func (s *Server) computeRepricePreview(ctx context.Context, req RepriceRequestDT
 	defer rows.Close()
 
 	resp := &RepricePreviewResponse{
-		PreviewDigest:         digest,
 		ByCurrency:            map[string]RepriceCurrencyImpact{},
 		AffectedSubscriptions: []string{},
 		AffectedHarnesses:     []string{},
@@ -514,6 +613,8 @@ func (s *Server) computeRepricePreview(ctx context.Context, req RepriceRequestDT
 	}
 	subSet := map[string]bool{}
 	hSet := map[string]bool{}
+	observedPairs := map[string]struct{}{}
+	popHash := sha256.New()
 
 	for rows.Next() {
 		var (
@@ -524,8 +625,15 @@ func (s *Server) computeRepricePreview(ctx context.Context, req RepriceRequestDT
 		)
 		if err := rows.Scan(&id, &prov, &mod, &tier, &reqAt, &failedInt, &tokQ, &subID, &hID,
 			&inU, &cR, &cw5, &cw1, &outNR, &reas, &uncl, &tot, &oldCur, &oldMicros, &oldStatus); err != nil {
-			continue
+			return nil, fmt.Errorf("scan preview usage_event: %w", err)
 		}
+		resp.ScannedEvents++
+		if id > resp.MaxEventID {
+			resp.MaxEventID = id
+		}
+		observedPairs[strings.ToLower(prov)+"\x00"+strings.ToLower(mod)] = struct{}{}
+		hashPopulationEvent(popHash, id, reqAt, prov, mod, subID, oldStatus, oldCur, oldMicros)
+
 		if isInClosedBillingPeriod(closedPeriods, subID, reqAt) {
 			resp.ExcludedClosedEvents++
 			continue
@@ -541,7 +649,7 @@ func (s *Server) computeRepricePreview(ctx context.Context, req RepriceRequestDT
 			UnclassifiedTokens:    uncl,
 			TotalTokens:           tot,
 		}
-		sched := matchScheduleAt(schedules, prov, mod, tier, inU+cR, reqAt, reqAt, staleAfter, req.AllowCurrentEstimate)
+		sched := matchScheduleAt(allSchedules, prov, mod, tier, inU+cR, reqAt, reqAt, staleAfter, req.AllowCurrentEstimate)
 		priced := engine.PriceEvent(b, sched, failedInt != 0)
 
 		oldVal := int64(0)
@@ -588,10 +696,21 @@ func (s *Server) computeRepricePreview(ctx context.Context, req RepriceRequestDT
 			resp.ByCurrency[newCur] = imp
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate preview usage_events: %w", err)
+	}
+
+	pinnedSchedules := filterSchedulesForPopulation(allSchedules, observedPairs)
+	popHex := hex.EncodeToString(popHash.Sum(nil))
+	resp.PreviewDigest = computeRepricePreviewDigest(req, resp.MaxEventID, resp.ScannedEvents, popHex, pinnedSchedules, closedFP)
 
 	var minRollup, minRaw sql.NullInt64
-	_ = s.store.SQL.QueryRowContext(ctx, `SELECT MIN(bucket_start) FROM usage_rollups_hourly`).Scan(&minRollup)
-	_ = s.store.SQL.QueryRowContext(ctx, `SELECT MIN(requested_at) FROM usage_events`).Scan(&minRaw)
+	if err := s.store.SQL.QueryRowContext(ctx, `SELECT MIN(bucket_start) FROM usage_rollups_hourly`).Scan(&minRollup); err != nil {
+		return nil, fmt.Errorf("preview check min rollup bucket: %w", err)
+	}
+	if err := s.store.SQL.QueryRowContext(ctx, `SELECT MIN(requested_at) FROM usage_events`).Scan(&minRaw); err != nil {
+		return nil, fmt.Errorf("preview check min raw event: %w", err)
+	}
 	if minRollup.Valid && (!minRaw.Valid || minRollup.Int64 < (minRaw.Int64/hourMs)*hourMs) {
 		resp.ExpiredRawBucketsNotice = true
 	}
@@ -607,46 +726,46 @@ func (s *Server) computeRepricePreview(ctx context.Context, req RepriceRequestDT
 	return resp, nil
 }
 
-// ExecuteResumableReprice runs or resumes a crash-safe repricing job (F02 & F03):
+// ExecuteResumableReprice runs or resumes a crash-safe, snapshot-pinned repricing job (RC01–RC03):
+//   - Requires a valid preview_digest for every new job (ErrPreviewRequired / ErrPreviewStale)
+//   - Bounds execution strictly to id <= max_event_id persisted at job creation (excludes subsequent events)
+//   - Pins applicable pricing schedules into pricing_snapshot_json and reuses that exact snapshot across restarts
 //   - Rejects unknown job_id on resume with ErrRepriceJobNotFound (never starts an unintended new job)
-//   - Validates preview_digest against current schedules & confirmed invoices (ErrPreviewStale on mismatch)
 //   - Revalidates protected billing periods INSIDE EVERY batch transaction (aborts on DB error)
-//   - Persists min_affected_bucket atomically inside every batch transaction so crash/restart recovery
-//     ALWAYS rebuilds EVERY previously committed hourly bucket!
-//   - Marks job complete ONLY AFTER rollups are rebuilt and reconciled!
+//   - Persists min_affected_bucket atomically inside every batch transaction
+//   - Marks job complete ONLY AFTER dimension-aware rollup verification succeeds without error
 func (s *Server) ExecuteResumableReprice(ctx context.Context, req RepriceRequestDTO) (*RepriceJobDTO, error) {
 	return s.executeResumableReprice(ctx, req)
 }
 
 func (s *Server) executeResumableReprice(ctx context.Context, req RepriceRequestDTO) (*RepriceJobDTO, error) {
+	if err := validateRepriceRequestFields(req); err != nil {
+		return nil, err
+	}
 	nowMs := s.nowMs()
 	staleAfter := s.staleAfterMs()
-	schedules := s.loadPricingSchedules(ctx)
-	_, closedFP, cErr := s.loadClosedBillingIntervals(ctx, s.store.SQL)
-	if cErr != nil {
-		return nil, cErr
-	}
 
 	jobID := strings.TrimSpace(req.JobID)
 	var job RepriceJobDTO
 	job.OldTotals = map[string]int64{}
 	job.NewTotals = map[string]int64{}
+	var pinnedSchedules []engine.PricingSchedule
 
 	if jobID != "" {
-		// F03: Resuming requires an existing persisted job_id — NEVER silently create a new job!
+		// F03 / RC02: Resuming requires an existing persisted job_id and reuses its immutable pricing snapshot!
 		var sMs, eMs, cMs, minBkt, rebuiltAt sql.NullInt64
 		var allowEst int
-		var oldJ, newJ string
+		var oldJ, newJ, snapJSON string
 		err := s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`
 			SELECT id, status, provider_filter, model_filter, start_ms, end_ms, allow_current_estimate, reason,
-			       COALESCE(preview_digest,''), last_event_id, min_affected_bucket,
+			       COALESCE(preview_digest,''), max_event_id, last_event_id, min_affected_bucket,
 			       affected_events, updated_events, excluded_closed_events, old_totals_json, new_totals_json,
-			       created_at, rollups_rebuilt_at, completed_at, last_error
+			       COALESCE(pricing_snapshot_json,''), created_at, rollups_rebuilt_at, completed_at, last_error
 			FROM pricing_reprice_jobs WHERE id = ?
 		`), jobID).Scan(&job.ID, &job.Status, &job.ProviderFilter, &job.ModelFilter, &sMs, &eMs, &allowEst, &job.Reason,
-			&job.PreviewDigest, &job.LastEventID, &minBkt,
+			&job.PreviewDigest, &job.MaxEventID, &job.LastEventID, &minBkt,
 			&job.AffectedEvents, &job.UpdatedEvents, &job.ExcludedClosedEvents, &oldJ, &newJ,
-			&job.CreatedAtMs, &rebuiltAt, &cMs, &job.LastError)
+			&snapJSON, &job.CreatedAtMs, &rebuiltAt, &cMs, &job.LastError)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, fmt.Errorf("%w: %s", ErrRepriceJobNotFound, jobID)
@@ -679,17 +798,112 @@ func (s *Server) executeResumableReprice(ctx context.Context, req RepriceRequest
 		if job.Status == "complete" && job.RollupsRebuiltAtMs != nil {
 			return &job, nil
 		}
-		// Ensure resumed job is marked in_progress
-		_, _ = s.store.SQL.ExecContext(ctx, s.store.Rebind(`
+		if strings.TrimSpace(snapJSON) == "" {
+			s.markRepriceJobFailed(ctx, job.ID, ErrRepriceSnapshotMissing.Error())
+			return nil, ErrRepriceSnapshotMissing
+		}
+		if uErr := json.Unmarshal([]byte(snapJSON), &pinnedSchedules); uErr != nil {
+			errMsg := fmt.Sprintf("decode pinned pricing snapshot: %v", uErr)
+			s.markRepriceJobFailed(ctx, job.ID, errMsg)
+			return nil, fmt.Errorf("%w: %v", ErrRepriceSnapshotMissing, uErr)
+		}
+		// Ensure resumed job is marked in_progress before continuing
+		if _, uErr := s.store.SQL.ExecContext(ctx, s.store.Rebind(`
 			UPDATE pricing_reprice_jobs SET status = 'in_progress', last_error = '' WHERE id = ?
-		`), job.ID)
+		`), job.ID); uErr != nil {
+			return nil, uErr
+		}
 		job.Status = "in_progress"
 	} else {
-		// New job: verify preview_digest if supplied by the operator UI
-		currentDigest := computeRepricePreviewDigest(req, schedules, closedFP)
-		if strings.TrimSpace(req.PreviewDigest) != "" && strings.TrimSpace(req.PreviewDigest) != currentDigest {
+		// RC01: Every new repricing job MUST provide a valid preview_digest matching the exact
+		// bounded event population, applicable pricing schedule versions, and protected billing periods!
+		if strings.TrimSpace(req.PreviewDigest) == "" {
+			return nil, ErrPreviewRequired
+		}
+		allSchedules, sErr := s.loadPricingSchedulesErr(ctx)
+		if sErr != nil {
+			return nil, sErr
+		}
+		_, closedFP, cErr := s.loadClosedBillingIntervals(ctx, s.store.SQL)
+		if cErr != nil {
+			return nil, cErr
+		}
+
+		where := []string{"1=1"}
+		args := []any{}
+		if req.ProviderID != "" && req.ProviderID != "all" {
+			where = append(where, "provider_id = ?")
+			args = append(args, req.ProviderID)
+		}
+		if req.ModelID != "" && req.ModelID != "all" {
+			where = append(where, "executed_model = ?")
+			args = append(args, req.ModelID)
+		}
+		if req.StartMs != nil {
+			where = append(where, "requested_at >= ?")
+			args = append(args, *req.StartMs)
+		}
+		if req.EndMs != nil {
+			where = append(where, "requested_at < ?")
+			args = append(args, *req.EndMs)
+		}
+		if req.MaxEventID != nil {
+			where = append(where, "id <= ?")
+			args = append(args, *req.MaxEventID)
+		}
+
+		popRows, pErr := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
+			SELECT id, provider_id, executed_model, requested_at, COALESCE(subscription_id,''),
+			       pricing_status, COALESCE(api_equiv_currency,'USD'), api_equiv_micros
+			FROM usage_events
+			WHERE `+strings.Join(where, " AND ")+`
+			ORDER BY id ASC
+		`), args...)
+		if pErr != nil {
+			return nil, fmt.Errorf("snapshot reprice population: %w", pErr)
+		}
+		popHash := sha256.New()
+		observedPairs := map[string]struct{}{}
+		var actualMaxID, scannedCount int64
+		for popRows.Next() {
+			var (
+				id, reqAt                 int64
+				prov, mod, subID, st, cur string
+				micros                    sql.NullInt64
+			)
+			if err := popRows.Scan(&id, &prov, &mod, &reqAt, &subID, &st, &cur, &micros); err != nil {
+				_ = popRows.Close()
+				return nil, fmt.Errorf("scan reprice population: %w", err)
+			}
+			scannedCount++
+			if id > actualMaxID {
+				actualMaxID = id
+			}
+			observedPairs[strings.ToLower(prov)+"\x00"+strings.ToLower(mod)] = struct{}{}
+			hashPopulationEvent(popHash, id, reqAt, prov, mod, subID, st, cur, micros)
+		}
+		if err := popRows.Err(); err != nil {
+			_ = popRows.Close()
+			return nil, fmt.Errorf("iterate reprice population: %w", err)
+		}
+		_ = popRows.Close()
+
+		if req.MaxEventID != nil && *req.MaxEventID != actualMaxID {
+			return nil, fmt.Errorf("%w (max_event_id mismatch: requested=%d actual=%d)", ErrPreviewStale, *req.MaxEventID, actualMaxID)
+		}
+
+		pinnedSchedules = filterSchedulesForPopulation(allSchedules, observedPairs)
+		popHex := hex.EncodeToString(popHash.Sum(nil))
+		currentDigest := computeRepricePreviewDigest(req, actualMaxID, scannedCount, popHex, pinnedSchedules, closedFP)
+		if strings.TrimSpace(req.PreviewDigest) != currentDigest {
 			return nil, fmt.Errorf("%w (preview=%s current=%s)", ErrPreviewStale, req.PreviewDigest, currentDigest)
 		}
+
+		snapBytes, mErr := json.Marshal(pinnedSchedules)
+		if mErr != nil {
+			return nil, fmt.Errorf("marshal pricing snapshot: %w", mErr)
+		}
+
 		b := make([]byte, 6)
 		_, _ = rand.Read(b)
 		jobID = fmt.Sprintf("reprice-%d-%s", nowMs, hex.EncodeToString(b))
@@ -715,14 +929,21 @@ func (s *Server) executeResumableReprice(ctx context.Context, req RepriceRequest
 			AllowCurrentEstimate: req.AllowCurrentEstimate,
 			Reason:               reason,
 			PreviewDigest:        currentDigest,
+			MaxEventID:           actualMaxID,
 			OldTotals:            map[string]int64{},
 			NewTotals:            map[string]int64{},
 			CreatedAtMs:          nowMs,
 		}
 		if _, err := s.store.SQL.ExecContext(ctx, s.store.Rebind(`
-			INSERT INTO pricing_reprice_jobs(id, status, provider_filter, model_filter, start_ms, end_ms, allow_current_estimate, reason, preview_digest, created_at)
-			VALUES(?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?)
-		`), job.ID, job.ProviderFilter, job.ModelFilter, job.StartMs, job.EndMs, allowInt, job.Reason, job.PreviewDigest, job.CreatedAtMs); err != nil {
+			INSERT INTO pricing_reprice_jobs(
+				id, status, provider_filter, model_filter, start_ms, end_ms,
+				allow_current_estimate, reason, preview_digest, max_event_id,
+				pricing_snapshot_json, created_at
+			)
+			VALUES(?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`), job.ID, job.ProviderFilter, job.ModelFilter, job.StartMs, job.EndMs,
+			allowInt, job.Reason, job.PreviewDigest, job.MaxEventID,
+			string(snapBytes), job.CreatedAtMs); err != nil {
 			return nil, err
 		}
 	}
@@ -735,8 +956,9 @@ func (s *Server) executeResumableReprice(ctx context.Context, req RepriceRequest
 			return &job, nil
 		}
 
-		where := []string{"id > ?"}
-		args := []any{job.LastEventID}
+		// RC01: Strictly bound execution to id <= job.MaxEventID so events ingested after preview are excluded!
+		where := []string{"id > ?", "id <= ?"}
+		args := []any{job.LastEventID, job.MaxEventID}
 		if job.ProviderFilter != "" && job.ProviderFilter != "all" {
 			where = append(where, "provider_id = ?")
 			args = append(args, job.ProviderFilter)
@@ -781,14 +1003,22 @@ func (s *Server) executeResumableReprice(ctx context.Context, req RepriceRequest
 			var it rowItem
 			var failedInt int
 			var tokQ string
-			if err := rows.Scan(&it.id, &it.prov, &it.mod, &it.tier, &it.reqAt, &failedInt, &tokQ, &it.sub,
+			if scanErr := rows.Scan(&it.id, &it.prov, &it.mod, &it.tier, &it.reqAt, &failedInt, &tokQ, &it.sub,
 				&it.b.InputUncachedTokens, &it.b.CacheReadTokens, &it.b.CacheWrite5mTokens, &it.b.CacheWrite1hTokens,
 				&it.b.OutputNonReasonTokens, &it.b.ReasoningTokens, &it.b.UnclassifiedTokens, &it.b.TotalTokens,
-				&it.oldCur, &it.oldMicros, &it.oldStatus); err == nil {
-				it.failed = failedInt != 0
-				it.b.Quality = engine.TokenQuality(tokQ)
-				todo = append(todo, it)
+				&it.oldCur, &it.oldMicros, &it.oldStatus); scanErr != nil {
+				_ = rows.Close()
+				s.markRepriceJobFailed(ctx, job.ID, scanErr.Error())
+				return nil, fmt.Errorf("scan reprice batch row: %w", scanErr)
 			}
+			it.failed = failedInt != 0
+			it.b.Quality = engine.TokenQuality(tokQ)
+			todo = append(todo, it)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			s.markRepriceJobFailed(ctx, job.ID, rErr.Error())
+			return nil, fmt.Errorf("iterate reprice batch rows: %w", rErr)
 		}
 		_ = rows.Close()
 		if len(todo) == 0 {
@@ -801,8 +1031,8 @@ func (s *Server) executeResumableReprice(ctx context.Context, req RepriceRequest
 			return nil, err
 		}
 
-		// F03: Revalidate protected billing periods INSIDE this batch transaction so any invoice confirmed
-		// during a long-running reprice job is strictly protected!
+		// F03 / RC02: Revalidate protected billing periods INSIDE this batch transaction so any invoice confirmed
+		// during a long-running or resumed reprice job is strictly protected!
 		closedPeriods, _, cpErr := s.loadClosedBillingIntervals(ctx, tx)
 		if cpErr != nil {
 			_ = tx.Rollback()
@@ -824,7 +1054,8 @@ func (s *Server) executeResumableReprice(ctx context.Context, req RepriceRequest
 				job.ExcludedClosedEvents++
 				continue
 			}
-			sched := matchScheduleAt(schedules, it.prov, it.mod, it.tier, it.b.InputUncachedTokens+it.b.CacheReadTokens, it.reqAt, it.reqAt, staleAfter, job.AllowCurrentEstimate)
+			// RC02: Always price using the job's immutable pinned pricing snapshot!
+			sched := matchScheduleAt(pinnedSchedules, it.prov, it.mod, it.tier, it.b.InputUncachedTokens+it.b.CacheReadTokens, it.reqAt, it.reqAt, staleAfter, job.AllowCurrentEstimate)
 			priced := engine.PriceEvent(it.b, sched, it.failed)
 			oldVal := int64(0)
 			if it.oldMicros.Valid {
@@ -896,6 +1127,7 @@ func (s *Server) executeResumableReprice(ctx context.Context, req RepriceRequest
 		`), job.LastEventID, job.MinAffectedBucket, job.AffectedEvents, job.UpdatedEvents,
 			job.ExcludedClosedEvents, string(oldJ), string(newJ), job.ID); pErr != nil {
 			_ = tx.Rollback()
+			s.markRepriceJobFailed(ctx, job.ID, pErr.Error())
 			return nil, pErr
 		}
 		if cErr := tx.Commit(); cErr != nil {
@@ -908,33 +1140,13 @@ func (s *Server) executeResumableReprice(ctx context.Context, req RepriceRequest
 		}
 	}
 
-	// F02: Rebuild ALL affected reconstructible hourly buckets from persisted job.MinAffectedBucket
-	// and reconcile raw vs rolled-up totals BEFORE marking job complete!
+	// RC03: Rebuild ALL affected reconstructible hourly buckets from persisted job.MinAffectedBucket
+	// and perform fail-closed, dimension-aware verification (request counts, tokens, and expenditure
+	// per bucket, currency, and attribution dimension) BEFORE marking job complete!
 	if job.MinAffectedBucket != nil {
-		if rErr := s.rebuildRollupsFromBucket(ctx, *job.MinAffectedBucket); rErr != nil {
+		if rErr := s.rebuildAndVerifyRollupsFromBucket(ctx, *job.MinAffectedBucket); rErr != nil {
 			s.markRepriceJobFailed(ctx, job.ID, rErr.Error())
 			return nil, rErr
-		}
-		// Verify reconstructed rollups match raw usage_events in the rebuilt range
-		var minRaw sql.NullInt64
-		_ = s.store.SQL.QueryRowContext(ctx, `SELECT MIN(requested_at) FROM usage_events`).Scan(&minRaw)
-		if minRaw.Valid {
-			effFrom := *job.MinAffectedBucket
-			if minRawBucket := (minRaw.Int64 / hourMs) * hourMs; effFrom < minRawBucket {
-				effFrom = minRawBucket
-			}
-			var rawApi, rollupApi int64
-			_ = s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`
-				SELECT COALESCE(SUM(COALESCE(api_equiv_micros, 0)), 0) FROM usage_events WHERE requested_at >= ?
-			`), effFrom).Scan(&rawApi)
-			_ = s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`
-				SELECT COALESCE(SUM(api_equiv_micros), 0) FROM usage_rollups_hourly WHERE bucket_start >= ?
-			`), effFrom).Scan(&rollupApi)
-			if rawApi != rollupApi {
-				mismatchErr := fmt.Errorf("reprice rollup verification mismatch from bucket %d: raw=%d rollup=%d", effFrom, rawApi, rollupApi)
-				s.markRepriceJobFailed(ctx, job.ID, mismatchErr.Error())
-				return nil, mismatchErr
-			}
 		}
 	}
 
@@ -959,7 +1171,7 @@ func (s *Server) markRepriceJobFailed(ctx context.Context, id, errMsg string) {
 func (s *Server) handleListRepriceJobs(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.store.SQL.QueryContext(r.Context(), `
 		SELECT id, status, provider_filter, model_filter, start_ms, end_ms, allow_current_estimate, reason,
-		       COALESCE(preview_digest,''), last_event_id, min_affected_bucket,
+		       COALESCE(preview_digest,''), max_event_id, last_event_id, min_affected_bucket,
 		       affected_events, updated_events, excluded_closed_events, old_totals_json, new_totals_json,
 		       created_at, rollups_rebuilt_at, completed_at, last_error
 		FROM pricing_reprice_jobs ORDER BY created_at DESC LIMIT 25
@@ -973,7 +1185,7 @@ func (s *Server) handleListRepriceJobs(w http.ResponseWriter, r *http.Request) {
 			var allowEst int
 			var oldJ, newJ string
 			if rows.Scan(&job.ID, &job.Status, &job.ProviderFilter, &job.ModelFilter, &sMs, &eMs, &allowEst, &job.Reason,
-				&job.PreviewDigest, &job.LastEventID, &minBkt,
+				&job.PreviewDigest, &job.MaxEventID, &job.LastEventID, &minBkt,
 				&job.AffectedEvents, &job.UpdatedEvents, &job.ExcludedClosedEvents, &oldJ, &newJ,
 				&job.CreatedAtMs, &rebuiltAt, &cMs, &job.LastError) == nil {
 				if sMs.Valid {

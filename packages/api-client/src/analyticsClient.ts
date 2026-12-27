@@ -237,7 +237,7 @@ export class AnalyticsClient {
   }
 
   public executeReprice(
-    payload: RepriceRequestDTO = {}
+    payload: RepriceRequestDTO
   ): Promise<{ repriced: number; job: RepriceJobDTO }> {
     return this.req('POST', '/api/v1/pricing/reprice', payload);
   }

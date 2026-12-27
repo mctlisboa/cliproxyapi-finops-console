@@ -1025,6 +1025,7 @@ export const PricingConfigScreen: React.FC = () => {
         allow_current_estimate: repriceAllowEst,
         reason: repriceReason.trim() || 'Operator confirmed repricing',
         preview_digest: repricePreview.preview_digest,
+        max_event_id: repricePreview.max_event_id,
       });
       await refreshLive();
       setNotice(

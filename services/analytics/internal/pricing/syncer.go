@@ -203,35 +203,30 @@ func (s *Syncer) isSyncDue(ctx context.Context) bool {
 	return nowMs >= nextRun.Int64
 }
 
+// acquireLease atomically claims or renews the DB-backed sync lease using a single
+// conditional UPSERT (RC05). Under both PostgreSQL READ COMMITTED (EvalPlanQual) and
+// SQLite WAL serialization, exactly one concurrent worker can take over an expired
+// or absent lease with zero read-then-update race window.
 func (s *Syncer) acquireLease(ctx context.Context, nowMs int64) (bool, error) {
 	expMs := nowMs + syncLeaseTTL.Milliseconds()
-	tx, err := s.store.SQL.BeginTx(ctx, nil)
+	res, err := s.store.SQL.ExecContext(ctx, s.store.Rebind(`
+		INSERT INTO pricing_sync_leases(lease_key, holder_id, acquired_at, expires_at)
+		VALUES(?, ?, ?, ?)
+		ON CONFLICT(lease_key) DO UPDATE SET
+			holder_id   = excluded.holder_id,
+			acquired_at = excluded.acquired_at,
+			expires_at  = excluded.expires_at
+		WHERE pricing_sync_leases.expires_at <= ?
+		   OR pricing_sync_leases.holder_id = ?
+	`), syncLeaseKey, s.holderID, nowMs, expMs, nowMs, s.holderID)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	var holder string
-	var expires int64
-	err = tx.QueryRowContext(ctx, s.store.Rebind(`SELECT holder_id, expires_at FROM pricing_sync_leases WHERE lease_key = ?`), syncLeaseKey).Scan(&holder, &expires)
-	if err == nil {
-		if holder != s.holderID && expires > nowMs {
-			return false, nil
-		}
-		if _, err := tx.ExecContext(ctx, s.store.Rebind(`UPDATE pricing_sync_leases SET holder_id = ?, acquired_at = ?, expires_at = ? WHERE lease_key = ?`), s.holderID, nowMs, expMs, syncLeaseKey); err != nil {
-			return false, err
-		}
-	} else if errors.Is(err, sql.ErrNoRows) {
-		if _, err := tx.ExecContext(ctx, s.store.Rebind(`INSERT INTO pricing_sync_leases(lease_key, holder_id, acquired_at, expires_at) VALUES(?, ?, ?, ?)`), syncLeaseKey, s.holderID, nowMs, expMs); err != nil {
-			return false, nil
-		}
-	} else {
+	n, err := res.RowsAffected()
+	if err != nil {
 		return false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return true, nil
+	return n > 0, nil
 }
 
 func (s *Syncer) releaseLease(ctx context.Context) {

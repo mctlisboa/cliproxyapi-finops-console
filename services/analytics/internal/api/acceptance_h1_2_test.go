@@ -154,8 +154,13 @@ func TestH1_2_RetentionAlignedToCompleteHourlyBucketsPreservesBoundaryEvents(t *
 		t.Fatalf("P0.2 REGRESSION: expected exactly 1 deleted event (09:15), got %d", deleted)
 	}
 
-	// Trigger rollup rebuild via reprice -> 09:00 preserved (1) + 10:00 rebuilt cleanly (2) = 3 total!
-	doJSON(t, http.MethodPost, ts.URL+"/api/v1/pricing/reprice", nil, nil)
+	// Trigger rollup rebuild via preview + reprice -> 09:00 preserved (1) + 10:00 rebuilt cleanly (2) = 3 total!
+	var prev api.RepricePreviewResponse
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/pricing/reprice/preview", api.RepriceRequestDTO{}, &prev)
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/pricing/reprice", api.RepriceRequestDTO{
+		PreviewDigest: prev.PreviewDigest,
+		MaxEventID:    &prev.MaxEventID,
+	}, nil)
 
 	var sum nullableSummaryResponse
 	doJSON(t, http.MethodGet, fmt.Sprintf("%s/api/v1/summary?start_ms=%d&end_ms=%d", ts.URL, h09, h11), nil, &sum)

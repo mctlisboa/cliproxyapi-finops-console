@@ -147,7 +147,12 @@ func TestH1_1_UpgradeFromV01DatabaseBackfillsHistoricalRollupsAndPreservesPostRe
 		t.Fatalf("insert pre-retention rollup: %v", err)
 	}
 
-	doJSON(t, http.MethodPost, ts.URL+"/api/v1/pricing/reprice", nil, nil)
+	var prev api.RepricePreviewResponse
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/pricing/reprice/preview", api.RepriceRequestDTO{}, &prev)
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/pricing/reprice", api.RepriceRequestDTO{
+		PreviewDigest: prev.PreviewDigest,
+		MaxEventID:    &prev.MaxEventID,
+	}, nil)
 
 	var oldSum summaryResponse
 	doJSON(t, http.MethodGet, fmt.Sprintf("%s/api/v1/summary?start_ms=%d&end_ms=%d", ts.URL, oldBucket-3600*1000, oldBucket+2*3600*1000), nil, &oldSum)

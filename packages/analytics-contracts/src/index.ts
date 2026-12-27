@@ -385,6 +385,7 @@ export interface RepriceRequestDTO {
   allow_current_estimate?: boolean;
   reason?: string;
   preview_digest?: string;
+  max_event_id?: number;
 }
 
 export interface RepricePreviewResponse {
@@ -397,7 +398,9 @@ export interface RepricePreviewResponse {
   affected_subscriptions: string[];
   affected_harnesses: string[];
   uses_current_estimate: boolean;
-  preview_digest?: string;
+  preview_digest: string;
+  max_event_id: number;
+  scanned_events: number;
 }
 
 export interface RepriceJobDTO {
@@ -409,6 +412,7 @@ export interface RepriceJobDTO {
   end_ms: number | null;
   allow_current_estimate: boolean;
   reason: string;
+  max_event_id?: number;
   last_event_id: number;
   affected_events: number;
   updated_events: number;

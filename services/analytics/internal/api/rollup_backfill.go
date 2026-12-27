@@ -262,7 +262,31 @@ func (s *Server) markBackfillFailed(ctx context.Context, err error) (RollupBackf
 func (s *Server) rebuildRollupsFromBucket(ctx context.Context, fromBucketMs int64) error {
 	s.rollupMu.Lock()
 	defer s.rollupMu.Unlock()
+	return s.rebuildRollupsFromBucketLocked(ctx, fromBucketMs)
+}
 
+// rebuildAndVerifyRollupsFromBucket rebuilds affected hourly rollups and performs
+// fail-closed, dimension-aware verification under s.rollupMu so concurrent ingestion
+// cannot race between reconstruction and reconciliation (RC03).
+func (s *Server) rebuildAndVerifyRollupsFromBucket(ctx context.Context, fromBucketMs int64) error {
+	s.rollupMu.Lock()
+	defer s.rollupMu.Unlock()
+	if err := s.rebuildRollupsFromBucketLocked(ctx, fromBucketMs); err != nil {
+		return err
+	}
+	return s.verifyRollupsFromBucketLocked(ctx, fromBucketMs)
+}
+
+// VerifyRollupsFromBucket reconciles raw usage_events against usage_rollups_hourly from
+// fromBucketMs onward across every hourly bucket, currency, and attribution dimension,
+// verifying request counts, token counts, and expenditure. Propagates all SQL/scan errors (RC03).
+func (s *Server) VerifyRollupsFromBucket(ctx context.Context, fromBucketMs int64) error {
+	s.rollupMu.Lock()
+	defer s.rollupMu.Unlock()
+	return s.verifyRollupsFromBucketLocked(ctx, fromBucketMs)
+}
+
+func (s *Server) rebuildRollupsFromBucketLocked(ctx context.Context, fromBucketMs int64) error {
 	var minReq sql.NullInt64
 	if err := s.store.SQL.QueryRowContext(ctx, `SELECT MIN(requested_at) FROM usage_events`).Scan(&minReq); err != nil {
 		return err
@@ -314,7 +338,8 @@ func (s *Server) rebuildRollupsFromBucket(ctx context.Context, fromBucketMs int6
 			)
 			if scanErr := rows.Scan(&id, &reqAt, &inst, &prov, &sub, &hID, &pID, &aID, &mod, &attr, &cur,
 				&failedInt, &httpSt, &prSt, &inU, &cR, &cW, &outNR, &reas, &totTok, &apiM, &metM, &latMs); scanErr != nil {
-				continue
+				_ = rows.Close()
+				return fmt.Errorf("scan usage_events during rollup rebuild: %w", scanErr)
 			}
 			lastID = id
 			count++
@@ -354,6 +379,10 @@ func (s *Server) rebuildRollupsFromBucket(ctx context.Context, fromBucketMs int6
 			rd.latencySumMs += latMs
 			rd.latencyHist[engine.LatencyBucketKey(latMs)]++
 		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate usage_events during rollup rebuild: %w", rErr)
+		}
 		_ = rows.Close()
 		for _, rd := range rollups {
 			if uErr := s.upsertRollupDelta(ctx, tx, rd); uErr != nil {
@@ -365,6 +394,149 @@ func (s *Server) rebuildRollupsFromBucket(ctx context.Context, fromBucketMs int6
 		}
 	}
 	return tx.Commit()
+}
+
+type rollupVerifyKey struct {
+	bucketStart       int64
+	proxyInstanceID   string
+	providerID        string
+	subscriptionID    string
+	harnessID         string
+	projectID         string
+	agentID           string
+	executedModel     string
+	attributionStatus string
+	currency          string
+}
+
+type rollupVerifyMetrics struct {
+	requests            int64
+	totalTokens         int64
+	apiEquivMicros      int64
+	meteredActualMicros int64
+}
+
+func (s *Server) verifyRollupsFromBucketLocked(ctx context.Context, fromBucketMs int64) error {
+	var minReq sql.NullInt64
+	if err := s.store.SQL.QueryRowContext(ctx, `SELECT MIN(requested_at) FROM usage_events`).Scan(&minReq); err != nil {
+		return fmt.Errorf("verify rollups min raw requested_at: %w", err)
+	}
+	if !minReq.Valid {
+		return nil
+	}
+	minRawBucket := (minReq.Int64 / hourMs) * hourMs
+	effFrom := (fromBucketMs / hourMs) * hourMs
+	if effFrom < minRawBucket {
+		effFrom = minRawBucket
+	}
+
+	rawRows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
+		SELECT
+			(requested_at / 3600000) * 3600000 AS bucket_start,
+			proxy_instance_id,
+			provider_id,
+			COALESCE(subscription_id, ''),
+			COALESCE(harness_id, ''),
+			COALESCE(project_id, ''),
+			COALESCE(agent_id, ''),
+			executed_model,
+			attribution_status,
+			COALESCE(api_equiv_currency, 'USD'),
+			COUNT(*),
+			COALESCE(SUM(total_tokens), 0),
+			COALESCE(SUM(COALESCE(api_equiv_micros, 0)), 0),
+			COALESCE(SUM(COALESCE(metered_actual_micros, 0)), 0)
+		FROM usage_events
+		WHERE requested_at >= ?
+		GROUP BY
+			(requested_at / 3600000) * 3600000,
+			proxy_instance_id, provider_id, COALESCE(subscription_id, ''),
+			COALESCE(harness_id, ''), COALESCE(project_id, ''), COALESCE(agent_id, ''),
+			executed_model, attribution_status, COALESCE(api_equiv_currency, 'USD')
+	`), effFrom)
+	if err != nil {
+		return fmt.Errorf("verify rollups query raw aggregates: %w", err)
+	}
+	defer rawRows.Close()
+
+	rawMap := map[rollupVerifyKey]rollupVerifyMetrics{}
+	for rawRows.Next() {
+		var k rollupVerifyKey
+		var m rollupVerifyMetrics
+		if err := rawRows.Scan(
+			&k.bucketStart, &k.proxyInstanceID, &k.providerID, &k.subscriptionID,
+			&k.harnessID, &k.projectID, &k.agentID, &k.executedModel, &k.attributionStatus, &k.currency,
+			&m.requests, &m.totalTokens, &m.apiEquivMicros, &m.meteredActualMicros,
+		); err != nil {
+			return fmt.Errorf("verify rollups scan raw aggregate: %w", err)
+		}
+		rawMap[k] = m
+	}
+	if err := rawRows.Err(); err != nil {
+		return fmt.Errorf("verify rollups iterate raw aggregates: %w", err)
+	}
+
+	rollupRows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
+		SELECT
+			bucket_start,
+			proxy_instance_id,
+			provider_id,
+			subscription_id,
+			harness_id,
+			project_id,
+			agent_id,
+			executed_model,
+			attribution_status,
+			currency,
+			request_count,
+			total_tokens,
+			api_equiv_micros,
+			metered_actual_micros
+		FROM usage_rollups_hourly
+		WHERE bucket_start >= ?
+	`), effFrom)
+	if err != nil {
+		return fmt.Errorf("verify rollups query hourly rollups: %w", err)
+	}
+	defer rollupRows.Close()
+
+	rollupMap := map[rollupVerifyKey]rollupVerifyMetrics{}
+	for rollupRows.Next() {
+		var k rollupVerifyKey
+		var m rollupVerifyMetrics
+		if err := rollupRows.Scan(
+			&k.bucketStart, &k.proxyInstanceID, &k.providerID, &k.subscriptionID,
+			&k.harnessID, &k.projectID, &k.agentID, &k.executedModel, &k.attributionStatus, &k.currency,
+			&m.requests, &m.totalTokens, &m.apiEquivMicros, &m.meteredActualMicros,
+		); err != nil {
+			return fmt.Errorf("verify rollups scan hourly rollup: %w", err)
+		}
+		rollupMap[k] = m
+	}
+	if err := rollupRows.Err(); err != nil {
+		return fmt.Errorf("verify rollups iterate hourly rollups: %w", err)
+	}
+
+	for k, rm := range rawMap {
+		lm, ok := rollupMap[k]
+		if !ok {
+			return fmt.Errorf("rollup verification missing bucket=%d cur=%s sub=%s harness=%s model=%s (raw req=%d tok=%d api=%d)",
+				k.bucketStart, k.currency, k.subscriptionID, k.harnessID, k.executedModel, rm.requests, rm.totalTokens, rm.apiEquivMicros)
+		}
+		if rm != lm {
+			return fmt.Errorf("rollup verification mismatch bucket=%d cur=%s sub=%s harness=%s model=%s: raw(req=%d tok=%d api=%d met=%d) != rollup(req=%d tok=%d api=%d met=%d)",
+				k.bucketStart, k.currency, k.subscriptionID, k.harnessID, k.executedModel,
+				rm.requests, rm.totalTokens, rm.apiEquivMicros, rm.meteredActualMicros,
+				lm.requests, lm.totalTokens, lm.apiEquivMicros, lm.meteredActualMicros)
+		}
+	}
+	for k, lm := range rollupMap {
+		if _, ok := rawMap[k]; !ok {
+			return fmt.Errorf("rollup verification unexpected extra row bucket=%d cur=%s sub=%s harness=%s model=%s (rollup req=%d tok=%d api=%d)",
+				k.bucketStart, k.currency, k.subscriptionID, k.harnessID, k.executedModel, lm.requests, lm.totalTokens, lm.apiEquivMicros)
+		}
+	}
+	return nil
 }
 
 // ensureRollupBackfillOnStartup automatically migrates any pre-0002 raw usage_events

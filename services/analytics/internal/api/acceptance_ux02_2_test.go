@@ -289,12 +289,22 @@ func TestUX02_2_F02_CrashSafeInterruptedRepriceRebuildsAllRollups(t *testing.T) 
 		"pricing_source":       "custom_override",
 	}, nil)
 
-	// Run ONLY 1 batch (500 events: all 300 of hr1 + 200 of hr2) to simulate process crash mid-reprice!
+	// Preview first (RC01 mandatory preview_digest + max_event_id), then run ONLY 1 batch (500 events)
+	// to simulate process crash mid-reprice!
+	var f02Prev api.RepricePreviewResponse
+	resPrev := doReq(t, router, http.MethodPost, "/api/v1/pricing/reprice/preview", map[string]any{
+		"provider_id": "customprov", "model_id": "reprice-model-x",
+	}, &f02Prev)
+	if resPrev.Code != http.StatusOK || f02Prev.PreviewDigest == "" {
+		t.Fatalf("f02 preview failed: %d %s", resPrev.Code, resPrev.Body.String())
+	}
 	partialJob, err := srv.ExecuteResumableReprice(context.Background(), api.RepriceRequestDTO{
-		ProviderID: "customprov",
-		ModelID:    "reprice-model-x",
-		Reason:     "crash recovery test",
-		MaxBatches: 1,
+		ProviderID:    "customprov",
+		ModelID:       "reprice-model-x",
+		Reason:        "crash recovery test",
+		PreviewDigest: f02Prev.PreviewDigest,
+		MaxEventID:    &f02Prev.MaxEventID,
+		MaxBatches:    1,
 	})
 	if err != nil {
 		t.Fatalf("batch 1 execute: %v", err)
@@ -478,6 +488,7 @@ func TestUX02_2_F03_StrictRepriceValidationDigestAndMidJobInvoiceProtection(t *t
 		ProviderID:    "anthropic",
 		ModelID:       "f03-model",
 		PreviewDigest: prev2.PreviewDigest,
+		MaxEventID:    &prev2.MaxEventID,
 		MaxBatches:    1,
 	})
 	if err != nil || job1.Status != "in_progress" || job1.UpdatedEvents != 500 {
@@ -521,7 +532,10 @@ func TestUX02_2_F03_StrictRepriceValidationDigestAndMidJobInvoiceProtection(t *t
 	if resPrev.Code != http.StatusInternalServerError {
 		t.Fatalf("F03 violation: preview must abort (500) when billing_periods fails, got %d", resPrev.Code)
 	}
-	resExec := doReq(t, brokenRouter, http.MethodPost, "/api/v1/pricing/reprice", map[string]any{}, nil)
+	resExec := doReq(t, brokenRouter, http.MethodPost, "/api/v1/pricing/reprice", map[string]any{
+		"preview_digest": "any-digest",
+		"max_event_id":   0,
+	}, nil)
 	if resExec.Code != http.StatusInternalServerError {
 		t.Fatalf("F03 violation: reprice must abort (500) when billing_periods fails, got %d", resExec.Code)
 	}
@@ -1020,7 +1034,7 @@ func TestUX02_2_PostgresFullQualification(t *testing.T) {
 
 	partJob, err := srv.ExecuteResumableReprice(context.Background(), api.RepriceRequestDTO{
 		ProviderID: "anthropic", ModelID: "pg-unpriced-reprice",
-		PreviewDigest: pgPrev.PreviewDigest, MaxBatches: 1,
+		PreviewDigest: pgPrev.PreviewDigest, MaxEventID: &pgPrev.MaxEventID, MaxBatches: 1,
 	})
 	if err != nil || partJob.Status != "in_progress" || partJob.UpdatedEvents != 500 {
 		t.Fatalf("PG batch 1 failed: job=%+v err=%v", partJob, err)

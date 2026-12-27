@@ -400,7 +400,9 @@ async function main() {
       [
         '--headless=new',
         '--no-sandbox',
+        '--disable-dev-shm-usage',
         '--disable-gpu',
+        '--remote-allow-origins=*',
         `--remote-debugging-port=${CDP_PORT}`,
         `--user-data-dir=${userDataDir}`,
         'about:blank',
@@ -409,7 +411,7 @@ async function main() {
     );
 
     let wsUrl;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 120; i++) {
       try {
         const pages = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json`)).json();
         const page = pages.find((p) => p.type === 'page' && p.webSocketDebuggerUrl);

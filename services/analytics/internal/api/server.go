@@ -4258,13 +4258,17 @@ func (s *Server) handleDeletePricing(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReprice(w http.ResponseWriter, r *http.Request) {
-	req, decErr := decodeOptionalRepriceRequest(w, r)
+	req, decErr := decodeRequiredRepriceRequest(w, r)
 	if decErr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": decErr.Error()})
 		return
 	}
 	job, err := s.executeResumableReprice(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, ErrRepriceRequestEmpty) || errors.Is(err, ErrPreviewRequired) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
 		if errors.Is(err, ErrRepriceJobNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 			return
@@ -4781,6 +4785,14 @@ func (s *Server) loadLatestQuotasBySubscription(ctx context.Context) map[string]
 }
 
 func (s *Server) loadPricingSchedules(ctx context.Context) []engine.PricingSchedule {
+	out, err := s.loadPricingSchedulesErr(ctx)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+func (s *Server) loadPricingSchedulesErr(ctx context.Context) ([]engine.PricingSchedule, error) {
 	rows, err := s.store.SQL.QueryContext(ctx, `
 		SELECT id, provider_id, model_id, COALESCE(source_provider_id,''), COALESCE(source_model_id,''),
 		       COALESCE(match_reason,'exact_canonical'), COALESCE(unit,'usd_per_1m_tokens'),
@@ -4789,13 +4801,13 @@ func (s *Server) loadPricingSchedules(ctx context.Context) []engine.PricingSched
 		       cache_write_5m_micros_per_1m, cache_write_1h_micros_per_1m, reasoning_micros_per_1m,
 		       effective_from, effective_to, pricing_source, COALESCE(version,1),
 		       observed_at, validated_at, COALESCE(is_legacy_baseline,0),
-		       COALESCE(cache_read_supported,1), COALESCE(cache_write_5m_supported,1), COALESCE(cache_write_1h_supported,1),
+		       COALESCE(cache_read_supported,0), COALESCE(cache_write_5m_supported,1), COALESCE(cache_write_1h_supported,1),
 		       COALESCE(reasoning_rate_mode,'included_in_output'), COALESCE(unsupported_dimensions_json,'[]'),
 		       COALESCE(status,'active'), notes
 		FROM pricing_schedules ORDER BY effective_from DESC, version DESC, id DESC
 	`)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("load pricing schedules: %w", err)
 	}
 	defer rows.Close()
 	var out []engine.PricingSchedule
@@ -4813,32 +4825,36 @@ func (s *Server) loadPricingSchedules(ctx context.Context) []engine.PricingSched
 			&sc.EffectiveFrom, &effTo, &sc.PricingSource, &sc.Version,
 			&obsAt, &valAt, &isLeg,
 			&crSup, &cw5Sup, &cw1Sup, &sc.ReasoningRateMode, &unsupJSON, &sc.Status, &sc.Notes,
-		); err == nil {
-			if reas.Valid {
-				v := reas.Int64
-				sc.ReasoningMicrosPer1M = &v
-			}
-			if effTo.Valid {
-				v := effTo.Int64
-				sc.EffectiveTo = &v
-			}
-			if obsAt.Valid {
-				v := obsAt.Int64
-				sc.ObservedAt = &v
-			}
-			if valAt.Valid {
-				v := valAt.Int64
-				sc.ValidatedAt = &v
-			}
-			sc.IsLegacyBaseline = isLeg != 0
-			sc.CacheReadSupported = crSup != 0
-			sc.CacheWrite5mSupported = cw5Sup != 0
-			sc.CacheWrite1hSupported = cw1Sup != 0
-			_ = json.Unmarshal([]byte(unsupJSON), &sc.UnsupportedDimensions)
-			out = append(out, sc)
+		); err != nil {
+			return nil, fmt.Errorf("scan pricing schedule: %w", err)
 		}
+		if reas.Valid {
+			v := reas.Int64
+			sc.ReasoningMicrosPer1M = &v
+		}
+		if effTo.Valid {
+			v := effTo.Int64
+			sc.EffectiveTo = &v
+		}
+		if obsAt.Valid {
+			v := obsAt.Int64
+			sc.ObservedAt = &v
+		}
+		if valAt.Valid {
+			v := valAt.Int64
+			sc.ValidatedAt = &v
+		}
+		sc.IsLegacyBaseline = isLeg != 0
+		sc.CacheReadSupported = crSup != 0
+		sc.CacheWrite5mSupported = cw5Sup != 0
+		sc.CacheWrite1hSupported = cw1Sup != 0
+		_ = json.Unmarshal([]byte(unsupJSON), &sc.UnsupportedDimensions)
+		out = append(out, sc)
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate pricing schedules: %w", err)
+	}
+	return out, nil
 }
 
 func (s *Server) loadClientIdentitiesByHash(ctx context.Context) map[string]ClientIdentityDTO {
