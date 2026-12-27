@@ -22,6 +22,17 @@ type Config struct {
 	CORSOrigin           string
 	BackupDir            string
 
+	// Automated API Pricing Synchroniser (UX-02.1)
+	PricingSyncOffline     bool
+	PricingSyncInterval    time.Duration
+	PricingSyncJitter      time.Duration
+	PricingStaleAfter      time.Duration
+	PricingPrimaryURL      string
+	PricingFallbackURL     string
+	PricingFallbackAPIKey  string
+	PricingHTTPTimeout     time.Duration
+	PricingMaxResponseBytes int64
+
 	// Optional Component D Queue Collector (disabled by default; native plugin is primary)
 	QueueCollectorEnabled bool
 	QueueCollectorMode    string // "http" or "resp"
@@ -43,8 +54,17 @@ func Load() Config {
 		HMACSalt:              strings.TrimSpace(os.Getenv("ANALYTICS_HMAC_SALT")),
 		RetentionDaysRaw:      envInt("ANALYTICS_RETENTION_DAYS_RAW", 180),
 		CORSOrigin:            strings.TrimSpace(os.Getenv("ANALYTICS_CORS_ORIGIN")),
-		BackupDir:             envOr("ANALYTICS_BACKUP_DIR", "./data/backups"),
-		QueueCollectorEnabled: envBool("QUEUE_COLLECTOR_ENABLED", false),
+		BackupDir:               envOr("ANALYTICS_BACKUP_DIR", "./data/backups"),
+		PricingSyncOffline:      envBool("ANALYTICS_PRICING_OFFLINE", false),
+		PricingSyncInterval:     time.Duration(envInt("ANALYTICS_PRICING_SYNC_INTERVAL_HOURS", 24)) * time.Hour,
+		PricingSyncJitter:       time.Duration(envInt("ANALYTICS_PRICING_SYNC_JITTER_SECONDS", 120)) * time.Second,
+		PricingStaleAfter:       time.Duration(envInt("ANALYTICS_PRICING_STALE_AFTER_HOURS", 48)) * time.Hour,
+		PricingPrimaryURL:       envOr("ANALYTICS_PRICING_PRIMARY_URL", "https://models.dev/api.json?type=all"),
+		PricingFallbackURL:      envOr("ANALYTICS_PRICING_FALLBACK_URL", "https://openrouter.ai/api/v1/models"),
+		PricingFallbackAPIKey:   strings.TrimSpace(os.Getenv("ANALYTICS_OPENROUTER_API_KEY")),
+		PricingHTTPTimeout:      time.Duration(envInt("ANALYTICS_PRICING_HTTP_TIMEOUT_SECONDS", 20)) * time.Second,
+		PricingMaxResponseBytes: int64(envInt("ANALYTICS_PRICING_MAX_RESPONSE_MB", 25)) << 20,
+		QueueCollectorEnabled:   envBool("QUEUE_COLLECTOR_ENABLED", false),
 		QueueCollectorMode:    strings.ToLower(envOr("QUEUE_COLLECTOR_MODE", "http")),
 		QueuePollInterval:     time.Duration(envInt("QUEUE_POLL_INTERVAL_MS", 2000)) * time.Millisecond,
 		ProxyInstanceID:       envOr("PROXY_INSTANCE_ID", "proxy-primary"),

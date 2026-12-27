@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Alert,
   Button,
@@ -6,15 +6,19 @@ import {
   Icon,
   Label,
   SegmentedRadioGroup,
+  Select,
   Text,
 } from '@gravity-ui/uikit';
 import {
   ArrowsRotateLeft,
+  ChevronDown,
+  ChevronUp,
   CircleCheck,
   CircleDollar,
   Pulse,
   TriangleExclamation,
 } from '@gravity-ui/icons';
+import type { AllocationMethod } from '@cliproxy-finops/synthetic-data';
 import { ConsoleChart, ConsoleTable, ProvenanceLabel, StateNotice } from '@cliproxy-finops/ui';
 import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import { SubscriptionHarnessMatrix } from '../components/SubscriptionHarnessMatrix';
@@ -42,12 +46,25 @@ function renderCurrencyCell(
   return <span className="cpa-mono">{formatMicrosCurrency(singleMicros, currency ?? 'USD')}</span>;
 }
 
+function formatRelativeAge(ageMs: number | undefined): string {
+  if (ageMs == null || ageMs < 0) return 'just now';
+  const secs = Math.floor(ageMs / 1000);
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
 export const OverviewScreen: React.FC = () => {
   const {
     dataMode,
     accessMode,
     overviewLens,
     setOverviewLens,
+    allocationMethod,
+    setAllocationMethod,
     syntheticSnapshot,
     liveSummary,
     liveRequests,
@@ -63,18 +80,49 @@ export const OverviewScreen: React.FC = () => {
     setRoute,
   } = useConsole();
 
+  const [attentionExpanded, setAttentionExpanded] = useState(false);
+
   const hasManagement = accessMode === 'full' || accessMode === 'management_only' || accessMode === 'demo';
 
   const metrics = useMemo(() => {
     if (dataMode === 'live' && liveSummary) {
       const ov = liveSummary.overview;
       const errRate = ov.total_requests > 0 ? (ov.failed_requests / ov.total_requests) * 100 : 0;
+      const byCurRecon = liveSummary.reconciliation.by_currency ?? {};
+      const reconEntries = Object.values(byCurRecon);
+      const driftedCurrencies = reconEntries.filter(
+        (e) => !e.fleet.reconciled || !e.scoped.reconciled
+      );
+      const collectionHistoryComplete =
+        ov.collection_history_complete !== undefined
+          ? ov.collection_history_complete
+          : (ov.financial_reporting_status ?? liveHealth?.financial_reporting_status) === 'complete';
+      const finStatus = ov.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? 'unknown';
+      const unpricedReqs = ov.unpriced_requests ?? 0;
+      const pricedReqs = ov.priced_requests ?? Math.max(0, ov.total_requests - unpricedReqs);
+      const pricedTokens = ov.priced_tokens ?? ov.total_tokens;
+      const pricingTokenCovPct =
+        ov.pricing_token_coverage_pct !== undefined ? ov.pricing_token_coverage_pct : ov.pricing_coverage_pct;
+      const fallbackReqs = ov.fallback_estimate_requests ?? 0;
+      const staleQuoteReqs = ov.stale_quote_requests ?? 0;
+      const legacyReqs = ov.legacy_baseline_requests ?? 0;
+
+      const comparisonTrustworthy =
+        !ov.mixed_currencies &&
+        collectionHistoryComplete &&
+        finStatus === 'complete' &&
+        unpricedReqs === 0 &&
+        staleQuoteReqs === 0;
+
       return {
         totalRequests: ov.total_requests,
         failedRequests: ov.failed_requests,
         rateLimited: ov.rate_limited_requests,
         errorRatePct: errRate,
         totalTokens: ov.total_tokens,
+        pricedRequests: pricedReqs,
+        unpricedRequests: unpricedReqs,
+        pricedTokens,
         cachedTokens: ov.cache_read_tokens,
         reasoningTokens: ov.reasoning_tokens,
         actualSpendMicros: ov.actual_spend_micros,
@@ -86,37 +134,63 @@ export const OverviewScreen: React.FC = () => {
         avgLatencyMs: ov.p50_latency_ms,
         p95LatencyMs: ov.p95_latency_ms,
         pricingCoveragePct: ov.pricing_coverage_pct,
+        pricingTokenCoveragePct: pricingTokenCovPct,
+        fallbackEstimateReqs: fallbackReqs,
+        staleQuoteReqs,
+        legacyBaselineReqs: legacyReqs,
         attributionCoveragePct: ov.attribution_coverage_pct,
         completenessPct:
           ov.collection_completeness_pct !== undefined
             ? ov.collection_completeness_pct
             : liveHealth?.collection_completeness_pct ?? null,
-        financialReportingStatus:
-          ov.financial_reporting_status ?? liveHealth?.financial_reporting_status ?? 'unknown',
+        collectionHistoryComplete,
+        historicalDroppedEvents: ov.historical_dropped_events ?? 0,
+        latestCollectorStatus: ov.latest_collector_status ?? finStatus,
+        financialReportingStatus: finStatus,
         allocationStatus: liveSummary.window?.allocation_status ?? 'provisional',
+        consumerFiltered: Boolean(liveSummary.window?.consumer_filtered),
         currency: ov.currency ?? 'USD',
         mixedCurrencies: Boolean(ov.mixed_currencies),
         currencyTotals: liveSummary.currency_totals ?? {},
+        currencySummaries: liveSummary.currency_summaries ?? {},
         reconciled: liveSummary.reconciliation.reconciled,
         residualMicros: liveSummary.reconciliation.residual_micros,
-        underutilizedSubs: liveSummary.subscriptions.filter((s) => s.underutilized).map((s) => ({
-          id: s.id,
-          name: s.name,
-          currency: s.currency ?? 'USD',
-          actualMicros: s.prorated_fee_micros,
-          apiEquivMicros: s.api_equiv_micros,
-          netSavingsMicros: s.net_savings_micros,
-          breakEvenRatio: s.break_even_ratio,
-        })),
+        scopedResidualMicros: liveSummary.reconciliation.scoped_residual_micros ?? liveSummary.reconciliation.residual_micros,
+        reconByCurrency: reconEntries,
+        driftedCurrencies,
+        comparisonTrustworthy,
+        underutilizedSubs: liveSummary.subscriptions
+          .filter((s) => s.underutilized && !s.currency_mismatch && s.break_even_ratio != null)
+          .map((s) => ({
+            id: s.id,
+            name: s.name,
+            currency: s.currency ?? 'USD',
+            apiEquivCurrency: s.api_equiv_currency ?? s.currency ?? 'USD',
+            actualMicros: s.prorated_fee_micros,
+            apiEquivMicros: s.api_equiv_micros,
+            netSavingsMicros: s.net_savings_micros,
+            breakEvenRatio: s.break_even_ratio,
+          })),
       };
     }
+
     const ov = syntheticSnapshot.overview;
+    const unpricedReqs = syntheticSnapshot.filteredEvents.filter((e) => e.pricingStatus !== 'priced' && e.pricingStatus !== 'failed_zero').length;
+    const pricedReqs = Math.max(0, ov.totalRequests - unpricedReqs);
+    const pricedTokens = syntheticSnapshot.filteredEvents
+      .filter((e) => e.pricingStatus === 'priced' || e.pricingStatus === 'failed_zero')
+      .reduce((acc, e) => acc + e.totalTokens, 0);
+    const pricingTokenCovPct = ov.totalTokens > 0 ? Math.round((pricedTokens / ov.totalTokens) * 1000) / 10 : 100;
+
     return {
       totalRequests: ov.totalRequests,
       failedRequests: ov.failedRequests,
       rateLimited: ov.rateLimitRequests,
       errorRatePct: ov.errorRatePct,
       totalTokens: ov.totalTokens,
+      pricedRequests: pricedReqs,
+      unpricedRequests: unpricedReqs,
+      pricedTokens,
       cachedTokens: ov.cacheReadTokens,
       reasoningTokens: ov.reasoningTokens,
       actualSpendMicros: ov.actualExpenditureMicros as number | null,
@@ -128,30 +202,52 @@ export const OverviewScreen: React.FC = () => {
       avgLatencyMs: ov.avgLatencyMs,
       p95LatencyMs: ov.p95LatencyMs,
       pricingCoveragePct: ov.pricingCoveragePct,
+      pricingTokenCoveragePct: pricingTokenCovPct,
+      fallbackEstimateReqs: 0,
+      staleQuoteReqs: 0,
+      legacyBaselineReqs: 0,
       attributionCoveragePct: ov.attributionCoveragePct,
       completenessPct: 100 as number | null,
+      collectionHistoryComplete: true,
+      historicalDroppedEvents: 0,
+      latestCollectorStatus: 'complete' as const,
       financialReportingStatus: 'complete' as const,
       allocationStatus: 'finalised' as const,
+      consumerFiltered: false,
       currency: 'USD',
       mixedCurrencies: false,
       currencyTotals: {} as Record<string, { actual_spend_micros?: number; api_equiv_micros?: number; net_savings_micros?: number }>,
+      currencySummaries: {} as Record<string, { currency: string; actual_spend_micros: number; api_equiv_micros: number; net_savings_micros: number | null; comparable: boolean }>,
       reconciled: syntheticSnapshot.reconciliation.reconciled,
       residualMicros: syntheticSnapshot.reconciliation.residualMicros as number | null,
+      scopedResidualMicros: syntheticSnapshot.reconciliation.residualMicros as number | null,
+      reconByCurrency: [] as Array<{
+        currency: string;
+        fleet: { actual_spend_micros: number; allocated_micros: number; unallocated_micros: number; residual_micros: number; reconciled: boolean };
+        scoped: { actual_spend_micros: number; allocated_micros: number; unallocated_micros: number; residual_micros: number; reconciled: boolean };
+      }>,
+      driftedCurrencies: [] as Array<{
+        currency: string;
+        fleet: { residual_micros: number; reconciled: boolean };
+        scoped: { residual_micros: number; reconciled: boolean };
+      }>,
+      comparisonTrustworthy: unpricedReqs === 0,
       underutilizedSubs: syntheticSnapshot.subscriptions
-        .filter((s) => s.underutilized)
+        .filter((s) => s.underutilized && s.breakEvenRatio != null)
         .map((s) => ({
           id: s.subscription.id,
           name: s.subscription.name,
           currency: s.subscription.currency ?? 'USD',
+          apiEquivCurrency: 'USD',
           actualMicros: s.actualExpenditureMicros,
           apiEquivMicros: s.apiEquivMicros,
-          netSavingsMicros: s.savingsMicros,
-          breakEvenRatio: s.breakEvenRatio ?? 0,
+          netSavingsMicros: s.savingsMicros as number | null,
+          breakEvenRatio: s.breakEvenRatio as number | null,
         })),
     };
   }, [dataMode, liveSummary, liveHealth, syntheticSnapshot]);
 
-  // Calendar-accurate daily series (NEVER distributes period spend across active-only traffic days!)
+  // Calendar-accurate daily series (exact UTC overlap, zero silent 400-day truncation!)
   const dailyData = useMemo(() => {
     if (dataMode === 'live' && liveSummary) {
       return liveSummary.daily_series.map((d) => ({
@@ -176,7 +272,7 @@ export const OverviewScreen: React.FC = () => {
     [dailyData]
   );
 
-  // Cumulative chart built strictly from true calendar daily accrual (null when mixed currencies!)
+  // Cumulative chart built strictly from true calendar daily accrual (disabled when mixed currencies!)
   const cumulativeSeries = useMemo(() => {
     if (metrics.mixedCurrencies || dailyData.length === 0) return [];
     const hasCalendarActual = dailyData.some((d) => d.actualSpendMicros !== null);
@@ -200,60 +296,117 @@ export const OverviewScreen: React.FC = () => {
     [cumulativeSeries]
   );
 
-  // P1 Fix: Rank ALL subscriptions by highest quota pressure BEFORE slicing top 5!
+  // UX-02.1 P1: Rank ALL seats before slicing top 5:
+  //   1. Exclude expired & stale snapshots from active warnings
+  //   2. Rank active rate-limited blocks FIRST, then fresh utilization DESC across ALL seats
+  //   3. Surface source, remaining units, window kind, reset time, and observation age
   const rankedQuotas = useMemo(() => {
+    type RankedQuotaItem = {
+      id: string;
+      name: string;
+      pct: number | null;
+      provenance: 'provider_reported' | 'local_count' | 'estimated' | 'unknown';
+      rateLimited: boolean;
+      isExpired: boolean;
+      isStale: boolean;
+      windowKind: string;
+      remainingUnits: number | null;
+      limitUnits: number | null;
+      unitLabel: string;
+      resetsAtMs: number | null;
+      ageMs?: number;
+    };
+
     if (dataMode === 'synthetic') {
-      const all = syntheticSnapshot.subscriptions.map((s) => ({
+      const all: RankedQuotaItem[] = syntheticSnapshot.subscriptions.map((s) => ({
         id: s.subscription.id,
         name: s.subscription.name,
         pct: s.highestQuotaPct,
         provenance: s.highestQuotaProvenance,
+        rateLimited: (s.highestQuotaPct ?? 0) >= 99,
+        isExpired: false,
+        isStale: false,
+        windowKind: s.subscription.quotaWindows[0]?.windowKind ?? 'rolling_window',
+        remainingUnits: null,
+        limitUnits: null,
+        unitLabel: 'quota',
+        resetsAtMs: s.subscription.quotaWindows[0]?.resetsAtMs ?? null,
+        ageMs: 45_000,
       }));
-      all.sort((a, b) => (b.pct ?? -1) - (a.pct ?? -1));
+      all.sort((a, b) => {
+        if (a.rateLimited !== b.rateLimited) return a.rateLimited ? -1 : 1;
+        return (b.pct ?? -1) - (a.pct ?? -1);
+      });
       return {
         items: all.slice(0, 5),
         totalCount: all.length,
-        constrained: all.filter((q) => (q.pct ?? 0) >= 85),
+        constrained: all.filter((q) => !q.isExpired && !q.isStale && (q.rateLimited || (q.pct ?? 0) >= 85)),
         hasAnyQuotaData: all.some((q) => q.pct !== null),
       };
     }
+
     const subs = liveSummary?.subscriptions ?? [];
-    const all = subs.map((s) => {
-      const top = [...(s.quota_snapshots ?? [])].sort(
-        (a, b) => (b.utilization_pct ?? -1) - (a.utilization_pct ?? -1)
-      )[0];
+    const nowMs = Date.now();
+    const all: RankedQuotaItem[] = subs.map((s) => {
+      const snaps = (s.quota_snapshots ?? []).map((q) => {
+        const isExpired = q.is_expired ?? (q.resets_at_ms != null && q.resets_at_ms <= nowMs);
+        const ageMs = q.age_ms ?? Math.max(0, nowMs - q.observed_at_ms);
+        const isStale = q.is_stale ?? (!isExpired && ageMs > 30 * 60 * 1000);
+        return { ...q, isExpired, isStale, ageMs };
+      });
+      // Prefer fresh non-expired snapshots over stale/expired ones when picking the seat's active quota
+      snaps.sort((a, b) => {
+        const aFresh = !a.isExpired && !a.isStale;
+        const bFresh = !b.isExpired && !b.isStale;
+        if (aFresh !== bFresh) return aFresh ? -1 : 1;
+        if (a.rate_limited !== b.rate_limited) return a.rate_limited ? -1 : 1;
+        return (b.utilization_pct ?? -1) - (a.utilization_pct ?? -1);
+      });
+      const top = snaps[0];
       return {
         id: s.id,
         name: s.name,
         pct: top?.utilization_pct ?? null,
-        provenance: (top?.provenance ?? 'unknown') as
-          | 'provider_reported'
-          | 'local_count'
-          | 'estimated'
-          | 'unknown',
+        provenance: (top?.provenance ?? 'unknown') as RankedQuotaItem['provenance'],
+        rateLimited: Boolean(top?.rate_limited && !top?.isExpired && !top?.isStale),
+        isExpired: Boolean(top?.isExpired),
+        isStale: Boolean(top?.isStale),
+        windowKind: top?.window_kind ?? '',
+        remainingUnits: top?.remaining_units ?? null,
+        limitUnits: top?.limit_units ?? null,
+        unitLabel: top?.unit_label ?? '',
+        resetsAtMs: top?.resets_at_ms ?? null,
+        ageMs: top?.ageMs,
       };
     });
-    all.sort((a, b) => (b.pct ?? -1) - (a.pct ?? -1));
+
+    // Rank across ALL seats: fresh active blocks first -> fresh utilization DESC -> stale/expired last
+    all.sort((a, b) => {
+      const aActive = !a.isExpired && !a.isStale && a.pct !== null;
+      const bActive = !b.isExpired && !b.isStale && b.pct !== null;
+      if (aActive !== bActive) return aActive ? -1 : 1;
+      if (a.rateLimited !== b.rateLimited) return a.rateLimited ? -1 : 1;
+      return (b.pct ?? -1) - (a.pct ?? -1);
+    });
+
     return {
       items: all.slice(0, 5),
       totalCount: all.length,
-      constrained: all.filter((q) => (q.pct ?? 0) >= 85),
+      constrained: all.filter((q) => !q.isExpired && !q.isStale && (q.rateLimited || (q.pct ?? 0) >= 85)),
       hasAnyQuotaData: all.some((q) => q.pct !== null),
     };
   }, [dataMode, liveSummary, syntheticSnapshot]);
 
   const providerRows = useMemo(() => {
-    if (dataMode === 'live' && liveSummary) {
-      if (liveSummary.providers && liveSummary.providers.length > 0) {
-        return liveSummary.providers.map((p) => ({
-          provider: p.provider_id,
-          requests: p.requests,
-          failed: p.failed,
-          tokens: p.total_tokens,
-          apiEquivMicros: p.api_equiv_micros,
-          p95: p.p95_latency_ms,
-        }));
-      }
+    if (dataMode === 'live' && liveSummary?.providers && liveSummary.providers.length > 0) {
+      return liveSummary.providers.map((p) => ({
+        provider: p.provider_id,
+        requests: p.requests,
+        failed: p.failed,
+        tokens: p.total_tokens,
+        apiEquivMicros: p.api_equiv_micros,
+        p95: p.p95_latency_ms,
+      }));
     }
     const map = new Map<string, { provider: string; requests: number; failed: number; tokens: number; apiEquivMicros: number; p95: number }>();
     if (dataMode === 'live' && liveSummary) {
@@ -347,6 +500,8 @@ export const OverviewScreen: React.FC = () => {
           name: s.name,
           plan: s.plan_name,
           currency: s.currency ?? 'USD',
+          apiEquivCurrency: s.api_equiv_currency ?? s.currency ?? 'USD',
+          currencyMismatch: Boolean(s.currency_mismatch),
           actualMicros: s.prorated_fee_micros,
           apiEquivMicros: s.api_equiv_micros,
           netSavingsMicros: s.net_savings_micros,
@@ -358,10 +513,12 @@ export const OverviewScreen: React.FC = () => {
           name: s.subscription.name,
           plan: s.subscription.planName,
           currency: s.subscription.currency ?? 'USD',
+          apiEquivCurrency: 'USD',
+          currencyMismatch: (s.subscription.currency ?? 'USD') !== 'USD' && s.apiEquivMicros > 0,
           actualMicros: s.actualExpenditureMicros,
           apiEquivMicros: s.apiEquivMicros,
-          netSavingsMicros: s.savingsMicros,
-          breakEvenRatio: s.breakEvenRatio ?? 0,
+          netSavingsMicros: s.savingsMicros as number | null,
+          breakEvenRatio: s.actualExpenditureMicros > 0 ? (s.breakEvenRatio ?? 0) : null,
           underutilized: s.underutilized,
         }));
 
@@ -376,12 +533,32 @@ export const OverviewScreen: React.FC = () => {
       onAction?: () => void;
     }> = [];
 
-    if (metrics.financialReportingStatus === 'incomplete') {
+    if (!metrics.reconciled) {
+      items.push({
+        id: 'reconciliation-drift',
+        theme: 'danger',
+        title: 'Financial Reconciliation Drift Detected',
+        message:
+          metrics.driftedCurrencies.length > 0
+            ? metrics.driftedCurrencies
+                .map(
+                  (d) =>
+                    `${d.currency}: fleet residual ${formatMicrosCurrency(d.fleet.residual_micros, d.currency)}, scoped residual ${formatMicrosCurrency(d.scoped.residual_micros, d.currency)}`
+                )
+                .join(' · ')
+            : `Non-zero micro-unit residual: ${formatMicrosCurrency(metrics.residualMicros, metrics.currency)}.`,
+      });
+    }
+
+    if (metrics.financialReportingStatus === 'incomplete' || !metrics.collectionHistoryComplete) {
       items.push({
         id: 'telemetry-incomplete',
         theme: 'danger',
-        title: `Financial Reporting Status: INCOMPLETE (${metrics.completenessPct == null ? 'unknown' : `${metrics.completenessPct.toFixed(2)}%`} persisted completeness)`,
-        message: 'One or more telemetry collectors dropped or rejected events. Reported spend allocations reflect only captured traffic.',
+        title: `Collection History Incomplete${metrics.historicalDroppedEvents > 0 ? ` (${metrics.historicalDroppedEvents} dropped in window)` : ''}`,
+        message:
+          metrics.latestCollectorStatus === 'complete'
+            ? 'The latest collector heartbeat is healthy, but earlier heartbeats in this period recorded dropped or queue-collected events. Definitive savings recommendations are suppressed.'
+            : 'One or more telemetry collectors dropped or rejected events. Reported spend allocations reflect only captured traffic.',
         actionLabel: hasManagement ? 'Inspect Collector Health' : undefined,
         onAction: hasManagement ? () => setRoute('plugins') : undefined,
       });
@@ -409,20 +586,35 @@ export const OverviewScreen: React.FC = () => {
       items.push({
         id: 'mixed-currencies',
         theme: 'warning',
-        title: 'Multiple Billing Currencies Active — Consolidated USD Sum Disabled',
-        message: `Active subscriptions span multiple currencies: ${Object.entries(metrics.currencyTotals)
-          .map(([cur, vals]) => formatMicrosCurrency(vals.actual_spend_micros ?? 0, cur))
-          .join(' · ')}. Amounts remain isolated per currency without implicit FX conversion.`,
+        title: 'Multiple Currencies Active — Consolidated Savings Disabled',
+        message: `Amounts remain strictly isolated by currency without implicit FX conversion: ${Object.entries(metrics.currencyTotals)
+          .map(([cur, vals]) => {
+            const act = vals.actual_spend_micros ?? 0;
+            const eq = vals.api_equiv_micros ?? 0;
+            return `${cur} spend ${formatMicrosCurrency(act, cur)} / API ${formatMicrosCurrency(eq, cur)}`;
+          })
+          .join(' · ')}.`,
       });
     }
 
-    if (metrics.pricingCoveragePct < 100) {
+    if (metrics.unpricedRequests > 0 || metrics.pricingCoveragePct < 100) {
       items.push({
         id: 'pricing-coverage',
         theme: 'warning',
-        title: `Pricing coverage is ${formatPercent(metrics.pricingCoveragePct)} — unpriced models excluded (never coerced to $0)`,
-        message: 'Attach a pricing schedule override to automatically re-price historical requests.',
-        actionLabel: 'Configure Pricing',
+        title: `Pricing coverage: ${formatPercent(metrics.pricingCoveragePct)} requests (${metrics.pricedRequests}/${metrics.totalRequests}) · ${formatPercent(metrics.pricingTokenCoveragePct)} tokens`,
+        message: 'Unpriced or partially unsupported models are excluded from API-equivalent totals (never coerced to $0). Sync the Pricing Catalogue or add an override.',
+        actionLabel: 'Open Pricing Catalogue',
+        onAction: () => setRoute('pricing'),
+      });
+    }
+
+    if (metrics.fallbackEstimateReqs > 0 || metrics.staleQuoteReqs > 0 || metrics.legacyBaselineReqs > 0) {
+      items.push({
+        id: 'pricing-provenance',
+        theme: 'info',
+        title: 'API-Equivalent Includes Fallback, Stale, or Legacy Estimates',
+        message: `${metrics.fallbackEstimateReqs} OpenRouter estimate · ${metrics.staleQuoteReqs} stale quote · ${metrics.legacyBaselineReqs} legacy baseline request(s). Run a Pricing Catalogue sync to refresh primary quotes.`,
+        actionLabel: 'Sync Prices',
         onAction: () => setRoute('pricing'),
       });
     }
@@ -431,22 +623,25 @@ export const OverviewScreen: React.FC = () => {
       items.push({
         id: `quota-${q.id}`,
         theme: 'danger',
-        title: `Quota pressure on ${q.name}: ${Math.round(q.pct ?? 0)}% used`,
-        message: 'This subscription is approaching its reported limit and may trigger upstream HTTP 429 rate limits.',
+        title: `Active quota pressure on ${q.name}: ${q.rateLimited ? 'Rate limited' : `${Math.round(q.pct ?? 0)}% used`}`,
+        message: `${q.windowKind || 'Quota window'} (${q.provenance.replace(/_/g, ' ')} · ${formatRelativeAge(q.ageMs)}).`,
         actionLabel: 'Inspect Seat',
         onAction: () => openSubscription(q.id),
       });
     }
 
-    for (const s of metrics.underutilizedSubs.slice(0, 2)) {
-      items.push({
-        id: `underutil-${s.id}`,
-        theme: 'info',
-        title: `Underused subscription: ${s.name} (${(s.breakEvenRatio * 100).toFixed(0)}% break-even)`,
-        message: `${formatMicrosCurrency(s.apiEquivMicros, s.currency)} API-equivalent value against ${formatMicrosCurrency(s.actualMicros, s.currency)} period expenditure.`,
-        actionLabel: 'Inspect Seat',
-        onAction: () => openSubscription(s.id),
-      });
+    if (metrics.comparisonTrustworthy) {
+      for (const s of metrics.underutilizedSubs.slice(0, 2)) {
+        if (s.breakEvenRatio == null) continue;
+        items.push({
+          id: `underutil-${s.id}`,
+          theme: 'info',
+          title: `Underused subscription: ${s.name} (${(s.breakEvenRatio * 100).toFixed(0)}% break-even)`,
+          message: `${formatMicrosCurrency(s.apiEquivMicros, s.apiEquivCurrency)} API-equivalent value against ${formatMicrosCurrency(s.actualMicros, s.currency)} period expenditure.`,
+          actionLabel: 'Inspect Seat',
+          onAction: () => openSubscription(s.id),
+        });
+      }
     }
 
     return items;
@@ -511,39 +706,130 @@ export const OverviewScreen: React.FC = () => {
     legend: { enabled: true },
   };
 
+  const highestSeverity = attentionItems.some((i) => i.theme === 'danger')
+    ? 'danger'
+    : attentionItems.some((i) => i.theme === 'warning')
+    ? 'warning'
+    : 'info';
+
+  // Build real, non-hardcoded reconciliation display string
+  const reconciliationDisplay = (() => {
+    if (metrics.mixedCurrencies) {
+      if (metrics.driftedCurrencies.length > 0) {
+        return metrics.driftedCurrencies
+          .map((d) => `${d.currency} ${formatMicrosCurrency(d.fleet.residual_micros, d.currency)}`)
+          .join(' · ');
+      }
+      return `${metrics.reconByCurrency.length || Object.keys(metrics.currencyTotals).length} Currencies`;
+    }
+    return formatMicrosCurrency(metrics.residualMicros, metrics.currency);
+  })();
+
+  const reconciliationSubtitle = (() => {
+    if (!metrics.reconciled) {
+      if (metrics.driftedCurrencies.length > 0) {
+        return `Drift in ${metrics.driftedCurrencies.map((d) => `${d.currency} (${d.fleet.residual_micros}μ fleet / ${d.scoped.residual_micros}μ scoped)`).join(', ')}`;
+      }
+      return `Non-zero residual: ${metrics.residualMicros ?? 'unknown'} micro-units`;
+    }
+    if (metrics.mixedCurrencies && metrics.reconByCurrency.length > 0) {
+      return `Per-currency verified (${metrics.reconByCurrency.map((e) => `${e.currency}: ${e.fleet.residual_micros}μ`).join(' · ')})`;
+    }
+    const fleetRes = metrics.residualMicros ?? 0;
+    const scopedRes = metrics.scopedResidualMicros ?? 0;
+    return `Fleet ${fleetRes}μ · Scoped ${scopedRes}μ · Hamilton per period`;
+  })();
+
+  const renderNeedsAttention = () => {
+    if (attentionItems.length === 0) return null;
+    return (
+      <section aria-label="Needs attention" className="cpa-attention-compact">
+        <button
+          type="button"
+          className="cpa-attention-summary-btn"
+          aria-expanded={attentionExpanded}
+          onClick={() => setAttentionExpanded((prev) => !prev)}
+        >
+          <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+            <Label size="xs" theme={highestSeverity}>
+              {attentionItems.length} alert{attentionItems.length === 1 ? '' : 's'}
+            </Label>
+            <Text variant="body-2" ellipsis>
+              Needs attention: {attentionItems[0]?.title}
+              {attentionItems.length > 1 ? ` (+${attentionItems.length - 1} more)` : ''}
+            </Text>
+          </Flex>
+          <Flex alignItems="center" gap="spacing-1" style={{ flexShrink: 0 }}>
+            <Text variant="caption-2" color="secondary">
+              {attentionExpanded ? 'Hide' : 'Details'}
+            </Text>
+            <Icon data={attentionExpanded ? ChevronUp : ChevronDown} size={14} />
+          </Flex>
+        </button>
+        {attentionExpanded && (
+          <Flex direction="column" gap="spacing-2" className="cpa-attention-expanded-body">
+            {attentionItems.map((item) => (
+              <Alert
+                key={item.id}
+                theme={item.theme}
+                layout="horizontal"
+                title={item.title}
+                message={item.message}
+                actions={
+                  item.actionLabel && item.onAction ? (
+                    <Alert.Action onClick={item.onAction}>{item.actionLabel}</Alert.Action>
+                  ) : undefined
+                }
+              />
+            ))}
+          </Flex>
+        )}
+      </section>
+    );
+  };
+
   return (
     <Flex direction="column" gap="spacing-3">
-      {/* Unified Overview Header + Operations / Costs View Switch + Freshness Indicator */}
+      {/* Compact Overview Header + Operations / Costs Switch + Freshness */}
       <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
-        <Flex direction="column" gap="spacing-half">
-          <Text variant="header-2">
-            {overviewLens === 'operations'
-              ? 'Operations Overview — Proxy Fleet & Reliability'
-              : 'FinOps Overview — Costs & Subscription Intelligence'}
+        <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+          <Text variant="header-2">Overview</Text>
+          <Text variant="caption-2" color="secondary">
+            {dataMode === 'live'
+              ? `${formatCompactNumber(liveHealth?.total_events ?? metrics.totalRequests)} stored events`
+              : 'Synthetic preview'}
           </Text>
-          <Flex alignItems="center" gap="spacing-2" wrap="wrap">
-            <Text variant="body-1" color="secondary">
-              {dataMode === 'live'
-                ? `Live telemetry (${liveHealth?.total_events ?? metrics.totalRequests} stored events)`
-                : '92-day synthetic dataset · Reconciled micro-USD preview'}
-            </Text>
-            {dataMode === 'live' && (
-              <Label size="xs" theme={liveStale ? 'warning' : 'success'}>
-                {liveStale
-                  ? 'Stale snapshot'
-                  : liveLastUpdatedAt
-                  ? `Updated ${new Date(liveLastUpdatedAt).toLocaleTimeString()}`
-                  : 'Connected'}
-              </Label>
-            )}
-          </Flex>
+          {dataMode === 'live' && (
+            <Label size="xs" theme={liveStale ? 'warning' : 'success'}>
+              {liveStale
+                ? 'Stale snapshot'
+                : liveLastUpdatedAt
+                ? `Updated ${new Date(liveLastUpdatedAt).toLocaleTimeString()}`
+                : 'Connected'}
+            </Label>
+          )}
         </Flex>
 
         <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+          {overviewLens === 'finops' && (
+            <Select
+              size="s"
+              value={[allocationMethod]}
+              onUpdate={(v) =>
+                setAllocationMethod((v[0] ?? 'subscription_default') as AllocationMethod | 'subscription_default')
+              }
+              options={[
+                { value: 'subscription_default', content: 'Alloc: Subscription default' },
+                { value: 'api_equivalent', content: 'Alloc: API-Equivalent' },
+                { value: 'tokens', content: 'Alloc: Tokens' },
+                { value: 'requests', content: 'Alloc: Requests' },
+              ]}
+            />
+          )}
           {dataMode === 'live' && (
             <Button
               view="outlined"
-              size="m"
+              size="s"
               loading={liveLoading}
               onClick={() => void refreshLive()}
               aria-label="Refresh telemetry"
@@ -553,7 +839,7 @@ export const OverviewScreen: React.FC = () => {
             </Button>
           )}
           <SegmentedRadioGroup
-            size="m"
+            size="s"
             value={overviewLens}
             onUpdate={(v) => setOverviewLens(v as OverviewLens)}
           >
@@ -573,35 +859,10 @@ export const OverviewScreen: React.FC = () => {
         </Flex>
       </Flex>
 
-      {/* Shared Actionable "Needs Attention" Section */}
-      {attentionItems.length > 0 && (
-        <section aria-label="Needs attention" className="cpa-attention-list">
-          <Flex alignItems="center" justifyContent="space-between" gap="spacing-2">
-            <Text variant="subheader-1">Needs attention</Text>
-            <Label size="xs" theme="warning">{attentionItems.length} item{attentionItems.length === 1 ? '' : 's'}</Label>
-          </Flex>
-          <Flex direction="column" gap="spacing-2">
-            {attentionItems.map((item) => (
-              <Alert
-                key={item.id}
-                theme={item.theme}
-                layout="horizontal"
-                title={item.title}
-                message={item.message}
-                actions={
-                  item.actionLabel && item.onAction ? (
-                    <Alert.Action onClick={item.onAction}>{item.actionLabel}</Alert.Action>
-                  ) : undefined
-                }
-              />
-            ))}
-          </Flex>
-        </section>
-      )}
-
       {overviewLens === 'operations' ? (
         <>
-          <div className="cpa-metric-strip">
+          {/* 1. Key Operational Figures */}
+          <div className="cpa-metric-strip" data-testid="operations-kpi-strip">
             <div className="cpa-metric-cell">
               <Text variant="caption-2" color="secondary">REQUESTS &amp; TOKENS</Text>
               <Text variant="header-2" className="cpa-num">{formatCompactNumber(metrics.totalRequests)}</Text>
@@ -632,17 +893,17 @@ export const OverviewScreen: React.FC = () => {
             </div>
             <div className="cpa-metric-cell">
               <Text variant="caption-2" color="secondary">COLLECTION HEALTH</Text>
-              <Flex alignItems="center" gap="spacing-1">
+              <Flex alignItems="center" gap="spacing-1" wrap="wrap">
                 <Label
                   theme={
-                    metrics.financialReportingStatus === 'incomplete'
+                    metrics.financialReportingStatus === 'incomplete' || !metrics.collectionHistoryComplete
                       ? 'danger'
                       : metrics.financialReportingStatus === 'complete'
                       ? 'success'
                       : 'warning'
                   }
                   size="xs"
-                  icon={<Icon data={metrics.financialReportingStatus === 'complete' ? CircleCheck : TriangleExclamation} size={12} />}
+                  icon={<Icon data={metrics.financialReportingStatus === 'complete' && metrics.collectionHistoryComplete ? CircleCheck : TriangleExclamation} size={12} />}
                 >
                   {metrics.financialReportingStatus.toUpperCase()}
                   {metrics.completenessPct != null ? ` · ${metrics.completenessPct.toFixed(2)}%` : ''}
@@ -650,12 +911,16 @@ export const OverviewScreen: React.FC = () => {
               </Flex>
               <Text variant="caption-2" color="secondary">
                 {dataMode === 'live'
-                  ? `DB: ${liveHealth?.db_driver ?? 'sqlite'} · ${liveHealth?.collectors?.reduce((a, c) => a + c.events_dropped, 0) ?? 0} dropped`
+                  ? `Latest: ${metrics.latestCollectorStatus} · Window drops: ${metrics.historicalDroppedEvents}`
                   : 'Buffer 1.2% · 0 dropped'}
               </Text>
             </div>
           </div>
 
+          {/* 2. Compact Expandable Needs Attention */}
+          {renderNeedsAttention()}
+
+          {/* 3. Primary Operational Analysis */}
           <div className="cpa-grid-2">
             <div className="cpa-panel">
               <div className="cpa-panel-header">
@@ -696,7 +961,14 @@ export const OverviewScreen: React.FC = () => {
                 {rankedQuotas.hasAnyQuotaData ? (
                   rankedQuotas.items.map((q) => {
                     const pct = q.pct ?? 0;
-                    const fillClass = pct >= 85 ? 'cpa-bar-fill-danger' : pct >= 65 ? 'cpa-bar-fill-warn' : 'cpa-bar-fill-ok';
+                    const muted = q.isExpired || q.isStale;
+                    const fillClass = muted
+                      ? 'cpa-bar-fill-brand'
+                      : q.rateLimited || pct >= 85
+                      ? 'cpa-bar-fill-danger'
+                      : pct >= 65
+                      ? 'cpa-bar-fill-warn'
+                      : 'cpa-bar-fill-ok';
                     return (
                       <button
                         key={q.id}
@@ -707,6 +979,13 @@ export const OverviewScreen: React.FC = () => {
                         <Flex justifyContent="space-between" alignItems="center" gap="spacing-1">
                           <Text variant="body-1" ellipsis>{q.name}</Text>
                           <Flex alignItems="center" gap="spacing-1">
+                            {q.isExpired ? (
+                              <Label size="xs" theme="normal">Expired</Label>
+                            ) : q.isStale ? (
+                              <Label size="xs" theme="warning">Stale</Label>
+                            ) : q.rateLimited ? (
+                              <Label size="xs" theme="danger">Blocked</Label>
+                            ) : null}
                             <ProvenanceLabel provenance={q.provenance} />
                             <Text variant="caption-2" className="cpa-mono">
                               {q.pct === null ? 'Unknown' : `${Math.round(pct)}%`}
@@ -716,6 +995,14 @@ export const OverviewScreen: React.FC = () => {
                         <div className="cpa-bar-track">
                           <div className={fillClass} style={{ width: `${Math.min(100, pct)}%` }} />
                         </div>
+                        <Text variant="caption-2" color="secondary">
+                          {q.windowKind || 'window'}
+                          {q.remainingUnits != null && q.limitUnits != null
+                            ? ` · ${formatCompactNumber(q.remainingUnits)}/${formatCompactNumber(q.limitUnits)} ${q.unitLabel} left`
+                            : ''}
+                          {q.resetsAtMs ? ` · resets ${new Date(q.resetsAtMs).toLocaleTimeString()}` : ''}
+                          {q.ageMs != null ? ` · ${formatRelativeAge(q.ageMs)}` : ''}
+                        </Text>
                       </button>
                     );
                   })
@@ -790,55 +1077,87 @@ export const OverviewScreen: React.FC = () => {
         </>
       ) : (
         <>
-          <div className="cpa-hero-ledger">
+          {/* 1. Key Financial Figures (2x2 on phone so visible above the fold!) */}
+          <div className="cpa-hero-ledger" data-testid="costs-kpi-ledger">
             <div className="cpa-hero-cell">
               <Text variant="caption-2" color="secondary">PERIOD EXPENDITURE</Text>
               {metrics.mixedCurrencies ? (
                 <Flex direction="column" gap="spacing-half">
-                  <Text variant="header-2" className="cpa-num">Mixed Currencies</Text>
+                  <Text variant="header-2" className="cpa-num">Per-Currency</Text>
                   <Flex gap="spacing-1" wrap="wrap">
-                    {Object.entries(metrics.currencyTotals).map(([cur, vals]) => (
-                      <Label key={cur} theme="info" size="xs">
-                        {formatMicrosCurrency(vals.actual_spend_micros ?? 0, cur)}
-                      </Label>
-                    ))}
+                    {Object.entries(metrics.currencyTotals)
+                      .filter(([, vals]) => (vals.actual_spend_micros ?? 0) > 0)
+                      .map(([cur, vals]) => (
+                        <Label key={cur} theme="info" size="xs">
+                          {formatMicrosCurrency(vals.actual_spend_micros ?? 0, cur)}
+                        </Label>
+                      ))}
                   </Flex>
                 </Flex>
               ) : (
                 <>
-                  <Text variant="display-1" className="cpa-num">
+                  <Text variant="header-1" className="cpa-num">
                     {formatMicrosCurrency(metrics.actualSpendMicros, metrics.currency)}
                   </Text>
                   <Text variant="caption-2" color="secondary">
                     {dataMode === 'live'
-                      ? `Confirmed: ${formatMicrosCurrency(metrics.confirmedSpendMicros, metrics.currency)} · Recurring: ${formatMicrosCurrency(metrics.configuredRecurringMicros, metrics.currency)} · Est. PAYG: ${formatMicrosCurrency(metrics.meteredPaygMicros, metrics.currency)}`
+                      ? `Confirmed ${formatMicrosCurrency(metrics.confirmedSpendMicros, metrics.currency)} · Recurring ${formatMicrosCurrency(metrics.configuredRecurringMicros, metrics.currency)}`
                       : 'Calendar billing ledger + metered PAYG'}
                   </Text>
                 </>
               )}
             </div>
+
             <div className="cpa-hero-cell">
               <Text variant="caption-2" color="secondary">API-EQUIVALENT VALUE</Text>
-              <Text variant="display-1" className="cpa-num">
-                {metrics.mixedCurrencies
-                  ? 'Per-Currency'
-                  : formatMicrosCurrency(metrics.apiEquivMicros, metrics.currency)}
-              </Text>
-              <Text variant="caption-2" color="secondary">
-                Direct vendor list pricing ({formatPercent(metrics.pricingCoveragePct)} coverage)
-              </Text>
+              {metrics.mixedCurrencies ? (
+                <Flex direction="column" gap="spacing-half">
+                  <Text variant="header-2" className="cpa-num">Per-Currency</Text>
+                  <Flex gap="spacing-1" wrap="wrap">
+                    {Object.entries(metrics.currencyTotals)
+                      .filter(([, vals]) => (vals.api_equiv_micros ?? 0) > 0)
+                      .map(([cur, vals]) => (
+                        <Label key={cur} theme="info" size="xs">
+                          {formatMicrosCurrency(vals.api_equiv_micros ?? 0, cur)}
+                        </Label>
+                      ))}
+                  </Flex>
+                </Flex>
+              ) : (
+                <>
+                  <Text variant="header-1" className="cpa-num">
+                    {formatMicrosCurrency(metrics.apiEquivMicros, metrics.currency)}
+                  </Text>
+                  <Text variant="caption-2" color="secondary">
+                    {formatPercent(metrics.pricingCoveragePct)} reqs ({metrics.pricedRequests}/{metrics.totalRequests}) · {formatPercent(metrics.pricingTokenCoveragePct)} tok
+                    {metrics.fallbackEstimateReqs > 0 ? ' · incl. fallback est.' : ''}
+                  </Text>
+                </>
+              )}
             </div>
+
             <div className="cpa-hero-cell">
               <Text variant="caption-2" color="secondary">ESTIMATED SAVINGS &amp; BREAK-EVEN</Text>
               {metrics.mixedCurrencies ? (
                 <>
-                  <Text variant="header-2" className="cpa-num">Disabled (Mixed FX)</Text>
-                  <Text variant="caption-2" color="secondary">Filter to one currency or inspect matrix per currency</Text>
+                  <Text variant="header-2" className="cpa-num">Separated (FX)</Text>
+                  <Text variant="caption-2" color="secondary">Filter to one currency for savings &amp; ROI</Text>
+                </>
+              ) : !metrics.comparisonTrustworthy ? (
+                <>
+                  <Text variant="header-2" className="cpa-num">Provisional</Text>
+                  <Text variant="caption-2" color="secondary">
+                    {metrics.unpricedRequests > 0
+                      ? 'Unpriced requests excluded'
+                      : !metrics.collectionHistoryComplete
+                      ? 'Collection history incomplete'
+                      : 'Stale or incomplete telemetry'}
+                  </Text>
                 </>
               ) : (
                 <>
                   <Text
-                    variant="display-1"
+                    variant="header-1"
                     className="cpa-num"
                     color={(metrics.netSavingsMicros ?? 0) >= 0 ? 'positive' : 'danger'}
                   >
@@ -847,19 +1166,18 @@ export const OverviewScreen: React.FC = () => {
                   </Text>
                   <Text variant="caption-2" color="secondary">
                     {(metrics.actualSpendMicros ?? 0) > 0 && metrics.apiEquivMicros != null
-                      ? `${(metrics.apiEquivMicros / (metrics.actualSpendMicros ?? 1)).toFixed(2)}x fleet break-even multiplier`
-                      : 'Metered baseline'}
+                      ? `${(metrics.apiEquivMicros / (metrics.actualSpendMicros ?? 1)).toFixed(2)}x break-even`
+                      : 'Undefined at $0 cost'}
                   </Text>
                 </>
               )}
             </div>
-            <div className="cpa-hero-cell">
+
+            <div className="cpa-hero-cell" data-testid="reconciliation-card">
               <Text variant="caption-2" color="secondary">FINANCIAL RECONCILIATION</Text>
               <Flex alignItems="center" gap="spacing-1" wrap="wrap">
-                <Text variant="display-1" className="cpa-num">
-                  {metrics.mixedCurrencies
-                    ? '0 (All FX)'
-                    : formatMicrosCurrency(metrics.residualMicros, metrics.currency)}
+                <Text variant="header-1" className="cpa-num">
+                  {reconciliationDisplay}
                 </Text>
                 <Label theme={metrics.reconciled ? 'success' : 'danger'} size="xs">
                   {metrics.reconciled ? 'EXACT' : 'DRIFT'}
@@ -868,13 +1186,19 @@ export const OverviewScreen: React.FC = () => {
                   {metrics.allocationStatus.toUpperCase()}
                 </Label>
               </Flex>
-              <Text variant="caption-2" color="secondary">Per-period Hamilton Largest Remainder · 0-micro residual</Text>
+              <Text variant="caption-2" color={metrics.reconciled ? 'secondary' : 'danger'}>
+                {reconciliationSubtitle}
+              </Text>
             </div>
           </div>
 
-          {/* Central UX-02 Feature: Interactive Subscription × Harness Matrix */}
+          {/* 2. Compact Expandable Needs Attention (keeps Matrix visible at 1280x720!) */}
+          {renderNeedsAttention()}
+
+          {/* 3. Primary Analysis: Interactive Subscription × Harness Matrix */}
           <SubscriptionHarnessMatrix />
 
+          {/* 4. Supporting Trends & Breakdowns */}
           <div className="cpa-grid-2">
             <div className="cpa-panel">
               <div className="cpa-panel-header">
@@ -943,29 +1267,45 @@ export const OverviewScreen: React.FC = () => {
                 { id: 'name', name: 'Subscription', accessorKey: 'name' },
                 { id: 'plan', name: 'Plan', accessorKey: 'plan' },
                 { id: 'actual', name: 'Period Spend', cell: (r) => <span className="cpa-mono">{formatMicrosCurrency(r.actualMicros, r.currency)}</span> },
-                { id: 'equiv', name: 'API-Equivalent', cell: (r) => <span className="cpa-mono">{formatMicrosCurrency(r.apiEquivMicros, r.currency)}</span> },
+                {
+                  id: 'equiv',
+                  name: 'API-Equivalent',
+                  cell: (r) => (
+                    <span className="cpa-mono">
+                      {formatMicrosCurrency(r.apiEquivMicros, r.apiEquivCurrency === 'MIXED' ? 'USD' : r.apiEquivCurrency)}
+                    </span>
+                  ),
+                },
                 {
                   id: 'savings',
                   name: 'Net Savings',
-                  cell: (r) => (
-                    <Text variant="body-1" className="cpa-mono" color={r.netSavingsMicros >= 0 ? 'positive' : 'danger'}>
-                      {r.netSavingsMicros >= 0 ? '+' : ''}
-                      {formatMicrosCurrency(r.netSavingsMicros, r.currency)}
-                    </Text>
-                  ),
+                  cell: (r) =>
+                    r.currencyMismatch || r.netSavingsMicros == null ? (
+                      <Label theme="info" size="xs">FX mismatch</Label>
+                    ) : (
+                      <Text variant="body-1" className="cpa-mono" color={r.netSavingsMicros >= 0 ? 'positive' : 'danger'}>
+                        {r.netSavingsMicros >= 0 ? '+' : ''}
+                        {formatMicrosCurrency(r.netSavingsMicros, r.currency)}
+                      </Text>
+                    ),
                 },
                 {
                   id: 'roi',
                   name: 'Break-Even',
-                  cell: (r) => (
-                    <Label
-                      theme={r.underutilized ? 'warning' : r.breakEvenRatio >= 1.5 ? 'success' : 'info'}
-                      size="xs"
-                      icon={r.underutilized ? <Icon data={TriangleExclamation} size={12} /> : undefined}
-                    >
-                      {r.breakEvenRatio.toFixed(2)}x
-                    </Label>
-                  ),
+                  cell: (r) =>
+                    r.currencyMismatch ? (
+                      <Label theme="normal" size="xs">N/A (FX)</Label>
+                    ) : r.breakEvenRatio == null ? (
+                      <Label theme="normal" size="xs">Undefined ($0)</Label>
+                    ) : (
+                      <Label
+                        theme={r.underutilized ? 'warning' : r.breakEvenRatio >= 1.5 ? 'success' : 'info'}
+                        size="xs"
+                        icon={r.underutilized ? <Icon data={TriangleExclamation} size={12} /> : undefined}
+                      >
+                        {r.breakEvenRatio.toFixed(2)}x
+                      </Label>
+                    ),
                 },
               ]}
             />

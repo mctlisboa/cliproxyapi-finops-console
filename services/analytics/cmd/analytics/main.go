@@ -28,6 +28,8 @@ func main() {
 	defer store.Close()
 
 	srv := api.NewServer(cfg, store)
+	// Nonblocking automated API pricing catalogue synchroniser (models.dev primary + OpenRouter fallback)
+	srv.StartPricingSync(ctx)
 
 	// Optional Component D: Queue Collector (only when explicitly enabled)
 	if cfg.QueueCollectorEnabled {

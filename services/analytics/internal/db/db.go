@@ -140,6 +140,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"0001_init", "migrations/0001_init.sql"},
 		{"0002_rollups_and_ledger", "migrations/0002_rollups_and_ledger.sql"},
 		{"0003_rollup_backfill_and_integrity", "migrations/0003_rollup_backfill_and_integrity.sql"},
+		{"0004_pricing_sync_and_provenance", "migrations/0004_pricing_sync_and_provenance.sql"},
 	}
 
 	for _, m := range migrations {
@@ -215,27 +216,29 @@ func (s *Store) seedBaseline(ctx context.Context) error {
 		}
 	}
 
-	// Official vendor baseline pricing schedules (USD micro-units per 1M tokens)
+	// Legacy bundled baseline pricing schedules (USD micro-units per 1M tokens).
+	// Explicitly labelled as legacy_seed / is_legacy_baseline=1 for offline installations;
+	// never presented as freshly verified vendor tariffs.
 	effFrom := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
 	schedules := []struct {
 		id, prov, model string
 		in, out, cr, cw5, cw1 int64
 		notes string
 	}{
-		{"prc-claude-opus-4-6", "claude", "claude-opus-4-6", 15_000_000, 75_000_000, 1_500_000, 18_750_000, 30_000_000, "Official Anthropic Opus 4.6 API list"},
-		{"prc-claude-sonnet-4-6", "claude", "claude-sonnet-4-6", 3_000_000, 15_000_000, 300_000, 3_750_000, 6_000_000, "Official Anthropic Sonnet 4.6 API list"},
-		{"prc-claude-haiku-4-5", "claude", "claude-haiku-4-5", 1_000_000, 5_000_000, 100_000, 1_250_000, 2_000_000, "Official Anthropic Haiku 4.5 API list"},
-		{"prc-codex-gpt-5-4", "codex", "gpt-5.4", 2_500_000, 10_000_000, 625_000, 0, 0, "Official OpenAI GPT-5.4 API list"},
-		{"prc-codex-gpt-5-4-mini", "codex", "gpt-5.4-mini", 400_000, 1_600_000, 100_000, 0, 0, "Official OpenAI GPT-5.4 Mini API list"},
-		{"prc-openai-gpt-5-4", "openai", "gpt-5.4", 2_500_000, 10_000_000, 625_000, 0, 0, "Official OpenAI GPT-5.4 Direct API list"},
-		{"prc-gemini-2-5-pro", "gemini", "gemini-2.5-pro", 1_250_000, 10_000_000, 312_500, 0, 0, "Official Google Gemini 2.5 Pro API list"},
-		{"prc-gemini-2-5-flash", "gemini", "gemini-2.5-flash", 150_000, 600_000, 37_500, 0, 0, "Official Google Gemini 2.5 Flash API list"},
-		{"prc-openrouter-deepseek-r1", "openrouter", "deepseek-r1", 550_000, 2_190_000, 140_000, 0, 0, "OpenRouter DeepSeek R1 metered"},
+		{"prc-claude-opus-4-6", "claude", "claude-opus-4-6", 15_000_000, 75_000_000, 1_500_000, 18_750_000, 30_000_000, "Bundled legacy baseline: Anthropic Opus 4.6"},
+		{"prc-claude-sonnet-4-6", "claude", "claude-sonnet-4-6", 3_000_000, 15_000_000, 300_000, 3_750_000, 6_000_000, "Bundled legacy baseline: Anthropic Sonnet 4.6"},
+		{"prc-claude-haiku-4-5", "claude", "claude-haiku-4-5", 1_000_000, 5_000_000, 100_000, 1_250_000, 2_000_000, "Bundled legacy baseline: Anthropic Haiku 4.5"},
+		{"prc-codex-gpt-5-4", "codex", "gpt-5.4", 2_500_000, 10_000_000, 625_000, 0, 0, "Bundled legacy baseline: OpenAI GPT-5.4"},
+		{"prc-codex-gpt-5-4-mini", "codex", "gpt-5.4-mini", 400_000, 1_600_000, 100_000, 0, 0, "Bundled legacy baseline: OpenAI GPT-5.4 Mini"},
+		{"prc-openai-gpt-5-4", "openai", "gpt-5.4", 2_500_000, 10_000_000, 625_000, 0, 0, "Bundled legacy baseline: OpenAI GPT-5.4"},
+		{"prc-gemini-2-5-pro", "gemini", "gemini-2.5-pro", 1_250_000, 10_000_000, 312_500, 0, 0, "Bundled legacy baseline: Google Gemini 2.5 Pro"},
+		{"prc-gemini-2-5-flash", "gemini", "gemini-2.5-flash", 150_000, 600_000, 37_500, 0, 0, "Bundled legacy baseline: Google Gemini 2.5 Flash"},
+		{"prc-openrouter-deepseek-r1", "openrouter", "deepseek-r1", 550_000, 2_190_000, 140_000, 0, 0, "Bundled legacy baseline: OpenRouter DeepSeek R1"},
 	}
 	for _, sc := range schedules {
 		if err := s.execIgnore(ctx,
-			`INSERT INTO pricing_schedules(id, provider_id, model_id, service_tier, context_tier_min_tokens, currency, input_micros_per_1m, output_micros_per_1m, cache_read_micros_per_1m, cache_write_5m_micros_per_1m, cache_write_1h_micros_per_1m, effective_from, pricing_source, notes)
-			 VALUES(?, ?, ?, 'standard', 0, 'USD', ?, ?, ?, ?, ?, ?, 'official_vendor_list', ?)`,
+			`INSERT INTO pricing_schedules(id, provider_id, model_id, service_tier, context_tier_min_tokens, currency, input_micros_per_1m, output_micros_per_1m, cache_read_micros_per_1m, cache_write_5m_micros_per_1m, cache_write_1h_micros_per_1m, effective_from, pricing_source, match_reason, is_legacy_baseline, notes)
+			 VALUES(?, ?, ?, 'standard', 0, 'USD', ?, ?, ?, ?, ?, ?, 'legacy_seed', 'legacy_seed', 1, ?)`,
 			sc.id, sc.prov, sc.model, sc.in, sc.out, sc.cr, sc.cw5, sc.cw1, effFrom, sc.notes,
 		); err != nil {
 			return err

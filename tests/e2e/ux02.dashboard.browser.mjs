@@ -535,7 +535,7 @@ async function run() {
     await cdp.eval(`document.getElementById('cpa-mgmt-key').focus()`);
     await cdp.pressKey('Enter', 'Enter', 13);
 
-    await cdp.waitForText('Operations Overview');
+    await cdp.waitForText('REQUESTS & TOKENS');
     assert.equal(await cdp.eval(`localStorage.getItem('cpa_console_conn')`), null, 'Unchecked Remember server must not persist to localStorage');
 
     // 2. Verify P1 Quota Ranking (6th subscription at 94% MUST appear first!) + Needs attention + Recent activity
@@ -567,7 +567,7 @@ async function run() {
     // 3. Costs view + Subscription x Harness Matrix (Allocated / Tokens / API-Equiv + Currency Isolation + Cell Drawer)
     console.log('[UX-02 3/8] Verifying Costs view, Subscription x Harness Matrix, metric toggles & interactive cell drawer...');
     await cdp.eval(`document.querySelector('input[type="radio"][value="finops"]').click()`);
-    await cdp.waitForText('FinOps Overview');
+    await cdp.waitForText('PERIOD EXPENDITURE');
     await cdp.waitForText('Subscription × Harness Cost & Usage Matrix');
     await cdp.waitForText('Total (USD)');
     await cdp.waitForText('Total (EUR)');

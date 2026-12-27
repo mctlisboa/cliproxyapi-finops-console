@@ -30,10 +30,11 @@ const (
 type PricingStatus string
 
 const (
-	PricingStatusPriced        PricingStatus = "priced"
-	PricingStatusUnpricedModel PricingStatus = "unpriced_model"
-	PricingStatusMissingTokens PricingStatus = "missing_tokens"
-	PricingStatusFailedZero    PricingStatus = "failed_zero"
+	PricingStatusPriced             PricingStatus = "priced"
+	PricingStatusUnpricedModel      PricingStatus = "unpriced_model"
+	PricingStatusMissingTokens      PricingStatus = "missing_tokens"
+	PricingStatusFailedZero         PricingStatus = "failed_zero"
+	PricingStatusPartialUnsupported PricingStatus = "partial_unsupported"
 )
 
 type RawTokenCounters struct {
@@ -64,6 +65,10 @@ type PricingSchedule struct {
 	ID                     string
 	ProviderID             string
 	ModelID                string
+	SourceProviderID       string
+	SourceModelID          string
+	MatchReason            string
+	Unit                   string
 	ServiceTier            string
 	ContextTierMinTokens   int64
 	Currency               string
@@ -76,14 +81,29 @@ type PricingSchedule struct {
 	EffectiveFrom          int64
 	EffectiveTo            *int64
 	PricingSource          string
+	Version                int
+	ContentDigest          string
+	ObservedAt             *int64
+	ValidatedAt            *int64
+	IsLegacyBaseline       bool
+	CacheWrite5mSupported  bool
+	CacheWrite1hSupported  bool
+	ReasoningRateMode      string // "explicit" | "inherit_output" | "included_in_output"
+	UnsupportedDimensions  []string
+	Status                 string // "active" | "superseded" | "quarantined" | "unsupported"
 	Notes                  string
 }
 
 type PricingResult struct {
-	Status     PricingStatus
-	Micros     *int64
-	ScheduleID *string
-	Currency   string
+	Status            PricingStatus
+	Micros            *int64
+	ScheduleID        *string
+	ScheduleVersion   *int
+	PricingSource     string
+	MatchReason       string
+	ValidatedAt       *int64
+	Currency          string
+	UnsupportedReason string
 }
 
 type AllocationInput struct {
@@ -218,6 +238,9 @@ func mulDivMillionHalfUp(tokens, rateMicrosPer1M int64) int64 {
 
 // PriceEvent computes exact micro-USD API-equivalent cost.
 // Unknown / unpriced models ALWAYS return Micros == nil (never coerced to 0).
+// If a request incurs a billing dimension (such as 1h cache writes) not supported by the
+// matched schedule, valuation is marked partial_unsupported with Micros == nil.
+// Missing optional rates for unused dimensions do NOT invalidate otherwise complete usage.
 func PriceEvent(b CanonicalTokenBreakdown, schedule *PricingSchedule, failed bool) PricingResult {
 	if failed && b.TotalTokens == 0 {
 		z := int64(0)
@@ -226,13 +249,59 @@ func PriceEvent(b CanonicalTokenBreakdown, schedule *PricingSchedule, failed boo
 	if b.Quality == TokenQualityMissing || b.Quality == TokenQualityInconsistent || b.TotalTokens == 0 {
 		return PricingResult{Status: PricingStatusMissingTokens, Micros: nil, Currency: "USD"}
 	}
-	if schedule == nil {
+	if schedule == nil || schedule.Status == "unsupported" || schedule.Status == "quarantined" {
 		return PricingResult{Status: PricingStatusUnpricedModel, Micros: nil, Currency: "USD"}
 	}
 
-	reasonRate := schedule.OutputMicrosPer1M
-	if schedule.ReasoningMicrosPer1M != nil {
-		reasonRate = *schedule.ReasoningMicrosPer1M
+	cur := schedule.Currency
+	if cur == "" {
+		cur = "USD"
+	}
+	sid := schedule.ID
+	ver := schedule.Version
+	if ver <= 0 {
+		ver = 1
+	}
+
+	// Never silently price 1h cache writes with 0 or 5m rate when the schedule lacks a verified 1h tariff!
+	if b.CacheWrite1hTokens > 0 && !schedule.CacheWrite1hSupported && schedule.CacheWrite1hMicrosPer1M == 0 {
+		return PricingResult{
+			Status:            PricingStatusPartialUnsupported,
+			Micros:            nil,
+			ScheduleID:        &sid,
+			ScheduleVersion:   &ver,
+			PricingSource:     schedule.PricingSource,
+			MatchReason:       schedule.MatchReason,
+			ValidatedAt:       schedule.ValidatedAt,
+			Currency:          cur,
+			UnsupportedReason: "missing_cache_write_1h_rate",
+		}
+	}
+	if b.CacheWrite5mTokens > 0 && !schedule.CacheWrite5mSupported && schedule.CacheWrite5mMicrosPer1M == 0 {
+		return PricingResult{
+			Status:            PricingStatusPartialUnsupported,
+			Micros:            nil,
+			ScheduleID:        &sid,
+			ScheduleVersion:   &ver,
+			PricingSource:     schedule.PricingSource,
+			MatchReason:       schedule.MatchReason,
+			ValidatedAt:       schedule.ValidatedAt,
+			Currency:          cur,
+			UnsupportedReason: "missing_cache_write_5m_rate",
+		}
+	}
+
+	// Reasoning accounting:
+	// - When ReasoningRateMode == "included_in_output" and output already included reasoning (non-zero output),
+	//   do NOT double-charge reasoning tokens.
+	// - Otherwise price ReasoningTokens at ReasoningMicrosPer1M if explicitly specified, or OutputMicrosPer1M.
+	var reasonCost int64
+	if b.ReasoningTokens > 0 && schedule.ReasoningRateMode != "included_in_output" {
+		reasonRate := schedule.OutputMicrosPer1M
+		if schedule.ReasoningMicrosPer1M != nil {
+			reasonRate = *schedule.ReasoningMicrosPer1M
+		}
+		reasonCost = mulDivMillionHalfUp(b.ReasoningTokens, reasonRate)
 	}
 
 	total := int64(0)
@@ -241,18 +310,17 @@ func PriceEvent(b CanonicalTokenBreakdown, schedule *PricingSchedule, failed boo
 	total += mulDivMillionHalfUp(b.CacheWrite5mTokens, schedule.CacheWrite5mMicrosPer1M)
 	total += mulDivMillionHalfUp(b.CacheWrite1hTokens, schedule.CacheWrite1hMicrosPer1M)
 	total += mulDivMillionHalfUp(b.OutputNonReasonTokens, schedule.OutputMicrosPer1M)
-	total += mulDivMillionHalfUp(b.ReasoningTokens, reasonRate)
+	total += reasonCost
 
-	sid := schedule.ID
-	cur := schedule.Currency
-	if cur == "" {
-		cur = "USD"
-	}
 	return PricingResult{
-		Status:     PricingStatusPriced,
-		Micros:     &total,
-		ScheduleID: &sid,
-		Currency:   cur,
+		Status:          PricingStatusPriced,
+		Micros:          &total,
+		ScheduleID:      &sid,
+		ScheduleVersion: &ver,
+		PricingSource:   schedule.PricingSource,
+		MatchReason:     schedule.MatchReason,
+		ValidatedAt:     schedule.ValidatedAt,
+		Currency:        cur,
 	}
 }
 

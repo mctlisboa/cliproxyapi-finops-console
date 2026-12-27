@@ -408,6 +408,7 @@ export const RequestExplorerScreen: React.FC = () => {
     providerId,
     subscriptionId,
     harnessId,
+    projectId,
     analyticsClient,
     liveRequests,
     syntheticSnapshot,
@@ -416,15 +417,25 @@ export const RequestExplorerScreen: React.FC = () => {
   const [query, setQuery] = useState(globalSearch);
   const [statusFilter, setStatusFilter] = useState('all');
   const [page, setPage] = useState(0);
+  const [cursorStack, setCursorStack] = useState<string[]>(['']);
+  const [nextCursor, setNextCursor] = useState<string>('');
+  const [hasMore, setHasMore] = useState<boolean>(false);
+  const [cursorSupported, setCursorSupported] = useState<boolean>(false);
+  const [snapshotMaxId, setSnapshotMaxId] = useState<number | undefined>(undefined);
   const [loadingPage, setLoadingPage] = useState(false);
   const [selected, setSelected] = useState<Record<string, unknown> | null>(null);
   const [serverRows, setServerRows] = useState<Array<Record<string, unknown>> | null>(null);
   const [serverTotal, setServerTotal] = useState<number>(0);
 
-  // Reset pagination whenever filters or search change
+  // Reset cursor stack & snapshot whenever filters or search change
   useEffect(() => {
     setPage(0);
-  }, [dataMode, dateRange, providerId, subscriptionId, harnessId, query, statusFilter]);
+    setCursorStack(['']);
+    setNextCursor('');
+    setHasMore(false);
+    setCursorSupported(false);
+    setSnapshotMaxId(undefined);
+  }, [dataMode, dateRange, providerId, subscriptionId, harnessId, projectId, query, statusFilter]);
 
   // Escape closes forensic drawer
   useEffect(() => {
@@ -436,43 +447,58 @@ export const RequestExplorerScreen: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [selected]);
 
-  // P1 Fix: Server-side paginated query in Live Mode inheriting all global dashboard filters
+  // UX-02.1 P1: Deterministic cursor + snapshot pagination with AbortController cancelling stale queries,
+  // with automatic offset fallback for pre-UX-02.1 servers that omit next_cursor/has_more.
   useEffect(() => {
     if (dataMode !== 'live') {
       setServerRows(null);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     setLoadingPage(true);
     const { startMs, endMs } = dateRangeToMs(dateRange);
+    const activeCursor = cursorStack[page] ?? '';
     analyticsClient
-      .listRequests({
-        startMs,
-        endMs: endMs + 60_000,
-        limit: REQUESTS_PAGE_SIZE,
-        offset: page * REQUESTS_PAGE_SIZE,
-        query: query.trim() || undefined,
-        status: statusFilter,
-        providerId,
-        subscriptionId,
-        harnessId,
-      })
+      .listRequests(
+        {
+          startMs,
+          endMs: endMs + 60_000,
+          limit: REQUESTS_PAGE_SIZE,
+          cursor: activeCursor || undefined,
+          offset: !activeCursor && page > 0 ? page * REQUESTS_PAGE_SIZE : undefined,
+          snapshotMaxId: page > 0 ? snapshotMaxId : undefined,
+          query: query.trim() || undefined,
+          status: statusFilter,
+          providerId,
+          subscriptionId,
+          harnessId,
+          projectId,
+        },
+        controller.signal
+      )
       .then((res) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setServerRows(res.events);
           setServerTotal(res.total);
+          const supportsCursor = res.has_more !== undefined || res.next_cursor !== undefined;
+          setCursorSupported(supportsCursor);
+          setHasMore(Boolean(res.has_more));
+          setNextCursor(res.next_cursor ?? '');
+          if (page === 0 && res.snapshot_max_id) {
+            setSnapshotMaxId(res.snapshot_max_id);
+          }
         }
       })
       .catch(() => {
-        if (!cancelled) setServerRows(null);
+        if (!controller.signal.aborted) setServerRows(null);
       })
       .finally(() => {
-        if (!cancelled) setLoadingPage(false);
+        if (!controller.signal.aborted) setLoadingPage(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [dataMode, dateRange, providerId, subscriptionId, harnessId, analyticsClient, query, statusFilter, page]);
+  }, [dataMode, dateRange, providerId, subscriptionId, harnessId, projectId, analyticsClient, query, statusFilter, page, cursorStack, snapshotMaxId]);
 
   const { pageRows, totalMatching } = useMemo(() => {
     if (dataMode === 'live') {
@@ -614,8 +640,18 @@ export const RequestExplorerScreen: React.FC = () => {
             <Button
               view="outlined"
               size="s"
-              disabled={page + 1 >= totalPages || loadingPage}
-              onClick={() => setPage((p) => p + 1)}
+              disabled={(dataMode === 'live' && cursorSupported ? !hasMore : page + 1 >= totalPages) || loadingPage}
+              onClick={() => {
+                if (dataMode === 'live' && cursorSupported) {
+                  if (!nextCursor) return;
+                  setCursorStack((prev) => {
+                    const next = prev.slice(0, page + 1);
+                    next.push(nextCursor);
+                    return next;
+                  });
+                }
+                setPage((p) => p + 1);
+              }}
             >
               Next
               <Icon data={ChevronRight} size={14} />
@@ -661,10 +697,32 @@ export const RequestExplorerScreen: React.FC = () => {
                   </Text>
                 </div>
                 <div className="cpa-kv-item">
-                  <Text variant="caption-2" color="secondary">Pricing Status</Text>
-                  <Label theme={selected.pricing_status === 'priced' ? 'success' : 'warning'} size="xs">
-                    {String(selected.pricing_status ?? 'unpriced')}
-                  </Label>
+                  <Text variant="caption-2" color="secondary">Pricing Status &amp; Provenance</Text>
+                  <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+                    <Label theme={selected.pricing_status === 'priced' ? 'success' : 'warning'} size="xs">
+                      {String(selected.pricing_status ?? 'unpriced')}
+                    </Label>
+                    {Boolean(selected.pricing_source) && (
+                      <Label theme="info" size="xs">
+                        {String(selected.pricing_source)}
+                        {selected.pricing_schedule_version ? ` v${String(selected.pricing_schedule_version)}` : ''}
+                      </Label>
+                    )}
+                  </Flex>
+                  {Boolean(selected.pricing_match_reason) && (
+                    <Text variant="caption-2" color="secondary">
+                      Match: {String(selected.pricing_match_reason)}
+                      {selected.pricing_validated_at_ms
+                        ? ` · Validated ${new Date(Number(selected.pricing_validated_at_ms)).toLocaleDateString()}`
+                        : ''}
+                    </Text>
+                  )}
+                  {Boolean(selected.pricing_restated_at_ms) && (
+                    <Text variant="caption-2" color="warning">
+                      Restated {new Date(Number(selected.pricing_restated_at_ms)).toLocaleString()}
+                      {selected.pricing_restatement_reason ? ` (${String(selected.pricing_restatement_reason)})` : ''}
+                    </Text>
+                  )}
                 </div>
               </div>
 

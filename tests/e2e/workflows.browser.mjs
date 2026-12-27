@@ -471,7 +471,7 @@ async function run() {
     await cdp.pressEnter('cpa-mgmt-key');
 
     await cdp.waitForText('Full access');
-    await cdp.waitForText('Operations Overview');
+    await cdp.waitForText('REQUESTS & TOKENS');
     // Verify missing collector heartbeat renders UNKNOWN (P1 honest health!)
     await cdp.waitForText('UNKNOWN');
     // Verify secrets are kept in sessionStorage only and never written to localStorage
@@ -554,13 +554,15 @@ async function run() {
     // Trigger live reload via global date range selector (also tests global filter controls!)
     await cdp.clickText('Last 30d');
     await cdp.clickText('Last 14d');
-    await cdp.waitForText('Multiple Billing Currencies Active');
+    await cdp.waitForText('Needs attention:');
+    await cdp.clickText('Details');
+    await cdp.waitForText('Multiple Currencies Active');
     await cdp.eval(`(() => {
       const radio = document.querySelector('input[type="radio"][value="finops"]');
       if (radio) radio.click();
     })()`);
-    await cdp.waitForText('Mixed Currencies');
-    await cdp.waitForText('Disabled (Mixed FX)');
+    await cdp.waitForText('Per-Currency');
+    await cdp.waitForText('Separated (FX)');
 
     // Test global Harness filter control (select claude-code, then reset to All Harnesses)
     await cdp.clickText('All Harnesses');
@@ -584,7 +586,7 @@ async function run() {
 
     console.log('[E2E 8/8] Analytics Service Outage -> Stale Telemetry Warning -> Recovery...');
     await cdp.clickText('Overview');
-    await cdp.waitForText('FinOps Overview');
+    await cdp.waitForText('PERIOD EXPENDITURE');
     const exited = new Promise((resolve) => anaProc.once('exit', resolve));
     anaProc.kill('SIGKILL');
     await exited;

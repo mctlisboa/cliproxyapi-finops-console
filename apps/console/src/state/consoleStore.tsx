@@ -6,12 +6,15 @@ import {
 import type {
   AnalyticsHealthResponse,
   ClientIdentityDTO,
+  CurrencyReconciliationEntry,
   FinancialReportingStatus,
   ManagementCapabilities,
   PricingScheduleDTO,
+  PricingSyncStatusResponse,
   QuotaSnapshotDTO,
   RollupBackfillStatus,
   SubscriptionDTO,
+  UnpricedObservedModelDTO,
   UpstreamAccountDTO,
 } from '@cliproxy-finops/analytics-contracts';
 import {
@@ -127,8 +130,16 @@ export interface LiveSummaryPayload {
     successful_requests: number;
     failed_requests: number;
     rate_limited_requests: number;
+    priced_requests?: number;
     unpriced_requests?: number;
+    partial_unsupported_requests?: number;
+    fallback_estimate_requests?: number;
+    stale_quote_requests?: number;
+    legacy_baseline_requests?: number;
+    override_requests?: number;
     total_tokens: number;
+    priced_tokens?: number;
+    unpriced_tokens?: number;
     input_uncached_tokens: number;
     cache_read_tokens: number;
     cache_write_tokens: number;
@@ -144,8 +155,12 @@ export interface LiveSummaryPayload {
     p50_latency_ms: number;
     p95_latency_ms: number;
     pricing_coverage_pct: number;
+    pricing_token_coverage_pct?: number;
     attribution_coverage_pct: number;
     collection_completeness_pct?: number | null;
+    collection_history_complete?: boolean;
+    historical_dropped_events?: number;
+    latest_collector_status?: FinancialReportingStatus;
     financial_reporting_status?: FinancialReportingStatus;
     mixed_currencies?: boolean;
   };
@@ -160,6 +175,20 @@ export interface LiveSummaryPayload {
       api_equiv_micros?: number;
       net_savings_micros?: number;
       residual_micros?: number;
+      scoped_residual_micros?: number;
+    }
+  >;
+  currency_summaries?: Record<
+    string,
+    {
+      currency: string;
+      actual_spend_micros: number;
+      confirmed_spend_micros: number;
+      configured_recurring_micros: number;
+      estimated_payg_micros: number;
+      api_equiv_micros: number;
+      net_savings_micros: number | null;
+      comparable: boolean;
     }
   >;
   reconciliation: {
@@ -168,6 +197,11 @@ export interface LiveSummaryPayload {
     unallocated_micros: number | null;
     filtered_allocated_micros?: number | null;
     residual_micros: number | null;
+    scoped_actual_spend_micros?: number | null;
+    scoped_allocated_micros?: number | null;
+    scoped_unallocated_micros?: number | null;
+    scoped_residual_micros?: number | null;
+    by_currency?: Record<string, CurrencyReconciliationEntry>;
     reconciled: boolean;
   };
   daily_series: Array<{
@@ -185,6 +219,9 @@ export interface LiveSummaryPayload {
     api_equiv_micros: number;
     actual_spend_micros?: number | null;
     actual_spend_by_currency?: Record<string, number>;
+    accrued_spend_by_currency?: Record<string, number>;
+    metered_spend_by_currency?: Record<string, number>;
+    posted_invoice_by_currency?: Record<string, number>;
   }>;
   providers?: Array<{
     provider_id: string;
@@ -202,6 +239,8 @@ export interface LiveSummaryPayload {
     plan_name: string;
     billing_mode: string;
     currency?: string;
+    api_equiv_currency?: string;
+    currency_mismatch?: boolean;
     cost_provenance: string;
     allocation_method_used?: string;
     allocation_status?: 'finalised' | 'provisional';
@@ -211,13 +250,14 @@ export interface LiveSummaryPayload {
     prorated_fee_micros: number;
     unallocated_micros?: number;
     api_equiv_micros: number;
-    net_savings_micros: number;
-    break_even_ratio: number;
+    net_savings_micros: number | null;
+    break_even_ratio: number | null;
     requests: number;
     failed: number;
     total_tokens: number;
     unpriced_requests: number;
     subscription_actual_spend_micros?: number;
+    subscription_unallocated_micros?: number;
     subscription_api_equiv_micros?: number;
     subscription_total_requests?: number;
     subscription_total_tokens?: number;
@@ -361,6 +401,8 @@ export interface ConsoleContextValue {
   setSubscriptionId: (s: string) => void;
   harnessId: string;
   setHarnessId: (h: string) => void;
+  projectId: string;
+  setProjectId: (p: string) => void;
   allocationMethod: AllocationMethod | 'subscription_default';
   setAllocationMethod: (a: AllocationMethod | 'subscription_default') => void;
   globalSearch: string;
@@ -393,6 +435,8 @@ export interface ConsoleContextValue {
   liveSubscriptions: SubscriptionDTO[];
   liveUpstreamAccounts: UpstreamAccountDTO[];
   livePricing: PricingScheduleDTO[];
+  liveUnpricedModels: UnpricedObservedModelDTO[];
+  livePricingSyncStatus: PricingSyncStatusResponse | null;
   liveIdentities: ClientIdentityDTO[];
   liveSSEEvents: Array<Record<string, unknown>>;
   liveLoading: boolean;
@@ -481,6 +525,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [providerId, setProviderId] = useState<string>('all');
   const [subscriptionId, setSubscriptionId] = useState<string>('all');
   const [harnessId, setHarnessId] = useState<string>('all');
+  const [projectId, setProjectId] = useState<string>('all');
   const [allocationMethod, setAllocationMethod] = useState<AllocationMethod | 'subscription_default'>('subscription_default');
   const [globalSearch, setGlobalSearch] = useState<string>('');
 
@@ -488,6 +533,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setProviderId('all');
     setSubscriptionId('all');
     setHarnessId('all');
+    setProjectId('all');
     setGlobalSearch('');
   }, []);
 
@@ -540,6 +586,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [liveSubscriptions, setLiveSubscriptions] = useState<SubscriptionDTO[]>([]);
   const [liveUpstreamAccounts, setLiveUpstreamAccounts] = useState<UpstreamAccountDTO[]>([]);
   const [livePricing, setLivePricing] = useState<PricingScheduleDTO[]>([]);
+  const [liveUnpricedModels, setLiveUnpricedModels] = useState<UnpricedObservedModelDTO[]>([]);
+  const [livePricingSyncStatus, setLivePricingSyncStatus] = useState<PricingSyncStatusResponse | null>(null);
   const [liveIdentities, setLiveIdentities] = useState<ClientIdentityDTO[]>([]);
   const [liveSSEEvents, setLiveSSEEvents] = useState<Array<Record<string, unknown>>>([]);
   const [liveLoading, setLiveLoading] = useState(false);
@@ -554,6 +602,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setLiveSubscriptions([]);
     setLiveUpstreamAccounts([]);
     setLivePricing([]);
+    setLiveUnpricedModels([]);
+    setLivePricingSyncStatus(null);
     setLiveIdentities([]);
     setLiveSSEEvents([]);
     setLiveError(null);
@@ -564,6 +614,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setProviderId('all');
     setSubscriptionId('all');
     setHarnessId('all');
+    setProjectId('all');
     setGlobalSearch('');
     setConnectionVersion((v) => v + 1);
   }, []);
@@ -658,11 +709,12 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         providerId,
         subscriptionId,
         harnessId,
+        projectId,
         allocationMethodOverride: allocationMethod,
       },
       syntheticSubscriptions
     );
-  }, [syntheticEvents, dateRange, providerId, subscriptionId, harnessId, allocationMethod, syntheticSubscriptions]);
+  }, [syntheticEvents, dateRange, providerId, subscriptionId, harnessId, projectId, allocationMethod, syntheticSubscriptions]);
 
   const upsertSyntheticPricing = useCallback((sched: PricingSchedule) => {
     setSyntheticSchedules((prev) => {
@@ -721,6 +773,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
             providerId,
             subscriptionId,
             harnessId,
+            projectId,
             allocationMethod,
           }),
           reqAnalytics.listRequests({
@@ -730,6 +783,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
             providerId,
             subscriptionId,
             harnessId,
+            projectId,
           }),
           reqAnalytics.listSubscriptions(),
           reqAnalytics.listUpstreamAccounts(),
@@ -745,6 +799,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setLiveSubscriptions(subs.subscriptions);
         setLiveUpstreamAccounts(accts.accounts ?? []);
         setLivePricing(pricing.schedules);
+        setLiveUnpricedModels(pricing.unpriced_models ?? []);
+        setLivePricingSyncStatus(pricing.sync_status ?? null);
         setLiveIdentities(idents.identities);
         setLiveStale(false);
         setLiveLastUpdatedAt(Date.now());
@@ -781,6 +837,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     providerId,
     subscriptionId,
     harnessId,
+    projectId,
     allocationMethod,
     connection.analyticsBaseUrl,
     connection.analyticsToken,
@@ -837,7 +894,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         (sanitizeHttpUrl(nextConn.proxyBaseUrl) ?? nextConn.proxyBaseUrl.trim()) !==
           (sanitizeHttpUrl(connection.proxyBaseUrl) ?? connection.proxyBaseUrl.trim()) ||
         (sanitizeHttpUrl(nextConn.analyticsBaseUrl) ?? nextConn.analyticsBaseUrl.trim()) !==
-          (sanitizeHttpUrl(connection.analyticsBaseUrl) ?? connection.analyticsBaseUrl.trim());
+          (sanitizeHttpUrl(connection.analyticsBaseUrl) ?? connection.analyticsBaseUrl.trim()) ||
+        nextConn.proxyMgmtKey !== connection.proxyMgmtKey ||
+        nextConn.analyticsToken !== connection.analyticsToken;
       if (serverChanged) {
         clearServerScopedData();
       }
@@ -1050,7 +1109,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
           (sanitizeHttpUrl(committedConn.proxyBaseUrl) ?? committedConn.proxyBaseUrl.trim()) !==
             (sanitizeHttpUrl(connection.proxyBaseUrl) ?? connection.proxyBaseUrl.trim()) ||
           (sanitizeHttpUrl(committedConn.analyticsBaseUrl) ?? committedConn.analyticsBaseUrl.trim()) !==
-            (sanitizeHttpUrl(connection.analyticsBaseUrl) ?? connection.analyticsBaseUrl.trim());
+            (sanitizeHttpUrl(connection.analyticsBaseUrl) ?? connection.analyticsBaseUrl.trim()) ||
+          committedConn.proxyMgmtKey !== connection.proxyMgmtKey ||
+          committedConn.analyticsToken !== connection.analyticsToken;
 
         bgAnalyticsAbortRef.current?.abort();
         bgAnalyticsAbortRef.current = null;
@@ -1173,6 +1234,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setLiveSubscriptions([]);
     setLiveUpstreamAccounts([]);
     setLivePricing([]);
+    setLiveUnpricedModels([]);
+    setLivePricingSyncStatus(null);
     setLiveIdentities([]);
     setLiveSSEEvents([]);
     setLiveLoading(false);
@@ -1250,6 +1313,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setSubscriptionId,
     harnessId,
     setHarnessId,
+    projectId,
+    setProjectId,
     allocationMethod,
     setAllocationMethod,
     globalSearch,
@@ -1272,6 +1337,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     liveSubscriptions,
     liveUpstreamAccounts,
     livePricing,
+    liveUnpricedModels,
+    livePricingSyncStatus,
     liveIdentities,
     liveSSEEvents,
     liveLoading,

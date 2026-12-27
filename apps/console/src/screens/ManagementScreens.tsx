@@ -25,9 +25,13 @@ import {
   ShieldCheck,
   TriangleExclamation,
 } from '@gravity-ui/icons';
-import type { AccountLinkPreviewResponse } from '@cliproxy-finops/analytics-contracts';
+import type {
+  AccountLinkPreviewResponse,
+  PricingSyncRunDTO,
+  RepricePreviewResponse,
+} from '@cliproxy-finops/analytics-contracts';
 import { ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
-import { formatCompactNumber, formatMicrosUsd } from '@cliproxy-finops/pricing';
+import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import type { AnalyticsProbeResult, ProxyProbeResult } from '../state/connectionDiscovery';
 import { useConsole, type DataMode } from '../state/consoleStore';
 
@@ -803,56 +807,264 @@ export const PluginsScreen: React.FC = () => {
 };
 
 export const PricingConfigScreen: React.FC = () => {
-  const { dataMode, livePricing, syntheticSchedules, analyticsClient, refreshLive, upsertSyntheticPricing } = useConsole();
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [provider, setProvider] = useState('kimi');
-  const [model, setModel] = useState('kimi-k2.5-preview');
-  const [inputUsd, setInputUsd] = useState('0.60');
-  const [outputUsd, setOutputUsd] = useState('2.50');
-  const [cacheReadUsd, setCacheReadUsd] = useState('0.15');
+  const {
+    dataMode,
+    accessMode,
+    livePricing,
+    liveUnpricedModels,
+    livePricingSyncStatus,
+    liveSummary,
+    syntheticSchedules,
+    syntheticSnapshot,
+    analyticsClient,
+    refreshLive,
+    upsertSyntheticPricing,
+  } = useConsole();
+
+  const isDemo = accessMode === 'demo' || dataMode !== 'live';
+  const [filterTab, setFilterTab] = useState<'all' | 'overrides' | 'fallback' | 'stale' | 'unsupported' | 'unpriced'>('all');
+  const [searchText, setSearchText] = useState('');
+  const [syncing, setSyncing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const rows =
-    dataMode === 'live'
-      ? livePricing.map((p) => ({
-          id: p.id,
-          provider: p.provider_id,
-          model: p.model_id,
-          tier: p.service_tier,
-          inputMicros: p.input_micros_per_1m,
-          outputMicros: p.output_micros_per_1m,
-          cacheReadMicros: p.cache_read_micros_per_1m,
-          source: p.pricing_source,
-        }))
-      : syntheticSchedules.map((p) => ({
-          id: p.id,
-          provider: p.providerId,
-          model: p.modelId,
-          tier: p.serviceTier,
-          inputMicros: p.inputMicrosPer1M,
-          outputMicros: p.outputMicrosPer1M,
-          cacheReadMicros: p.cacheReadMicrosPer1M,
-          source: p.pricingSource,
-        }));
+  // Add override modal (defaults effective date to TODAY UTC — NEVER Jan 2025!)
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [provider, setProvider] = useState('claude');
+  const [model, setModel] = useState('claude-sonnet-4-6');
+  const [inputUsd, setInputUsd] = useState('3.00');
+  const [outputUsd, setOutputUsd] = useState('15.00');
+  const [cacheReadUsd, setCacheReadUsd] = useState('0.30');
+  const [cacheWrite5mUsd, setCacheWrite5mUsd] = useState('3.75');
+  const [cacheWrite1hUsd, setCacheWrite1hUsd] = useState('0');
+  const [effectiveDate, setEffectiveDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [overrideNotes, setOverrideNotes] = useState('');
+
+  // Review sync changes modal
+  const [changesOpen, setChangesOpen] = useState(false);
+  const [syncRuns, setSyncRuns] = useState<PricingSyncRunDTO[]>([]);
+  const [loadingRuns, setLoadingRuns] = useState(false);
+
+  // Preview & confirm repricing modal
+  const [repriceOpen, setRepriceOpen] = useState(false);
+  const [repriceProvider, setRepriceProvider] = useState('');
+  const [repriceModel, setRepriceModel] = useState('');
+  const [repriceAllowEst, setRepriceAllowEst] = useState(false);
+  const [repriceReason, setRepriceReason] = useState('Apply verified catalogue pricing');
+  const [repricePreview, setRepricePreview] = useState<RepricePreviewResponse | null>(null);
+  const [repriceLoading, setRepriceLoading] = useState(false);
+  const [repriceExecuting, setRepriceExecuting] = useState(false);
+
+  const allSchedules = useMemo(() => {
+    if (dataMode === 'live') {
+      return livePricing.map((p) => ({
+        id: p.id,
+        provider: p.provider_id,
+        model: p.model_id,
+        sourceProvider: p.source_provider_id ?? p.provider_id,
+        sourceModel: p.source_model_id ?? p.model_id,
+        tier: p.service_tier,
+        contextMin: p.context_tier_min_tokens,
+        currency: p.currency ?? 'USD',
+        inputMicros: p.input_micros_per_1m,
+        outputMicros: p.output_micros_per_1m,
+        cacheReadMicros: p.cache_read_micros_per_1m,
+        cacheWrite5mMicros: p.cache_write_5m_micros_per_1m,
+        cacheWrite1hMicros: p.cache_write_1h_micros_per_1m,
+        cacheWrite1hSupported: p.cache_write_1h_supported ?? true,
+        source: p.pricing_source,
+        freshness: p.freshness_status ?? (p.pricing_source === 'custom_override' ? 'override' : 'fresh'),
+        version: p.version ?? 1,
+        effectiveFromMs: p.effective_from_ms,
+        validatedAtMs: p.validated_at_ms ?? null,
+        unsupportedDims: p.unsupported_dimensions ?? [],
+        status: p.status ?? 'active',
+        notes: p.notes,
+      }));
+    }
+    return syntheticSchedules.map((p) => ({
+      id: p.id,
+      provider: p.providerId,
+      model: p.modelId,
+      sourceProvider: p.providerId,
+      sourceModel: p.modelId,
+      tier: p.serviceTier,
+      contextMin: p.contextTierMinTokens,
+      currency: p.currency ?? 'USD',
+      inputMicros: p.inputMicrosPer1M,
+      outputMicros: p.outputMicrosPer1M,
+      cacheReadMicros: p.cacheReadMicrosPer1M,
+      cacheWrite5mMicros: p.cacheWrite5mMicrosPer1M,
+      cacheWrite1hMicros: p.cacheWrite1hMicrosPer1M,
+      cacheWrite1hSupported: true,
+      source: p.pricingSource === 'official_vendor_list' ? 'models_dev' : p.pricingSource,
+      freshness: p.pricingSource === 'custom_override' ? 'override' : 'fresh',
+      version: 1,
+      effectiveFromMs: p.effectiveFromMs,
+      validatedAtMs: Date.now(),
+      unsupportedDims: [] as string[],
+      status: 'active',
+      notes: p.notes,
+    }));
+  }, [dataMode, livePricing, syntheticSchedules]);
+
+  const filteredSchedules = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return allSchedules.filter((r) => {
+      if (filterTab === 'overrides' && r.source !== 'custom_override') return false;
+      if (filterTab === 'fallback' && r.source !== 'openrouter_estimate' && r.source !== 'openrouter_catalog') return false;
+      if (filterTab === 'stale' && r.freshness !== 'stale' && r.freshness !== 'legacy_baseline') return false;
+      if (filterTab === 'unsupported' && r.status !== 'unsupported' && r.unsupportedDims.length === 0) return false;
+      if (!q) return true;
+      return (
+        r.provider.toLowerCase().includes(q) ||
+        r.model.toLowerCase().includes(q) ||
+        r.source.toLowerCase().includes(q)
+      );
+    });
+  }, [allSchedules, filterTab, searchText]);
+
+  const coverageStats = useMemo(() => {
+    if (dataMode === 'live' && liveSummary) {
+      const ov = liveSummary.overview;
+      const totReqs = ov.total_requests;
+      const pricedReqs = ov.priced_requests ?? Math.max(0, totReqs - (ov.unpriced_requests ?? 0));
+      const totTok = ov.total_tokens;
+      const pricedTok = ov.priced_tokens ?? totTok;
+      return {
+        reqPct: ov.pricing_coverage_pct,
+        pricedReqs,
+        totReqs,
+        tokPct: ov.pricing_token_coverage_pct ?? ov.pricing_coverage_pct,
+        pricedTok,
+        totTok,
+        fallbackReqs: ov.fallback_estimate_requests ?? 0,
+        staleReqs: ov.stale_quote_requests ?? 0,
+      };
+    }
+    const totReqs = syntheticSnapshot.overview.totalRequests;
+    const unpricedReqs = syntheticSnapshot.filteredEvents.filter(
+      (e) => e.pricingStatus !== 'priced' && e.pricingStatus !== 'failed_zero'
+    ).length;
+    const pricedReqs = Math.max(0, totReqs - unpricedReqs);
+    const totTok = syntheticSnapshot.overview.totalTokens;
+    const pricedTok = syntheticSnapshot.filteredEvents
+      .filter((e) => e.pricingStatus === 'priced' || e.pricingStatus === 'failed_zero')
+      .reduce((acc, e) => acc + e.totalTokens, 0);
+    return {
+      reqPct: syntheticSnapshot.overview.pricingCoveragePct,
+      pricedReqs,
+      totReqs,
+      tokPct: totTok > 0 ? Math.round((pricedTok / totTok) * 1000) / 10 : 100,
+      pricedTok,
+      totTok,
+      fallbackReqs: 0,
+      staleReqs: 0,
+    };
+  }, [dataMode, liveSummary, syntheticSnapshot]);
+
+  const handleSyncNow = async () => {
+    if (isDemo) return;
+    setSyncing(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const run = await analyticsClient.triggerPricingSync();
+      await refreshLive();
+      setNotice(
+        `Pricing sync ${run.status}: models.dev=${run.primary_status}, OpenRouter=${run.fallback_status} (${run.added_count} added, ${run.updated_count} updated, ${run.unchanged_count} unchanged${run.quarantined_count > 0 ? `, ${run.quarantined_count} quarantined` : ''}).`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to synchronise pricing feeds');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleOpenReviewChanges = async () => {
+    setChangesOpen(true);
+    if (isDemo) return;
+    setLoadingRuns(true);
+    try {
+      const res = await analyticsClient.listPricingSyncRuns(15);
+      setSyncRuns(res.runs ?? []);
+    } catch {
+      setSyncRuns([]);
+    } finally {
+      setLoadingRuns(false);
+    }
+  };
+
+  const handlePreviewReprice = async () => {
+    if (isDemo) return;
+    setRepriceLoading(true);
+    setErrorMsg(null);
+    try {
+      const res = await analyticsClient.previewReprice({
+        provider_id: repriceProvider.trim() || undefined,
+        model_id: repriceModel.trim() || undefined,
+        allow_current_estimate: repriceAllowEst,
+        reason: repriceReason.trim() || undefined,
+      });
+      setRepricePreview(res);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to preview repricing');
+    } finally {
+      setRepriceLoading(false);
+    }
+  };
+
+  const handleConfirmReprice = async () => {
+    if (isDemo) return;
+    setRepriceExecuting(true);
+    setErrorMsg(null);
+    try {
+      const res = await analyticsClient.executeReprice({
+        provider_id: repriceProvider.trim() || undefined,
+        model_id: repriceModel.trim() || undefined,
+        allow_current_estimate: repriceAllowEst,
+        reason: repriceReason.trim() || 'Operator confirmed repricing',
+      });
+      await refreshLive();
+      setNotice(
+        `Repricing job ${res.job.id} complete: ${res.repriced} open event(s) restated, ${res.job.excluded_closed_events} closed-invoice event(s) protected.`
+      );
+      setRepriceOpen(false);
+      setRepricePreview(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Repricing failed');
+    } finally {
+      setRepriceExecuting(false);
+    }
+  };
 
   const handleSave = async () => {
     setErrorMsg(null);
     const inVal = Number(inputUsd);
     const outVal = Number(outputUsd);
     const crVal = Number(cacheReadUsd);
+    const cw5Val = Number(cacheWrite5mUsd);
+    const cw1Val = Number(cacheWrite1hUsd);
     if (!provider.trim() || !model.trim()) {
       setErrorMsg('Provider ID and Model ID are required.');
       return;
     }
-    if (![inVal, outVal, crVal].every((v) => Number.isFinite(v) && v >= 0)) {
+    if (![inVal, outVal, crVal, cw5Val, cw1Val].every((v) => Number.isFinite(v) && v >= 0)) {
       setErrorMsg('All token rates must be finite non-negative numbers.');
       return;
     }
-    const id = `prc-custom-${provider.trim()}-${model.trim().replace(/[^a-z0-9]+/gi, '-')}`;
+    const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(effectiveDate.trim());
+    if (!dm) {
+      setErrorMsg('Effective date must use YYYY-MM-DD (UTC) format.');
+      return;
+    }
+    const effectiveFromMs = Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]));
+    const id = `prc-custom-${provider.trim().toLowerCase()}-${model.trim().replace(/[^a-z0-9]+/gi, '-')}`;
     const inM = Math.round(inVal * 1_000_000);
     const outM = Math.round(outVal * 1_000_000);
     const crM = Math.round(crVal * 1_000_000);
+    const cw5M = Math.round(cw5Val * 1_000_000);
+    const cw1M = Math.round(cw1Val * 1_000_000);
     try {
       if (dataMode === 'live') {
         await analyticsClient.upsertPricing({
@@ -865,15 +1077,20 @@ export const PricingConfigScreen: React.FC = () => {
           input_micros_per_1m: inM,
           output_micros_per_1m: outM,
           cache_read_micros_per_1m: crM,
-          cache_write_5m_micros_per_1m: 0,
-          cache_write_1h_micros_per_1m: 0,
+          cache_write_5m_micros_per_1m: cw5M,
+          cache_write_1h_micros_per_1m: cw1M,
+          cache_write_5m_supported: true,
+          cache_write_1h_supported: cw1M > 0,
           reasoning_micros_per_1m: null,
-          effective_from_ms: Date.UTC(2025, 0, 1),
+          effective_from_ms: effectiveFromMs,
           effective_to_ms: null,
           pricing_source: 'custom_override',
-          notes: 'Operator custom override via Console',
+          notes: overrideNotes.trim() || 'Operator custom override via Console',
         });
         await refreshLive();
+        setNotice(
+          `Saved manual override for ${provider}/${model} effective ${effectiveDate} UTC. Historical events were NOT silently changed — use "Preview repricing" to restate open periods.`
+        );
       } else {
         upsertSyntheticPricing({
           id,
@@ -885,76 +1102,404 @@ export const PricingConfigScreen: React.FC = () => {
           inputMicrosPer1M: inM,
           outputMicrosPer1M: outM,
           cacheReadMicrosPer1M: crM,
-          cacheWrite5mMicrosPer1M: 0,
-          cacheWrite1hMicrosPer1M: 0,
+          cacheWrite5mMicrosPer1M: cw5M,
+          cacheWrite1hMicrosPer1M: cw1M,
           reasoningMicrosPer1M: null,
-          effectiveFromMs: Date.UTC(2025, 0, 1),
+          effectiveFromMs,
           effectiveToMs: null,
           pricingSource: 'custom_override',
-          notes: 'Operator custom override via Console',
+          notes: overrideNotes.trim() || 'Demo custom override',
         });
+        setNotice(`Saved synthetic override for ${provider}/${model} effective ${effectiveDate} UTC.`);
       }
-      setNotice(`Saved custom pricing override for ${provider}/${model} and re-priced historical events.`);
       setDialogOpen(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save pricing schedule');
     }
   };
 
+  const feeds = livePricingSyncStatus?.feeds ?? [];
+
   return (
     <Flex direction="column" gap="spacing-3">
       <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
         <Flex direction="column" gap="spacing-half">
-          <Text variant="header-2">Versioned Pricing Catalogue</Text>
+          <Text variant="header-2">Pricing Catalogue</Text>
           <Text variant="body-1" color="secondary">
-            Rates stored in exact USD micro-units per 1M tokens · Unknown models remain Unpriced (never $0)
+            Automated models.dev primary + OpenRouter fallback · Exact micro-USD/1M integer rates · Manual overrides always preserved
           </Text>
         </Flex>
-        <Button view="action" size="m" onClick={() => setDialogOpen(true)}>
-          <Icon data={Plus} size={14} />
-          Add Custom Pricing Override
-        </Button>
+        <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+          <Button
+            view="action"
+            size="s"
+            loading={syncing}
+            disabled={isDemo || Boolean(livePricingSyncStatus?.offline_mode)}
+            onClick={() => void handleSyncNow()}
+          >
+            <Icon data={ArrowsRotateLeft} size={14} />
+            Sync prices now
+          </Button>
+          <Button view="outlined" size="s" onClick={() => void handleOpenReviewChanges()}>
+            Review changes
+          </Button>
+          <Button
+            view="outlined"
+            size="s"
+            disabled={isDemo}
+            onClick={() => {
+              setRepricePreview(null);
+              setRepriceOpen(true);
+            }}
+          >
+            Preview repricing
+          </Button>
+          <Button
+            view="outlined"
+            size="s"
+            onClick={() => {
+              setErrorMsg(null);
+              setEffectiveDate(new Date().toISOString().slice(0, 10));
+              setDialogOpen(true);
+            }}
+          >
+            <Icon data={Plus} size={14} />
+            Add override
+          </Button>
+        </Flex>
       </Flex>
 
-      {notice && <Alert theme="success" title={notice} />}
-
-      <div className="cpa-panel">
-        <ConsoleTable
-          data={rows}
-          emptyMessage="No pricing schedules found."
-          columns={[
-            { id: 'prov', name: 'Provider', accessorKey: 'provider' },
-            { id: 'mod', name: 'Model', cell: (r) => <span className="cpa-mono">{r.model}</span> },
-            { id: 'tier', name: 'Tier', accessorKey: 'tier' },
-            { id: 'in', name: 'Input / 1M', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.inputMicros)}</span> },
-            { id: 'out', name: 'Output / 1M', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.outputMicros)}</span> },
-            { id: 'cr', name: 'Cache Read / 1M', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.cacheReadMicros)}</span> },
-            {
-              id: 'src',
-              name: 'Source',
-              cell: (r) => <Label theme={r.source === 'custom_override' ? 'warning' : 'info'} size="xs">{r.source}</Label>,
-            },
-          ]}
+      {isDemo && (
+        <Alert
+          theme="info"
+          title="Demo mode — Live external feed sync and database repricing are disabled"
+          message="Connect a live Analytics Service to run automated models.dev / OpenRouter catalogue sync and auditable repricing."
         />
+      )}
+      {notice && <Alert theme="success" title={notice} />}
+      {errorMsg && <Alert theme="danger" title={errorMsg} />}
+
+      {/* Coverage & Feed Status Cards */}
+      <div className="cpa-metric-strip">
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">REQUEST COVERAGE</Text>
+          <Text variant="header-2" className="cpa-num">{formatPercent(coverageStats.reqPct)}</Text>
+          <Text variant="caption-2" color="secondary">
+            {formatCompactNumber(coverageStats.pricedReqs)} / {formatCompactNumber(coverageStats.totReqs)} requests priced
+          </Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">TOKEN COVERAGE</Text>
+          <Text variant="header-2" className="cpa-num">{formatPercent(coverageStats.tokPct)}</Text>
+          <Text variant="caption-2" color="secondary">
+            {formatCompactNumber(coverageStats.pricedTok)} / {formatCompactNumber(coverageStats.totTok)} tokens priced
+          </Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">ACTIVE QUOTES &amp; OVERRIDES</Text>
+          <Text variant="header-2" className="cpa-num">{allSchedules.length}</Text>
+          <Text variant="caption-2" color="secondary">
+            {allSchedules.filter((s) => s.source === 'custom_override').length} override ·{' '}
+            {allSchedules.filter((s) => s.source === 'openrouter_estimate').length} fallback est.
+          </Text>
+        </div>
+        <div className="cpa-metric-cell">
+          <Text variant="caption-2" color="secondary">UNPRICED OBSERVED MODELS</Text>
+          <Text variant="header-2" className="cpa-num">{liveUnpricedModels.length}</Text>
+          <Text variant="caption-2" color={liveUnpricedModels.length > 0 ? 'warning' : 'positive'}>
+            {liveUnpricedModels.length > 0 ? 'Never coerced to $0' : 'All observed models covered'}
+          </Text>
+        </div>
       </div>
 
+      {/* Separate Feed Status Cards (models.dev Primary + OpenRouter Fallback) */}
+      {!isDemo && feeds.length > 0 && (
+        <div className="cpa-grid-even">
+          {feeds.map((f) => (
+            <div key={f.feed_id} className="cpa-panel">
+              <Flex alignItems="center" justifyContent="space-between" gap="spacing-2">
+                <Flex direction="column" gap="spacing-half">
+                  <Text variant="subheader-2">
+                    {f.feed_id === 'models_dev' ? 'Primary Feed — models.dev' : 'Fallback Feed — OpenRouter'}
+                  </Text>
+                  <Text variant="caption-2" color="secondary" className="cpa-mono">
+                    {f.feed_url}
+                  </Text>
+                </Flex>
+                <Label
+                  size="xs"
+                  theme={
+                    f.status === 'ok' || f.status === 'not_modified'
+                      ? 'success'
+                      : f.status === 'quarantined' || f.status === 'failed'
+                      ? 'danger'
+                      : 'info'
+                  }
+                >
+                  {livePricingSyncStatus?.offline_mode ? 'OFFLINE' : f.status.toUpperCase()}
+                </Label>
+              </Flex>
+              <Flex gap="spacing-3" wrap="wrap">
+                <Text variant="caption-2" color="secondary">
+                  Last success: {f.last_success_at_ms ? new Date(f.last_success_at_ms).toLocaleString() : 'Never'}
+                </Text>
+                <Text variant="caption-2" color="secondary">
+                  Next due: {f.next_run_at_ms ? new Date(f.next_run_at_ms).toLocaleString() : 'On demand'}
+                </Text>
+                <Text variant="caption-2" color="secondary">
+                  Published: {f.models_published} · Quarantined: {f.models_quarantined}
+                </Text>
+              </Flex>
+              {f.last_error && (
+                <Text variant="caption-2" color="danger">
+                  Last error: {f.last_error}
+                </Text>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Filter Bar & Table */}
+      <div className="cpa-panel">
+        <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+          <SegmentedRadioGroup
+            size="s"
+            value={filterTab}
+            onUpdate={(v) => setFilterTab(v as typeof filterTab)}
+          >
+            <SegmentedRadioGroup.Option value="all">All ({allSchedules.length})</SegmentedRadioGroup.Option>
+            <SegmentedRadioGroup.Option value="overrides">Overrides</SegmentedRadioGroup.Option>
+            <SegmentedRadioGroup.Option value="fallback">Fallback Est.</SegmentedRadioGroup.Option>
+            <SegmentedRadioGroup.Option value="stale">Stale / Legacy</SegmentedRadioGroup.Option>
+            <SegmentedRadioGroup.Option value="unsupported">Unsupported</SegmentedRadioGroup.Option>
+            <SegmentedRadioGroup.Option value="unpriced">
+              Unpriced ({liveUnpricedModels.length})
+            </SegmentedRadioGroup.Option>
+          </SegmentedRadioGroup>
+          <TextInput
+            size="s"
+            placeholder="Search provider or model..."
+            value={searchText}
+            onUpdate={setSearchText}
+            style={{ width: 220, maxWidth: '100%' }}
+          />
+        </Flex>
+
+        {filterTab === 'unpriced' ? (
+          <ConsoleTable
+            data={liveUnpricedModels}
+            emptyMessage="No unpriced models observed in usage history."
+            columns={[
+              { id: 'prov', name: 'Provider', accessorKey: 'provider_id' },
+              { id: 'mod', name: 'Model ID', cell: (r) => <span className="cpa-mono">{r.model_id}</span> },
+              { id: 'reqs', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
+              { id: 'tok', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.total_tokens)}</span> },
+              {
+                id: 'act',
+                name: 'Action',
+                cell: (r) => (
+                  <Button
+                    view="outlined"
+                    size="xs"
+                    onClick={() => {
+                      setProvider(r.provider_id);
+                      setModel(r.model_id);
+                      setEffectiveDate(new Date().toISOString().slice(0, 10));
+                      setDialogOpen(true);
+                    }}
+                  >
+                    Add Override
+                  </Button>
+                ),
+              },
+            ]}
+          />
+        ) : (
+          <ConsoleTable
+            data={filteredSchedules}
+            emptyMessage="No pricing schedules match the selected filter."
+            columns={[
+              { id: 'prov', name: 'Provider', accessorKey: 'provider' },
+              {
+                id: 'mod',
+                name: 'Model',
+                cell: (r) => (
+                  <Flex direction="column">
+                    <span className="cpa-mono">{r.model}</span>
+                    {r.contextMin > 0 && (
+                      <Text variant="caption-2" color="secondary">&gt;={formatCompactNumber(r.contextMin)} ctx</Text>
+                    )}
+                  </Flex>
+                ),
+              },
+              { id: 'in', name: 'Input / 1M', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.inputMicros)}</span> },
+              { id: 'out', name: 'Output / 1M', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.outputMicros)}</span> },
+              { id: 'cr', name: 'Cache Read', cell: (r) => <span className="cpa-mono">{formatMicrosUsd(r.cacheReadMicros)}</span> },
+              {
+                id: 'cw',
+                name: 'Cache Write (5m / 1h)',
+                cell: (r) => (
+                  <span className="cpa-mono">
+                    {formatMicrosUsd(r.cacheWrite5mMicros)} / {r.cacheWrite1hSupported ? formatMicrosUsd(r.cacheWrite1hMicros) : 'N/A'}
+                  </span>
+                ),
+              },
+              {
+                id: 'src',
+                name: 'Source',
+                cell: (r) => (
+                  <Label
+                    theme={
+                      r.source === 'custom_override'
+                        ? 'warning'
+                        : r.source === 'models_dev'
+                        ? 'success'
+                        : r.source === 'openrouter_estimate'
+                        ? 'info'
+                        : 'normal'
+                    }
+                    size="xs"
+                  >
+                    {r.source} v{r.version}
+                  </Label>
+                ),
+              },
+              {
+                id: 'fresh',
+                name: 'Status',
+                cell: (r) => (
+                  <Label
+                    theme={
+                      r.freshness === 'fresh' || r.freshness === 'override'
+                        ? 'success'
+                        : r.freshness === 'unsupported' || r.freshness === 'quarantined'
+                        ? 'danger'
+                        : 'warning'
+                    }
+                    size="xs"
+                  >
+                    {r.freshness}
+                  </Label>
+                ),
+              },
+              {
+                id: 'eff',
+                name: 'Effective (UTC)',
+                cell: (r) => <span className="cpa-mono">{new Date(r.effectiveFromMs).toISOString().slice(0, 10)}</span>,
+              },
+            ]}
+          />
+        )}
+      </div>
+
+      {/* Add Manual Override Modal */}
       <Dialog open={dialogOpen} onOpenChange={(open) => !open && setDialogOpen(false)}>
-        <Dialog.Header caption="Custom Pricing Schedule Override" />
+        <Dialog.Header caption="Add Manual Pricing Override" />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-3" style={{ minWidth: 340 }}>
+          <Flex direction="column" gap="spacing-3" style={{ minWidth: 360 }}>
             {errorMsg && <Alert theme="danger" title={errorMsg} />}
+            <Text variant="caption-2" color="secondary">
+              Manual overrides always take precedence over automated feeds and are preserved across syncs. Historical events are NOT changed unless you run Preview repricing.
+            </Text>
             <TextInput label="Provider ID" value={provider} onUpdate={setProvider} />
             <TextInput label="Model ID" value={model} onUpdate={setModel} />
+            <TextInput label="Effective From (UTC YYYY-MM-DD)" value={effectiveDate} onUpdate={setEffectiveDate} />
             <TextInput label="Input ($ / 1M tokens)" type="number" value={inputUsd} onUpdate={setInputUsd} />
             <TextInput label="Output ($ / 1M tokens)" type="number" value={outputUsd} onUpdate={setOutputUsd} />
             <TextInput label="Cache Read ($ / 1M tokens)" type="number" value={cacheReadUsd} onUpdate={setCacheReadUsd} />
+            <TextInput label="Cache Write 5m ($ / 1M tokens)" type="number" value={cacheWrite5mUsd} onUpdate={setCacheWrite5mUsd} />
+            <TextInput label="Cache Write 1h ($ / 1M tokens, 0 if unsupported)" type="number" value={cacheWrite1hUsd} onUpdate={setCacheWrite1hUsd} />
+            <TextInput label="Notes" placeholder="e.g. Enterprise negotiated rate" value={overrideNotes} onUpdate={setOverrideNotes} />
           </Flex>
         </Dialog.Body>
         <Dialog.Footer
           onClickButtonCancel={() => setDialogOpen(false)}
           onClickButtonApply={() => void handleSave()}
           textButtonCancel="Cancel"
-          textButtonApply="Save & Re-price"
+          textButtonApply="Save Override"
+        />
+      </Dialog>
+
+      {/* Review Pricing Sync Changes Modal */}
+      <Dialog open={changesOpen} onOpenChange={(open) => !open && setChangesOpen(false)}>
+        <Dialog.Header caption="Pricing Catalogue Sync History & Changes" />
+        <Dialog.Body>
+          <Flex direction="column" gap="spacing-3" style={{ minWidth: 460, maxWidth: 680 }}>
+            {loadingRuns ? (
+              <Text variant="body-1" color="secondary">Loading sync runs...</Text>
+            ) : syncRuns.length === 0 ? (
+              <Text variant="body-1" color="secondary">No sync runs recorded yet. Trigger "Sync prices now" in live mode.</Text>
+            ) : (
+              syncRuns.slice(0, 5).map((run) => (
+                <div key={run.id} className="cpa-panel">
+                  <Flex alignItems="center" justifyContent="space-between" gap="spacing-2">
+                    <Text variant="body-2" className="cpa-mono">
+                      {new Date(run.started_at_ms).toLocaleString()} ({run.trigger_kind})
+                    </Text>
+                    <Label size="xs" theme={run.status === 'success' ? 'success' : run.status === 'partial' ? 'warning' : 'danger'}>
+                      {run.status.toUpperCase()}
+                    </Label>
+                  </Flex>
+                  <Text variant="caption-2" color="secondary">
+                    Primary: {run.primary_status} · Fallback: {run.fallback_status} · +{run.added_count} added · {run.updated_count} updated · {run.unchanged_count} unchanged
+                  </Text>
+                  {run.changes && run.changes.length > 0 && (
+                    <Flex direction="column" gap="spacing-half">
+                      {run.changes.slice(0, 8).map((c, idx) => (
+                        <Text key={idx} variant="caption-2" className="cpa-mono">
+                          [{c.action}] {c.provider_id}/{c.model_id} ({c.source}): in {formatMicrosUsd(c.new_input_micros)} / out {formatMicrosUsd(c.new_output_micros)}
+                        </Text>
+                      ))}
+                    </Flex>
+                  )}
+                </div>
+              ))
+            )}
+          </Flex>
+        </Dialog.Body>
+        <Dialog.Footer onClickButtonCancel={() => setChangesOpen(false)} textButtonCancel="Close" />
+      </Dialog>
+
+      {/* Auditable Preview & Confirm Repricing Modal */}
+      <Dialog open={repriceOpen} onOpenChange={(open) => !open && setRepriceOpen(false)}>
+        <Dialog.Header caption="Preview & Confirm Historical Repricing" />
+        <Dialog.Body>
+          <Flex direction="column" gap="spacing-3" style={{ minWidth: 420 }}>
+            <Text variant="caption-2" color="secondary">
+              Repricing is resumable, auditable, and strictly skips closed billing periods and confirmed invoices. Expired post-retention hourly rollups are preserved.
+            </Text>
+            <TextInput label="Filter Provider (optional)" placeholder="Leave blank for all providers" value={repriceProvider} onUpdate={setRepriceProvider} />
+            <TextInput label="Filter Model (optional)" placeholder="Leave blank for all models" value={repriceModel} onUpdate={setRepriceModel} />
+            <TextInput label="Audit Reason" value={repriceReason} onUpdate={setRepriceReason} />
+            <Checkbox checked={repriceAllowEst} onUpdate={setRepriceAllowEst}>
+              Estimate older unpriced events using current active quote (labelled as historical estimate)
+            </Checkbox>
+            <Button view="outlined" size="m" loading={repriceLoading} onClick={() => void handlePreviewReprice()}>
+              Calculate Dry-Run Preview
+            </Button>
+
+            {repricePreview && (
+              <Alert
+                theme={repricePreview.affected_events > 0 ? 'warning' : 'info'}
+                title={`Dry-run impact: ${repricePreview.affected_events} open event(s) will update`}
+                message={[
+                  `${repricePreview.excluded_closed_events} event(s) in closed/confirmed billing periods are protected and will NOT change.`,
+                  ...Object.entries(repricePreview.by_currency).map(
+                    ([cur, imp]) =>
+                      `${cur}: ${formatMicrosCurrency(imp.old_micros, cur)} → ${formatMicrosCurrency(imp.new_micros, cur)} (Δ ${imp.delta_micros >= 0 ? '+' : ''}${formatMicrosCurrency(imp.delta_micros, cur)})`
+                  ),
+                ].join(' ')}
+              />
+            )}
+          </Flex>
+        </Dialog.Body>
+        <Dialog.Footer
+          onClickButtonCancel={() => setRepriceOpen(false)}
+          onClickButtonApply={() => void handleConfirmReprice()}
+          textButtonCancel="Cancel"
+          textButtonApply={repriceExecuting ? 'Repricing...' : 'Confirm Repricing'}
+          propsButtonApply={{ disabled: !repricePreview || repricePreview.affected_events === 0 || repriceExecuting }}
         />
       </Dialog>
     </Flex>

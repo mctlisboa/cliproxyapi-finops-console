@@ -11,6 +11,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/cliproxyapi-finops/analytics/internal/config"
 	"github.com/cliproxyapi-finops/analytics/internal/db"
 	"github.com/cliproxyapi-finops/analytics/internal/engine"
+	"github.com/cliproxyapi-finops/analytics/internal/pricing"
 )
 
 const (
@@ -32,10 +34,12 @@ const (
 )
 
 type Server struct {
-	cfg        config.Config
-	store      *db.Store
-	mux        *http.ServeMux
-	shutdownCh chan struct{}
+	cfg           config.Config
+	store         *db.Store
+	mux           *http.ServeMux
+	shutdownCh    chan struct{}
+	pricingSyncer *pricing.Syncer
+	clock         func() time.Time
 
 	rollupMu sync.Mutex
 
@@ -47,13 +51,19 @@ type Server struct {
 }
 
 func NewServer(cfg config.Config, store *db.Store) *Server {
+	host, _ := os.Hostname()
+	rb := make([]byte, 4)
+	_, _ = rand.Read(rb)
+	holderID := fmt.Sprintf("%s-%d-%s", host, os.Getpid(), hex.EncodeToString(rb))
 	s := &Server{
-		cfg:        cfg,
-		store:      store,
-		mux:        http.NewServeMux(),
-		shutdownCh: make(chan struct{}),
-		sseClients: make(map[chan []byte]struct{}),
-		sseTickets: make(map[string]time.Time),
+		cfg:           cfg,
+		store:         store,
+		mux:           http.NewServeMux(),
+		shutdownCh:    make(chan struct{}),
+		pricingSyncer: pricing.NewSyncer(cfg, store, holderID),
+		clock:         func() time.Time { return time.Now().UTC() },
+		sseClients:    make(map[chan []byte]struct{}),
+		sseTickets:    make(map[string]time.Time),
 	}
 	s.registerRoutes()
 	s.ensureRollupBackfillOnStartup()
@@ -138,11 +148,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/quotas", s.handleListQuotas)
 	s.mux.HandleFunc("POST /api/v1/quotas", s.handleRecordQuotaSnapshot)
 
-	// Pricing & Re-pricing
+	// Pricing, Automated Catalogue Sync & Auditable Repricing (UX-02.1)
 	s.mux.HandleFunc("GET /api/v1/pricing", s.handleListPricing)
 	s.mux.HandleFunc("PUT /api/v1/pricing/{id}", s.handleUpsertPricing)
 	s.mux.HandleFunc("DELETE /api/v1/pricing/{id}", s.handleDeletePricing)
+	s.mux.HandleFunc("GET /api/v1/pricing/sync/status", s.handlePricingSyncStatus)
+	s.mux.HandleFunc("POST /api/v1/pricing/sync", s.handleTriggerPricingSync)
+	s.mux.HandleFunc("GET /api/v1/pricing/sync/runs", s.handleListPricingSyncRuns)
+	s.mux.HandleFunc("POST /api/v1/pricing/reprice/preview", s.handlePreviewReprice)
 	s.mux.HandleFunc("POST /api/v1/pricing/reprice", s.handleReprice)
+	s.mux.HandleFunc("GET /api/v1/pricing/reprice/jobs", s.handleListRepriceJobs)
 
 	// Client Key HMAC Attribution
 	s.mux.HandleFunc("GET /api/v1/client-identities", s.handleListClientIdentities)
@@ -327,6 +342,9 @@ type QuotaSnapshotDTO struct {
 	UnitLabel         string   `json:"unit_label"`
 	ResetsAtMs        *int64   `json:"resets_at_ms"`
 	RateLimited       bool     `json:"rate_limited"`
+	AgeMs             int64    `json:"age_ms"`
+	IsExpired         bool     `json:"is_expired"`
+	IsStale           bool     `json:"is_stale"`
 }
 
 type PricingScheduleDTO struct {
@@ -345,6 +363,9 @@ type PricingScheduleDTO struct {
 	EffectiveFromMs         int64  `json:"effective_from_ms"`
 	EffectiveToMs           *int64 `json:"effective_to_ms"`
 	PricingSource           string `json:"pricing_source"`
+	CacheWrite5mSupported   *bool  `json:"cache_write_5m_supported,omitempty"`
+	CacheWrite1hSupported   *bool  `json:"cache_write_1h_supported,omitempty"`
+	ReasoningRateMode       string `json:"reasoning_rate_mode,omitempty"`
 	Notes                   string `json:"notes"`
 }
 
@@ -836,7 +857,8 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 	s.rollupMu.Lock()
 	defer s.rollupMu.Unlock()
 
-	now := time.Now().UnixMilli()
+	now := s.nowMs()
+	staleAfter := s.staleAfterMs()
 	schedules := s.loadPricingSchedules(ctx)
 	identities := s.loadClientIdentitiesByHash(ctx)
 	subBillingMode := s.loadSubscriptionBillingModes(ctx)
@@ -862,8 +884,9 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 			latency_ms, ttft_ms, failed, http_status, failure_category,
 			token_quality, input_uncached_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
 			output_non_reason_tokens, reasoning_tokens, unclassified_tokens, total_tokens,
-			pricing_schedule_id, pricing_status, api_equiv_currency, api_equiv_micros, metered_actual_micros, safe_headers_json
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			pricing_schedule_id, pricing_schedule_version, pricing_source, pricing_match_reason, pricing_validated_at,
+			pricing_status, api_equiv_currency, api_equiv_micros, metered_actual_micros, safe_headers_json
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	if s.store.Driver == "sqlite" {
 		insertQ = strings.Replace(insertQ, "INSERT INTO ", "INSERT OR IGNORE INTO ", 1)
@@ -947,7 +970,7 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 			TotalTokens:           ev.TotalTokens,
 		})
 
-		sched := matchSchedule(schedules, prov, ev.ExecutedModel, tier, breakdown.InputUncachedTokens+breakdown.CacheReadTokens, reqAt)
+		sched := matchScheduleAt(schedules, prov, ev.ExecutedModel, tier, breakdown.InputUncachedTokens+breakdown.CacheReadTokens, reqAt, now, staleAfter, false)
 		priced := engine.PriceEvent(breakdown, sched, ev.Failed)
 
 		var clientIdentID, harnessID, projectID, agentID sql.NullString
@@ -1000,6 +1023,14 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 		if priced.ScheduleID != nil {
 			schedIDVal = sql.NullString{String: *priced.ScheduleID, Valid: true}
 		}
+		var schedVerVal sql.NullInt64
+		if priced.ScheduleVersion != nil {
+			schedVerVal = sql.NullInt64{Int64: int64(*priced.ScheduleVersion), Valid: true}
+		}
+		var schedValAt sql.NullInt64
+		if priced.ValidatedAt != nil {
+			schedValAt = sql.NullInt64{Int64: *priced.ValidatedAt, Valid: true}
+		}
 		var apiMicrosVal, meteredVal sql.NullInt64
 		var evApiMicros, evMeteredMicros int64
 		if priced.Micros != nil {
@@ -1020,7 +1051,8 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 			ev.LatencyMs, ttftVal, failedInt, httpStatus, ev.FailureCategory,
 			string(breakdown.Quality), breakdown.InputUncachedTokens, breakdown.CacheReadTokens, breakdown.CacheWrite5mTokens, breakdown.CacheWrite1hTokens,
 			breakdown.OutputNonReasonTokens, breakdown.ReasoningTokens, breakdown.UnclassifiedTokens, breakdown.TotalTokens,
-			schedIDVal, string(priced.Status), priced.Currency, apiMicrosVal, meteredVal, string(headersJSON),
+			schedIDVal, schedVerVal, priced.PricingSource, priced.MatchReason, schedValAt,
+			string(priced.Status), priced.Currency, apiMicrosVal, meteredVal, string(headersJSON),
 		)
 		if execErr != nil {
 			return accepted, dedup, rejected, execErr
@@ -1298,7 +1330,169 @@ func (s *Server) loadSummaryFacts(ctx context.Context, startMs, endMs int64) ([]
 	return out, nil
 }
 
-// handleSummary implements Milestone H1:
+// loadWindowCollectionHistory inspects ALL heartbeats in [startMs, endMs] separately from the
+// latest heartbeat so past dropped/rejected events or queue-mode gaps in the selected period
+// are NEVER hidden by a later healthy heartbeat (UX-02.1 Section 2).
+func (s *Server) loadWindowCollectionHistory(ctx context.Context, startMs, endMs int64) (historyComplete bool, historicalDropped int64, historicalRejected int64, hadQueueCollector bool, heartbeatCount int64) {
+	rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
+		SELECT collector_kind, events_dropped, events_rejected
+		FROM collector_heartbeats
+		WHERE reported_at >= ? AND reported_at <= ?
+	`), startMs, endMs)
+	if err != nil {
+		return false, 0, 0, false, 0
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind string
+		var dropped, rejected int64
+		if rows.Scan(&kind, &dropped, &rejected) == nil {
+			heartbeatCount++
+			if dropped > historicalDropped {
+				historicalDropped = dropped
+			}
+			if rejected > historicalRejected {
+				historicalRejected = rejected
+			}
+			if strings.HasPrefix(kind, "queue_") {
+				hadQueueCollector = true
+			}
+		}
+	}
+	if heartbeatCount == 0 {
+		// Check if ANY collector has ever reported (if none, history is unknown/not proven complete)
+		var anyCount int64
+		_ = s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM collector_heartbeats`).Scan(&anyCount)
+		if anyCount == 0 {
+			return false, 0, 0, false, 0
+		}
+		// Fallback to latest collector state when window precedes heartbeat retention or has sparse heartbeats
+		_, _, latestStatus := s.loadCollectorHealth(ctx)
+		return latestStatus == "complete", 0, 0, false, 0
+	}
+	historyComplete = historicalDropped == 0 && historicalRejected == 0 && !hadQueueCollector
+	return historyComplete, historicalDropped, historicalRejected, hadQueueCollector, heartbeatCount
+}
+
+type windowPricingProvenance struct {
+	RawTotalReqs            int64
+	PricedTokens            int64
+	UnpricedTokens          int64
+	FallbackEstimateReqs    int64
+	StaleQuoteReqs          int64
+	LegacyBaselineReqs      int64
+	OverrideReqs            int64
+	PartialUnsupportedReqs  int64
+}
+
+func (s *Server) loadWindowPricingProvenance(ctx context.Context, startMs, endMs int64, provFilter, subFilter, harnessFilter, projectFilter string) windowPricingProvenance {
+	where := []string{"requested_at >= ?", "requested_at <= ?"}
+	args := []any{startMs, endMs}
+	if provFilter != "" && provFilter != "all" {
+		where = append(where, "provider_id = ?")
+		args = append(args, provFilter)
+	}
+	if subFilter != "" && subFilter != "all" {
+		where = append(where, "subscription_id = ?")
+		args = append(args, subFilter)
+	}
+	if harnessFilter != "" && harnessFilter != "all" {
+		where = append(where, "COALESCE(harness_id,'unattributed') = ?")
+		args = append(args, harnessFilter)
+	}
+	if projectFilter != "" && projectFilter != "all" {
+		where = append(where, "COALESCE(project_id,'unattributed') = ?")
+		args = append(args, projectFilter)
+	}
+	staleCutoff := s.nowMs() - s.staleAfterMs()
+	var out windowPricingProvenance
+	rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
+		SELECT pricing_status, COALESCE(pricing_source,''), pricing_validated_at, total_tokens
+		FROM usage_events
+		WHERE `+strings.Join(where, " AND ")), args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var status, source string
+		var valAt sql.NullInt64
+		var tok int64
+		if rows.Scan(&status, &source, &valAt, &tok) != nil {
+			continue
+		}
+		out.RawTotalReqs++
+		if status == "priced" || status == "failed_zero" {
+			out.PricedTokens += tok
+		} else {
+			out.UnpricedTokens += tok
+		}
+		if status == "partial_unsupported" {
+			out.PartialUnsupportedReqs++
+		}
+		switch source {
+		case "openrouter_estimate":
+			out.FallbackEstimateReqs++
+		case "legacy_seed", "official_vendor_list":
+			out.LegacyBaselineReqs++
+		case "custom_override":
+			out.OverrideReqs++
+		}
+		if source != "" && source != "custom_override" && source != "legacy_seed" && source != "official_vendor_list" {
+			if !valAt.Valid || valAt.Int64 < staleCutoff {
+				out.StaleQuoteReqs++
+			}
+		}
+	}
+	return out
+}
+
+func floorUTCDayMs(tsMs int64) int64 {
+	t := time.UnixMilli(tsMs).UTC()
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).UnixMilli()
+}
+
+// loadPostedChargesByDay loads confirmed itemized charges posted on their charged_at UTC day within [startMs, endMs].
+func (s *Server) loadPostedChargesByDay(ctx context.Context, startMs, endMs int64, provFilter, subFilter string) map[string]map[string]int64 {
+	out := map[string]map[string]int64{}
+	where := []string{"sc.provenance = 'confirmed'", "sc.charged_at >= ?", "sc.charged_at <= ?"}
+	args := []any{startMs, endMs}
+	if provFilter != "" && provFilter != "all" {
+		where = append(where, "sub.provider_id = ?")
+		args = append(args, provFilter)
+	}
+	if subFilter != "" && subFilter != "all" {
+		where = append(where, "bp.subscription_id = ?")
+		args = append(args, subFilter)
+	}
+	rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
+		SELECT sc.charged_at, sc.currency, sc.amount_micros
+		FROM subscription_charges sc
+		INNER JOIN billing_periods bp ON bp.id = sc.billing_period_id
+		INNER JOIN subscriptions sub ON sub.id = bp.subscription_id
+		WHERE `+strings.Join(where, " AND ")), args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var chargedAt, amt int64
+		var cur string
+		if rows.Scan(&chargedAt, &cur, &amt) == nil {
+			dk := time.UnixMilli(chargedAt).UTC().Format("2006-01-02")
+			if cur == "" {
+				cur = "USD"
+			}
+			if out[dk] == nil {
+				out[dk] = map[string]int64{}
+			}
+			out[dk][cur] += amt
+		}
+	}
+	return out
+}
+
+// handleSummary implements Milestone H1 / UX-02.1:
 //   - Zero silent 250k truncation (backed by incremental usage_rollups_hourly)
 //   - Calendar-accurate Billing Period Ledger (billing_periods + subscription_charges + activated/cancelled dates)
 //   - ALLOCATE BEFORE FILTERING: allocates every subscription across ALL consumers using each
@@ -1360,6 +1554,10 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		hpConfirmedMicros      map[hpKey]int64
 		hpConfiguredMicros     map[hpKey]int64
 		hpEstimatedPaygMicros  map[hpKey]int64
+		hpTokens               map[hpKey]int64
+		hpRequests             map[hpKey]int64
+		hpApiEquiv             map[hpKey]int64
+		hpModels               map[hpKey]map[string]*subHarnessModelStat
 		harnessAllocatedMicros map[string]int64
 		harnessApiEquiv        map[string]int64
 		harnessTokens          map[string]int64
@@ -1378,6 +1576,8 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		filteredTokens         int64
 		filteredApiEquiv       int64
 		filteredUnpriced       int64
+		unfilteredApiCur       map[string]int64
+		filteredApiCur         map[string]int64
 		allocationStatus       string // "finalised" | "provisional"
 	}
 
@@ -1432,12 +1632,18 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			hpConfirmedMicros:      map[hpKey]int64{},
 			hpConfiguredMicros:     map[hpKey]int64{},
 			hpEstimatedPaygMicros:  map[hpKey]int64{},
+			hpTokens:               map[hpKey]int64{},
+			hpRequests:             map[hpKey]int64{},
+			hpApiEquiv:             map[hpKey]int64{},
+			hpModels:               map[hpKey]map[string]*subHarnessModelStat{},
 			harnessAllocatedMicros: map[string]int64{},
 			harnessApiEquiv:        map[string]int64{},
 			harnessTokens:          map[string]int64{},
 			harnessRequests:        map[string]int64{},
 			harnessModels:          map[string]map[string]*subHarnessModelStat{},
 			projectAllocatedMicros: map[string]int64{},
+			unfilteredApiCur:       map[string]int64{},
+			filteredApiCur:         map[string]int64{},
 			allocationStatus:       "finalised",
 		}
 		if sl.exp.Currency == "" {
@@ -1447,13 +1653,24 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			sl.allocationStatus = "provisional"
 		}
 
-		// Accumulate unfiltered subscription traffic stats across window
+		// Accumulate unfiltered subscription traffic stats across window AND exact joint (harness, project) stats
 		for _, f := range subFacts {
 			sl.unfilteredReqs += f.requests
 			sl.unfilteredFailed += f.failed
 			sl.unfilteredTokens += f.totalTokens
 			sl.unfilteredApiEquiv += f.apiEquivMicros
 			sl.unfilteredUnpriced += f.unpriced
+			fCur := f.currency
+			if fCur == "" {
+				fCur = "USD"
+			}
+			if f.apiEquivMicros > 0 {
+				sl.unfilteredApiCur[fCur] += f.apiEquivMicros
+			}
+			k := hpKey{harness: f.harnessID, project: f.projectID}
+			sl.hpTokens[k] += f.totalTokens
+			sl.hpRequests[k] += f.requests
+			sl.hpApiEquiv[k] += f.apiEquivMicros
 			sl.harnessApiEquiv[f.harnessID] += f.apiEquivMicros
 			sl.harnessTokens[f.harnessID] += f.totalTokens
 			sl.harnessRequests[f.harnessID] += f.requests
@@ -1471,6 +1688,20 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 				ms.requests += f.requests
 				ms.tokens += f.totalTokens
 				ms.apiEquivMicros += f.apiEquivMicros
+
+				hpm := sl.hpModels[k]
+				if hpm == nil {
+					hpm = map[string]*subHarnessModelStat{}
+					sl.hpModels[k] = hpm
+				}
+				pms := hpm[f.executedModel]
+				if pms == nil {
+					pms = &subHarnessModelStat{}
+					hpm[f.executedModel] = pms
+				}
+				pms.requests += f.requests
+				pms.tokens += f.totalTokens
+				pms.apiEquivMicros += f.apiEquivMicros
 			}
 		}
 
@@ -1599,20 +1830,23 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 
 	// --- PHASE B: APPLY REPORTING FILTERS WITHOUT RE-ALLOCATING SUBSCRIPTIONS ---
 	type dayAgg struct {
-		Date                  string           `json:"date"`
-		Requests              int64            `json:"requests"`
-		Failed                int64            `json:"failed"`
-		RateLimited           int64            `json:"rate_limited"`
-		InputUncachedTokens   int64            `json:"input_uncached_tokens"`
-		CacheReadTokens       int64            `json:"cache_read_tokens"`
-		CacheWriteTokens      int64            `json:"cache_write_tokens"`
-		OutputNonReasonTokens int64            `json:"output_non_reason_tokens"`
-		ReasoningTokens       int64            `json:"reasoning_tokens"`
-		CachedTokens          int64            `json:"cached_tokens"`
-		TotalTokens           int64            `json:"total_tokens"`
-		APIEquivMicros        int64            `json:"api_equiv_micros"`
-		ActualSpendMicros     *int64           `json:"actual_spend_micros"`
-		ActualSpendByCurrency map[string]int64 `json:"actual_spend_by_currency,omitempty"`
+		Date                   string           `json:"date"`
+		Requests               int64            `json:"requests"`
+		Failed                 int64            `json:"failed"`
+		RateLimited            int64            `json:"rate_limited"`
+		InputUncachedTokens    int64            `json:"input_uncached_tokens"`
+		CacheReadTokens        int64            `json:"cache_read_tokens"`
+		CacheWriteTokens       int64            `json:"cache_write_tokens"`
+		OutputNonReasonTokens  int64            `json:"output_non_reason_tokens"`
+		ReasoningTokens        int64            `json:"reasoning_tokens"`
+		CachedTokens           int64            `json:"cached_tokens"`
+		TotalTokens            int64            `json:"total_tokens"`
+		APIEquivMicros         int64            `json:"api_equiv_micros"`
+		ActualSpendMicros      *int64           `json:"actual_spend_micros"`
+		ActualSpendByCurrency  map[string]int64 `json:"actual_spend_by_currency,omitempty"`
+		AccruedSpendByCurrency map[string]int64 `json:"accrued_spend_by_currency,omitempty"`
+		MeteredSpendByCurrency map[string]int64 `json:"metered_spend_by_currency,omitempty"`
+		PostedInvoiceByCurrency map[string]int64 `json:"posted_invoice_by_currency,omitempty"`
 	}
 	type subHarnessModelSlice struct {
 		ModelID        string `json:"model_id"`
@@ -1636,6 +1870,8 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		PlanName                        string             `json:"plan_name"`
 		BillingMode                     string             `json:"billing_mode"`
 		Currency                        string             `json:"currency"`
+		APIEquivCurrency                string             `json:"api_equiv_currency"`
+		CurrencyMismatch                bool               `json:"currency_mismatch"`
 		CostProvenance                  string             `json:"cost_provenance"`
 		AllocationMethodUsed            string             `json:"allocation_method_used"`
 		AllocationStatus                string             `json:"allocation_status"` // "finalised" | "provisional"
@@ -1645,13 +1881,14 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		ProratedFeeMicros               int64              `json:"prorated_fee_micros"`
 		UnallocatedMicros               int64              `json:"unallocated_micros"`
 		APIEquivMicros                  int64              `json:"api_equiv_micros"`
-		NetSavingsMicros                int64              `json:"net_savings_micros"`
-		BreakEvenRatio                  float64            `json:"break_even_ratio"`
+		NetSavingsMicros                *int64             `json:"net_savings_micros"`
+		BreakEvenRatio                  *float64           `json:"break_even_ratio"`
 		Requests                        int64              `json:"requests"`
 		Failed                          int64              `json:"failed"`
 		TotalTokens                     int64              `json:"total_tokens"`
 		UnpricedRequests                int64              `json:"unpriced_requests"`
 		SubscriptionActualSpendMicros   int64              `json:"subscription_actual_spend_micros"`
+		SubscriptionUnallocatedMicros   int64              `json:"subscription_unallocated_micros"`
 		SubscriptionAPIEquivMicros      int64              `json:"subscription_api_equiv_micros"`
 		SubscriptionTotalRequests       int64              `json:"subscription_total_requests"`
 		SubscriptionTotalTokens         int64              `json:"subscription_total_tokens"`
@@ -1772,6 +2009,13 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 				sl.filteredTokens += f.totalTokens
 				sl.filteredApiEquiv += f.apiEquivMicros
 				sl.filteredUnpriced += f.unpriced
+				fc := f.currency
+				if fc == "" {
+					fc = "USD"
+				}
+				if f.apiEquivMicros > 0 {
+					sl.filteredApiCur[fc] += f.apiEquivMicros
+				}
 			}
 		}
 		for b, c := range f.latencyHist {
@@ -1866,9 +2110,12 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Track calendar-accurate daily actual expenditure by currency (never dividing by active traffic days!)
+	// Track calendar-accurate daily actual expenditure by currency and provenance (exact UTC ms overlap, NO 400-day cap!)
 	dayActualByCur := map[string]map[string]int64{}
-	addDayActual := func(dayKey, cur string, amt int64) {
+	dayAccruedByCur := map[string]map[string]int64{}
+	dayMeteredByCur := map[string]map[string]int64{}
+	dayPostedByCur := s.loadPostedChargesByDay(ctx, startMs, endMs, provFilter, subFilter)
+	addDayActual := func(dayKey, cur, kind string, amt int64) {
 		if amt == 0 {
 			return
 		}
@@ -1879,10 +2126,39 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			dayActualByCur[dayKey] = map[string]int64{}
 		}
 		dayActualByCur[dayKey][cur] += amt
+		if kind == "metered" {
+			if dayMeteredByCur[dayKey] == nil {
+				dayMeteredByCur[dayKey] = map[string]int64{}
+			}
+			dayMeteredByCur[dayKey][cur] += amt
+		} else {
+			if dayAccruedByCur[dayKey] == nil {
+				dayAccruedByCur[dayKey] = map[string]int64{}
+			}
+			dayAccruedByCur[dayKey][cur] += amt
+		}
 		if _, exists := days[dayKey]; !exists {
 			days[dayKey] = &dayAgg{Date: dayKey}
 		}
 	}
+	for dk := range dayPostedByCur {
+		if _, exists := days[dk]; !exists {
+			days[dk] = &dayAgg{Date: dk}
+		}
+	}
+
+	// Precompute collection history & pricing provenance before evaluating recommendations (UX-02.1 Section 2)
+	_, compPct, latestCollectorStatus := s.loadCollectorHealth(ctx)
+	collectionHistoryComplete, historicalDropped, historicalRejected, hadQueueCollector, _ := s.loadWindowCollectionHistory(ctx, startMs, endMs)
+	finRepStatus := latestCollectorStatus
+	if !collectionHistoryComplete && (historicalDropped > 0 || historicalRejected > 0 || hadQueueCollector) {
+		finRepStatus = "incomplete"
+	}
+	backfill := s.GetRollupBackfillStatus(ctx)
+	if backfill.Status != "complete" {
+		finRepStatus = "migrating"
+	}
+	pricingProv := s.loadWindowPricingProvenance(ctx, startMs, endMs, provFilter, subFilter, harnessFilter, projectFilter)
 
 	// Attach pre-computed (unfiltered!) allocations onto filtered harnesses, projects, and subscriptions
 	var (
@@ -1892,6 +2168,16 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		displayMeteredMicros    int64
 		filteredAllocatedMicros int64
 	)
+
+	// Track per-currency scoped reconciliation independently from fleet reconciliation
+	scopedActualByCur := map[string]int64{}
+	scopedAllocatedByCur := map[string]int64{}
+	scopedUnallocatedByCur := map[string]int64{}
+	currencyHasMismatch := map[string]bool{}
+
+	int64Ptr := func(v int64) *int64 { x := v; return &x }
+	intPtr := func(v int) *int { x := v; return &x }
+	float64Ptr := func(v float64) *float64 { x := v; return &x }
 
 	subList := make([]*subAgg, 0, len(ledgers))
 	for _, sl := range ledgers {
@@ -1907,49 +2193,91 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			subCur = "USD"
 		}
 
-		// Populate harness & project allocated cost from Phase A joint (harness, project) allocations
-		// Invariant under single OR combined harness + project filters, with strict per-currency isolation!
+		// Populate harness & project allocated cost AND scoped per-harness matrix cells from exact (harness, project) intersection!
 		var matchedSubActual, matchedSubConfirmed, matchedSubConfigured, matchedSubPayg int64
-		for k, allocAmt := range sl.hpAllocatedMicros {
+		scopedHAlloc := map[string]int64{}
+		scopedHApiEquiv := map[string]int64{}
+		scopedHTokens := map[string]int64{}
+		scopedHReqs := map[string]int64{}
+		scopedHModels := map[string]map[string]*subHarnessModelStat{}
+		seenHP := map[hpKey]struct{}{}
+		for k := range sl.hpAllocatedMicros {
+			seenHP[k] = struct{}{}
+		}
+		for k := range sl.hpTokens {
+			seenHP[k] = struct{}{}
+		}
+		for k := range sl.hpRequests {
+			seenHP[k] = struct{}{}
+		}
+
+		for k := range seenHP {
 			if harnessFilter != "" && harnessFilter != "all" && k.harness != harnessFilter {
 				continue
 			}
 			if projectFilter != "" && projectFilter != "all" && k.project != projectFilter {
 				continue
 			}
-			if hs, ok := harnessStats[k.harness]; ok {
-				hs.rawAllocated += allocAmt
-				hs.allocByCur[subCur] += allocAmt
+			allocAmt := sl.hpAllocatedMicros[k]
+			if allocAmt != 0 {
+				if hs, ok := harnessStats[k.harness]; ok {
+					hs.rawAllocated += allocAmt
+					hs.allocByCur[subCur] += allocAmt
+				}
+				if ps, ok := projectStats[k.project]; ok {
+					ps.rawAllocated += allocAmt
+					ps.allocByCur[subCur] += allocAmt
+				}
+				filteredAllocatedMicros += allocAmt
+				matchedSubActual += allocAmt
+				matchedSubConfirmed += sl.hpConfirmedMicros[k]
+				matchedSubConfigured += sl.hpConfiguredMicros[k]
+				matchedSubPayg += sl.hpEstimatedPaygMicros[k]
 			}
-			if ps, ok := projectStats[k.project]; ok {
-				ps.rawAllocated += allocAmt
-				ps.allocByCur[subCur] += allocAmt
+			scopedHAlloc[k.harness] += allocAmt
+			scopedHApiEquiv[k.harness] += sl.hpApiEquiv[k]
+			scopedHTokens[k.harness] += sl.hpTokens[k]
+			scopedHReqs[k.harness] += sl.hpRequests[k]
+			if hpm := sl.hpModels[k]; len(hpm) > 0 {
+				if scopedHModels[k.harness] == nil {
+					scopedHModels[k.harness] = map[string]*subHarnessModelStat{}
+				}
+				for mid, ms := range hpm {
+					dst := scopedHModels[k.harness][mid]
+					if dst == nil {
+						dst = &subHarnessModelStat{}
+						scopedHModels[k.harness][mid] = dst
+					}
+					dst.requests += ms.requests
+					dst.tokens += ms.tokens
+					dst.apiEquivMicros += ms.apiEquivMicros
+				}
 			}
-			filteredAllocatedMicros += allocAmt
-			matchedSubActual += allocAmt
-			matchedSubConfirmed += sl.hpConfirmedMicros[k]
-			matchedSubConfigured += sl.hpConfiguredMicros[k]
-			matchedSubPayg += sl.hpEstimatedPaygMicros[k]
 		}
 
-		// Collect all harnesses that touched this subscription (allocated OR observed usage)
 		seenSubHarnesses := map[string]struct{}{}
-		for hk := range sl.harnessAllocatedMicros {
+		for hk := range scopedHAlloc {
 			seenSubHarnesses[hk] = struct{}{}
 		}
-		for hk := range sl.harnessTokens {
+		for hk := range scopedHTokens {
+			seenSubHarnesses[hk] = struct{}{}
+		}
+		for hk := range scopedHReqs {
 			seenSubHarnesses[hk] = struct{}{}
 		}
 
 		slices := make([]subHarnessSlice, 0, len(seenSubHarnesses))
 		for hk := range seenSubHarnesses {
-			allocAmt := sl.harnessAllocatedMicros[hk]
+			allocAmt := scopedHAlloc[hk]
+			if allocAmt == 0 && scopedHTokens[hk] == 0 && scopedHReqs[hk] == 0 {
+				continue
+			}
 			sharePct := 0.0
 			if sl.exp.TotalActualMicros > 0 {
 				sharePct = math.Round(float64(allocAmt)*1000.0/float64(sl.exp.TotalActualMicros)) / 10.0
 			}
 			var modelSlices []subHarnessModelSlice
-			if hm := sl.harnessModels[hk]; len(hm) > 0 {
+			if hm := scopedHModels[hk]; len(hm) > 0 {
 				modelSlices = make([]subHarnessModelSlice, 0, len(hm))
 				for mid, ms := range hm {
 					modelSlices = append(modelSlices, subHarnessModelSlice{
@@ -1972,9 +2300,9 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			slices = append(slices, subHarnessSlice{
 				HarnessID:       hk,
 				AllocatedMicros: allocAmt,
-				APIEquivMicros:  sl.harnessApiEquiv[hk],
-				Tokens:          sl.harnessTokens[hk],
-				Requests:        sl.harnessRequests[hk],
+				APIEquivMicros:  scopedHApiEquiv[hk],
+				Tokens:          scopedHTokens[hk],
+				Requests:        scopedHReqs[hk],
 				SharePct:        sharePct,
 				Models:          modelSlices,
 			})
@@ -1983,27 +2311,37 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			if slices[i].AllocatedMicros != slices[j].AllocatedMicros {
 				return slices[i].AllocatedMicros > slices[j].AllocatedMicros
 			}
-			return slices[i].Tokens > slices[j].Tokens
+			if slices[i].Tokens != slices[j].Tokens {
+				return slices[i].Tokens > slices[j].Tokens
+			}
+			return slices[i].HarnessID < slices[j].HarnessID
 		})
 
 		subActual := sl.exp.TotalActualMicros
 		subConfirmed := sl.exp.ConfirmedMicros
 		subConfigured := sl.exp.ConfiguredRecurringMicros
 		subMetered := sl.exp.MeteredPaygMicros
+		subScopedUnallocated := sl.unallocatedMicros
 
 		if consumerFiltered {
 			subActual = matchedSubActual
 			subConfirmed = matchedSubConfirmed
 			subConfigured = matchedSubConfigured
 			subMetered = matchedSubPayg
+			// UX-02.1 P0: Never include idle fleet spend (unallocated_micros) in filtered consumer totals!
+			subScopedUnallocated = 0
 		}
 
 		// Skip archived subscriptions that had $0 spend and 0 requests in the selected window
 		if sl.dto.ArchivedAtMs != nil && subActual == 0 && sl.unfilteredReqs == 0 {
 			continue
 		}
+		// Under consumer filters, omit completely unrelated idle seats unless explicitly selected by subFilter
+		if consumerFiltered && (subFilter == "" || subFilter == "all") && subActual == 0 && sl.filteredReqs == 0 && sl.filteredTokens == 0 {
+			continue
+		}
 
-		// Populate calendar-accurate daily actual spend for this subscription
+		// Populate calendar-accurate daily actual spend using exact UTC millisecond overlap (NO 400-day cap!)
 		for _, pa := range sl.periodAllocs {
 			sliceAmt := pa.totalActualMicros
 			if consumerFiltered {
@@ -2024,7 +2362,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 					if projectFilter != "" && projectFilter != "all" && f.projectID != projectFilter {
 						continue
 					}
-					addDayActual(f.dayKey, subCur, f.apiEquivMicros)
+					addDayActual(f.dayKey, subCur, "metered", f.apiEquivMicros)
 				}
 				continue
 			}
@@ -2040,24 +2378,28 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			const dayMs = int64(24 * time.Hour / time.Millisecond)
-			firstDay := (ovStart / dayMs) * dayMs
-			var calDays []string
-			for curMs := firstDay; curMs < ovEnd && len(calDays) < 400; curMs += dayMs {
-				calDays = append(calDays, time.UnixMilli(curMs).UTC().Format("2006-01-02"))
+			firstDay := floorUTCDayMs(ovStart)
+			var dayInputs []engine.AllocationInput
+			for dStart := firstDay; dStart < ovEnd; dStart += dayMs {
+				dEnd := dStart + dayMs
+				lo := ovStart
+				if dStart > lo {
+					lo = dStart
+				}
+				hi := ovEnd
+				if dEnd < hi {
+					hi = dEnd
+				}
+				if hi > lo {
+					dk := time.UnixMilli(dStart).UTC().Format("2006-01-02")
+					dayInputs = append(dayInputs, engine.AllocationInput{Key: dk, Weight: hi - lo})
+				}
 			}
-			if len(calDays) == 0 {
+			if len(dayInputs) == 0 {
 				continue
 			}
-			base := sliceAmt / int64(len(calDays))
-			rem := sliceAmt % int64(len(calDays))
-			for idx, dk := range calDays {
-				amt := base
-				if int64(idx) < rem {
-					amt++
-				} else if rem < 0 && int64(idx) < -rem {
-					amt--
-				}
-				addDayActual(dk, subCur, amt)
+			for _, da := range engine.AllocateHamilton(sliceAmt, dayInputs) {
+				addDayActual(da.Key, subCur, "accrued", da.AllocatedMicros)
 			}
 		}
 
@@ -2070,29 +2412,72 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		addCurrency(subCur, "configured_recurring_micros", subConfigured)
 		addCurrency(subCur, "estimated_payg_micros", subMetered)
 
-		// P1.1 fix: Keep selected-scope subscription metrics consistent under consumer filters,
-		// while exposing explicit whole-subscription context fields alongside them!
+		scopedActualByCur[subCur] += subActual
+		if consumerFiltered {
+			scopedAllocatedByCur[subCur] += matchedSubActual
+		} else {
+			var subAllocSum int64
+			for _, amt := range sl.hpAllocatedMicros {
+				subAllocSum += amt
+			}
+			scopedAllocatedByCur[subCur] += subAllocSum
+			scopedUnallocatedByCur[subCur] += sl.unallocatedMicros
+		}
+
+		// P1.1 / UX-02.1: Keep selected-scope subscription metrics consistent under consumer filters,
+		// while keeping billing currency and API quote currency strictly independent!
 		scopeReqs := sl.unfilteredReqs
 		scopeFailed := sl.unfilteredFailed
 		scopeTokens := sl.unfilteredTokens
 		scopeApiEquiv := sl.unfilteredApiEquiv
 		scopeUnpriced := sl.unfilteredUnpriced
+		apiCurMap := sl.unfilteredApiCur
 		if consumerFiltered {
 			scopeReqs = sl.filteredReqs
 			scopeFailed = sl.filteredFailed
 			scopeTokens = sl.filteredTokens
 			scopeApiEquiv = sl.filteredApiEquiv
 			scopeUnpriced = sl.filteredUnpriced
+			apiCurMap = sl.filteredApiCur
 		}
 
-		breakEven := 0.0
-		if subActual > 0 {
-			breakEven = float64(scopeApiEquiv) / float64(subActual)
+		apiEquivCur := subCur
+		currencyMismatch := false
+		if len(apiCurMap) == 1 {
+			for c := range apiCurMap {
+				apiEquivCur = c
+			}
+			currencyMismatch = !strings.EqualFold(apiEquivCur, subCur)
+		} else if len(apiCurMap) > 1 {
+			apiEquivCur = "MIXED"
+			currencyMismatch = true
 		}
+		if currencyMismatch {
+			currencyHasMismatch[subCur] = true
+			for c := range apiCurMap {
+				currencyHasMismatch[c] = true
+			}
+		}
+
+		var netSavingsPtr *int64
+		var breakEvenPtr *float64
+		if !currencyMismatch {
+			netSavingsPtr = int64Ptr(scopeApiEquiv - subActual)
+			if subActual > 0 {
+				breakEvenPtr = float64Ptr(float64(scopeApiEquiv) / float64(subActual))
+			}
+		}
+		// UX-02.1 Section 2: Suppress underutilized recommendations when currencies mismatch,
+		// cost is zero, data is incomplete/stale/unpriced, or legacy/fallback estimates dominate!
+		trustworthyForRec := !currencyMismatch &&
+			sl.exp.TotalActualMicros > 0 &&
+			sl.unfilteredUnpriced == 0 &&
+			finRepStatus == "complete" &&
+			collectionHistoryComplete
 		underutil := false
-		if sl.exp.TotalActualMicros > 0 {
+		if trustworthyForRec && sl.dto.BillingMode != "payg_metered" {
 			wholeBreakEven := float64(sl.unfilteredApiEquiv) / float64(sl.exp.TotalActualMicros)
-			underutil = sl.dto.BillingMode != "payg_metered" && wholeBreakEven < 0.75
+			underutil = wholeBreakEven < 0.75
 		}
 		quotas := quotasBySub[sl.dto.ID]
 		if quotas == nil {
@@ -2105,6 +2490,8 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			PlanName:                      sl.dto.PlanName,
 			BillingMode:                   sl.dto.BillingMode,
 			Currency:                      subCur,
+			APIEquivCurrency:              apiEquivCur,
+			CurrencyMismatch:              currencyMismatch,
 			CostProvenance:                sl.dto.CostProvenance,
 			AllocationMethodUsed:          sl.allocMethodUsed,
 			AllocationStatus:              sl.allocationStatus,
@@ -2112,15 +2499,16 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			ConfiguredRecurringMicros:     subConfigured,
 			MeteredPaygMicros:             subMetered,
 			ProratedFeeMicros:             subActual,
-			UnallocatedMicros:             sl.unallocatedMicros,
+			UnallocatedMicros:             subScopedUnallocated,
 			APIEquivMicros:                scopeApiEquiv,
-			NetSavingsMicros:              scopeApiEquiv - subActual,
-			BreakEvenRatio:                breakEven,
+			NetSavingsMicros:              netSavingsPtr,
+			BreakEvenRatio:                breakEvenPtr,
 			Requests:                      scopeReqs,
 			Failed:                        scopeFailed,
 			TotalTokens:                   scopeTokens,
 			UnpricedRequests:              scopeUnpriced,
 			SubscriptionActualSpendMicros: sl.exp.TotalActualMicros,
+			SubscriptionUnallocatedMicros: sl.unallocatedMicros,
 			SubscriptionAPIEquivMicros:    sl.unfilteredApiEquiv,
 			SubscriptionTotalRequests:     sl.unfilteredReqs,
 			SubscriptionTotalTokens:       sl.unfilteredTokens,
@@ -2129,12 +2517,18 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			QuotaSnapshots:                quotas,
 		})
 	}
-	sort.Slice(subList, func(i, j int) bool { return subList[i].APIEquivMicros > subList[j].APIEquivMicros })
+	sort.Slice(subList, func(i, j int) bool {
+		if subList[i].ProratedFeeMicros != subList[j].ProratedFeeMicros {
+			return subList[i].ProratedFeeMicros > subList[j].ProratedFeeMicros
+		}
+		if subList[i].APIEquivMicros != subList[j].APIEquivMicros {
+			return subList[i].APIEquivMicros > subList[j].APIEquivMicros
+		}
+		return subList[i].ID < subList[j].ID
+	})
 
 	// Determine fleet mixed-currency flag early so harness/project/daily aggregations enforce strict currency isolation!
 	fleetMixedCurrencies := len(currencyTotals) > 1
-	int64Ptr := func(v int64) *int64 { x := v; return &x }
-	intPtr := func(v int) *int { x := v; return &x }
 
 	harnessList := make([]*harnessAgg, 0, len(harnessStats))
 	bpInputs := make([]engine.AllocationInput, 0, len(harnessStats))
@@ -2264,6 +2658,15 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		if len(byCur) > 0 {
 			d.ActualSpendByCurrency = byCur
 		}
+		if acc := dayAccruedByCur[d.Date]; len(acc) > 0 {
+			d.AccruedSpendByCurrency = acc
+		}
+		if met := dayMeteredByCur[d.Date]; len(met) > 0 {
+			d.MeteredSpendByCurrency = met
+		}
+		if post := dayPostedByCur[d.Date]; len(post) > 0 {
+			d.PostedInvoiceByCurrency = post
+		}
 		if !fleetMixedCurrencies {
 			var sum int64
 			for _, v := range byCur {
@@ -2283,22 +2686,99 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		pricingCov = math.Round(float64(pricedReqs)*1000.0/float64(totalReqs)) / 10.0
 		attrCov = math.Round(float64(attrReqs)*1000.0/float64(totalReqs)) / 10.0
 	}
-
-	fleetResidual := fleetActualMicros - (fleetAllocatedMicros + fleetUnallocatedMicros)
-	_, compPct, finRepStatus := s.loadCollectorHealth(ctx)
-	backfill := s.GetRollupBackfillStatus(ctx)
-	if backfill.Status != "complete" {
-		finRepStatus = "migrating"
+	pricedTokens := pricingProv.PricedTokens
+	unpricedTokens := pricingProv.UnpricedTokens
+	if pricingProv.RawTotalReqs < totalReqs && totalTokens > (pricedTokens+unpricedTokens) {
+		// Account for post-retention rolled-up tokens where raw usage_events were pruned
+		remTokens := totalTokens - (pricedTokens + unpricedTokens)
+		if unpricedReqs == 0 {
+			pricedTokens += remTokens
+		} else if pricedReqs == 0 {
+			unpricedTokens += remTokens
+		} else {
+			pricedTokens += (remTokens * pricedReqs) / totalReqs
+			unpricedTokens = totalTokens - pricedTokens
+		}
+	}
+	pricingTokenCov := 100.0
+	if totalTokens > 0 {
+		pricingTokenCov = math.Round(float64(pricedTokens)*1000.0/float64(totalTokens)) / 10.0
 	}
 
-	// Compute per-currency net savings & reconciliation cleanly (P0.3)
+	fleetResidual := fleetActualMicros - (fleetAllocatedMicros + fleetUnallocatedMicros)
+
+	// Compute per-currency net savings, currency summaries, AND fleet vs scoped reconciliation (UX-02.1 P0)
+	// Opposite residuals in different currencies can NEVER cancel out!
+	type currencyReconSlice struct {
+		ActualSpendMicros int64 `json:"actual_spend_micros"`
+		AllocatedMicros   int64 `json:"allocated_micros"`
+		UnallocatedMicros int64 `json:"unallocated_micros"`
+		ResidualMicros    int64 `json:"residual_micros"`
+		Reconciled        bool  `json:"reconciled"`
+	}
+	type currencyReconEntry struct {
+		Currency string             `json:"currency"`
+		Fleet    currencyReconSlice `json:"fleet"`
+		Scoped   currencyReconSlice `json:"scoped"`
+	}
+	reconByCurrency := map[string]currencyReconEntry{}
+	currencySummaries := map[string]map[string]any{}
+
 	allCurrenciesReconciled := true
-	for _, ct := range currencyTotals {
-		ct["net_savings_micros"] = ct["api_equiv_micros"] - ct["actual_spend_micros"]
-		cRes := ct["fleet_actual_spend_micros"] - (ct["allocated_micros"] + ct["unallocated_micros"])
-		ct["residual_micros"] = cRes
-		if cRes != 0 {
+	for cur, ct := range currencyTotals {
+		fAct := ct["fleet_actual_spend_micros"]
+		fAlloc := ct["allocated_micros"]
+		fUnalloc := ct["unallocated_micros"]
+		fRes := fAct - (fAlloc + fUnalloc)
+
+		sAct := scopedActualByCur[cur]
+		sAlloc := scopedAllocatedByCur[cur]
+		sUnalloc := scopedUnallocatedByCur[cur]
+		sRes := sAct - (sAlloc + sUnalloc)
+
+		ct["residual_micros"] = fRes
+		ct["scoped_residual_micros"] = sRes
+
+		comparable := !currencyHasMismatch[cur]
+		var curNetSavings any
+		if comparable {
+			ns := ct["api_equiv_micros"] - ct["actual_spend_micros"]
+			ct["net_savings_micros"] = ns
+			curNetSavings = ns
+		} else {
+			ct["net_savings_micros"] = 0
+			curNetSavings = nil
+		}
+
+		if fRes != 0 || sRes != 0 {
 			allCurrenciesReconciled = false
+		}
+		reconByCurrency[cur] = currencyReconEntry{
+			Currency: cur,
+			Fleet: currencyReconSlice{
+				ActualSpendMicros: fAct,
+				AllocatedMicros:   fAlloc,
+				UnallocatedMicros: fUnalloc,
+				ResidualMicros:    fRes,
+				Reconciled:        fRes == 0,
+			},
+			Scoped: currencyReconSlice{
+				ActualSpendMicros: sAct,
+				AllocatedMicros:   sAlloc,
+				UnallocatedMicros: sUnalloc,
+				ResidualMicros:    sRes,
+				Reconciled:        sRes == 0,
+			},
+		}
+		currencySummaries[cur] = map[string]any{
+			"currency":                    cur,
+			"actual_spend_micros":         ct["actual_spend_micros"],
+			"confirmed_spend_micros":      ct["confirmed_spend_micros"],
+			"configured_recurring_micros": ct["configured_recurring_micros"],
+			"estimated_payg_micros":       ct["estimated_payg_micros"],
+			"api_equiv_micros":            ct["api_equiv_micros"],
+			"net_savings_micros":          curNetSavings,
+			"comparable":                  comparable,
 		}
 	}
 
@@ -2309,7 +2789,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if len(subList) == 0 && time.Now().UTC().UnixMilli() < endMs {
+	if len(subList) == 0 && s.nowMs() < endMs {
 		windowAllocStatus = "provisional"
 	}
 
@@ -2327,11 +2807,12 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		effAllocLabel = "subscription_default"
 	}
 
-	// P0.3 fix: When multiple currencies exist without an FX policy, NEVER return consolidated numeric
-	// monetary totals (return nil -> JSON null instead of adding USD + EUR!).
+	// P0.3 / UX-02.1: When multiple currencies exist without an FX policy, NEVER return consolidated numeric
+	// monetary totals (return nil -> JSON null instead of adding USD + EUR or AOA + USD!).
 	var (
 		outConfirmed, outConfigured, outEstPayg, outActual, outApiEquiv, outNetSavings any
 		recActual, recAlloc, recUnalloc, recFiltAlloc, recResidual                     any
+		recScopedActual, recScopedAlloc, recScopedUnalloc, recScopedResidual           any
 	)
 	if !mixedCurrencies {
 		outConfirmed = displayConfirmedMicros
@@ -2345,6 +2826,17 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		recUnalloc = fleetUnallocatedMicros
 		recFiltAlloc = filteredAllocatedMicros
 		recResidual = fleetResidual
+		if single, ok := reconByCurrency[overviewCurrency]; ok {
+			recScopedActual = single.Scoped.ActualSpendMicros
+			recScopedAlloc = single.Scoped.AllocatedMicros
+			recScopedUnalloc = single.Scoped.UnallocatedMicros
+			recScopedResidual = single.Scoped.ResidualMicros
+		} else {
+			recScopedActual = int64(0)
+			recScopedAlloc = int64(0)
+			recScopedUnalloc = int64(0)
+			recScopedResidual = int64(0)
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -2357,42 +2849,60 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			"truncated":         false,
 		},
 		"overview": map[string]any{
-			"currency":                    overviewCurrency,
-			"total_requests":              totalReqs,
-			"successful_requests":         totalReqs - failedReqs,
-			"failed_requests":             failedReqs,
-			"rate_limited_requests":       rateLimitReqs,
-			"unpriced_requests":           unpricedReqs,
-			"total_tokens":                totalTokens,
-			"input_uncached_tokens":       inUncached,
-			"cache_read_tokens":           cacheRead,
-			"cache_write_tokens":          cacheWrite,
-			"output_non_reason_tokens":    outNonReason,
-			"reasoning_tokens":            reasoning,
-			"confirmed_spend_micros":      outConfirmed,
-			"configured_recurring_micros": outConfigured,
-			"estimated_payg_micros":       outEstPayg,
-			"metered_payg_micros":         outEstPayg,
-			"actual_spend_micros":         outActual,
-			"api_equiv_micros":            outApiEquiv,
-			"net_savings_micros":          outNetSavings,
-			"p50_latency_ms":              engine.HistogramPercentile(overallHist, 50),
-			"p95_latency_ms":              engine.HistogramPercentile(overallHist, 95),
-			"pricing_coverage_pct":        pricingCov,
-			"attribution_coverage_pct":    attrCov,
-			"collection_completeness_pct": compPct,
-			"financial_reporting_status":  finRepStatus,
-			"mixed_currencies":            mixedCurrencies,
+			"currency":                     overviewCurrency,
+			"total_requests":               totalReqs,
+			"successful_requests":          totalReqs - failedReqs,
+			"failed_requests":              failedReqs,
+			"rate_limited_requests":        rateLimitReqs,
+			"priced_requests":              pricedReqs,
+			"unpriced_requests":            unpricedReqs,
+			"partial_unsupported_requests": pricingProv.PartialUnsupportedReqs,
+			"fallback_estimate_requests":   pricingProv.FallbackEstimateReqs,
+			"stale_quote_requests":         pricingProv.StaleQuoteReqs,
+			"legacy_baseline_requests":     pricingProv.LegacyBaselineReqs,
+			"override_requests":            pricingProv.OverrideReqs,
+			"total_tokens":                 totalTokens,
+			"priced_tokens":                pricedTokens,
+			"unpriced_tokens":              unpricedTokens,
+			"input_uncached_tokens":        inUncached,
+			"cache_read_tokens":            cacheRead,
+			"cache_write_tokens":           cacheWrite,
+			"output_non_reason_tokens":     outNonReason,
+			"reasoning_tokens":             reasoning,
+			"confirmed_spend_micros":       outConfirmed,
+			"configured_recurring_micros":  outConfigured,
+			"estimated_payg_micros":        outEstPayg,
+			"metered_payg_micros":          outEstPayg,
+			"actual_spend_micros":          outActual,
+			"api_equiv_micros":             outApiEquiv,
+			"net_savings_micros":           outNetSavings,
+			"p50_latency_ms":               engine.HistogramPercentile(overallHist, 50),
+			"p95_latency_ms":               engine.HistogramPercentile(overallHist, 95),
+			"pricing_coverage_pct":         pricingCov,
+			"pricing_token_coverage_pct":   pricingTokenCov,
+			"attribution_coverage_pct":     attrCov,
+			"collection_completeness_pct":  compPct,
+			"collection_history_complete":  collectionHistoryComplete,
+			"historical_dropped_events":    historicalDropped,
+			"latest_collector_status":      latestCollectorStatus,
+			"financial_reporting_status":   finRepStatus,
+			"mixed_currencies":             mixedCurrencies,
 		},
-		"rollup_backfill": backfill,
-		"currency_totals": currencyTotals,
+		"rollup_backfill":    backfill,
+		"currency_totals":    currencyTotals,
+		"currency_summaries": currencySummaries,
 		"reconciliation": map[string]any{
-			"actual_spend_micros":       recActual,
-			"allocated_micros":          recAlloc,
-			"unallocated_micros":        recUnalloc,
-			"filtered_allocated_micros": recFiltAlloc,
-			"residual_micros":           recResidual,
-			"reconciled":                fleetResidual == 0 && allCurrenciesReconciled,
+			"actual_spend_micros":        recActual,
+			"allocated_micros":           recAlloc,
+			"unallocated_micros":         recUnalloc,
+			"filtered_allocated_micros":  recFiltAlloc,
+			"residual_micros":            recResidual,
+			"scoped_actual_spend_micros": recScopedActual,
+			"scoped_allocated_micros":    recScopedAlloc,
+			"scoped_unallocated_micros":  recScopedUnalloc,
+			"scoped_residual_micros":     recScopedResidual,
+			"by_currency":                reconByCurrency,
+			"reconciled":                 fleetResidual == 0 && allCurrenciesReconciled,
 		},
 		"daily_series":  dayList,
 		"providers":     providerList,
@@ -2405,7 +2915,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	now := time.Now().UnixMilli()
+	now := s.nowMs()
 	startMs := parseInt64Query(r, "start_ms", now-30*24*3600*1000)
 	endMs := parseInt64Query(r, "end_ms", now+60*1000)
 	limit := int(parseInt64Query(r, "limit", 50))
@@ -2416,6 +2926,12 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 	if offset < 0 {
 		offset = 0
 	}
+	cursorStr := strings.TrimSpace(r.URL.Query().Get("cursor"))
+	snapshotMaxID := parseInt64Query(r, "snapshot_max_id", 0)
+	if snapshotMaxID <= 0 {
+		_ = s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM usage_events`).Scan(&snapshotMaxID)
+	}
+
 	qStr := strings.TrimSpace(r.URL.Query().Get("q"))
 	statusFilter := r.URL.Query().Get("status")
 	provFilter := strings.TrimSpace(r.URL.Query().Get("provider_id"))
@@ -2425,6 +2941,10 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 
 	where := []string{"requested_at >= ?", "requested_at <= ?"}
 	args := []any{startMs, endMs}
+	if snapshotMaxID > 0 {
+		where = append(where, "id <= ?")
+		args = append(args, snapshotMaxID)
+	}
 	if provFilter != "" && provFilter != "all" {
 		where = append(where, "provider_id = ?")
 		args = append(args, provFilter)
@@ -2452,57 +2972,88 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 	case "rate_limited":
 		where = append(where, "http_status = 429")
 	case "unpriced":
-		where = append(where, "pricing_status = 'unpriced_model'")
+		where = append(where, "pricing_status IN ('unpriced_model', 'partial_unsupported')")
 	case "ok":
 		where = append(where, "failed = 0")
 	}
 
-	whereSQL := strings.Join(where, " AND ")
+	countWhereSQL := strings.Join(where, " AND ")
 	var total int64
-	_ = s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`SELECT COUNT(*) FROM usage_events WHERE `+whereSQL), args...).Scan(&total)
+	_ = s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`SELECT COUNT(*) FROM usage_events WHERE `+countWhereSQL), args...).Scan(&total)
 
-	argsWithPage := append(append([]any{}, args...), limit, offset)
-	rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
-		SELECT request_id, COALESCE(trace_id,''), requested_at, collection_source, provider_id,
+	pageWhere := append([]string{}, where...)
+	pageArgs := append([]any{}, args...)
+	useCursor := false
+	if cursorStr != "" {
+		parts := strings.SplitN(cursorStr, ":", 2)
+		if len(parts) == 2 {
+			cTs, err1 := strconv.ParseInt(parts[0], 10, 64)
+			cID, err2 := strconv.ParseInt(parts[1], 10, 64)
+			if err1 == nil && err2 == nil {
+				pageWhere = append(pageWhere, "(requested_at < ? OR (requested_at = ? AND id < ?))")
+				pageArgs = append(pageArgs, cTs, cTs, cID)
+				useCursor = true
+			}
+		}
+	}
+
+	query := `
+		SELECT id, request_id, COALESCE(trace_id,''), requested_at, collection_source, provider_id,
 		       COALESCE(upstream_account_id,''), COALESCE(subscription_id,''), COALESCE(requested_alias,''), executed_model, is_substituted,
 		       reasoning_effort, service_tier, stream,
 		       COALESCE(harness_id,''), COALESCE(project_id,''), COALESCE(agent_id,''), attribution_status,
 		       latency_ms, ttft_ms, failed, http_status, COALESCE(failure_category,''),
 		       token_quality, input_uncached_tokens, cache_read_tokens, cache_write_5m_tokens + cache_write_1h_tokens,
 		       output_non_reason_tokens, reasoning_tokens, total_tokens,
-		       pricing_status, api_equiv_micros, safe_headers_json
+		       COALESCE(pricing_schedule_id,''), pricing_schedule_version, COALESCE(pricing_source,''), COALESCE(pricing_match_reason,''),
+		       pricing_validated_at, pricing_restated_at, COALESCE(pricing_restatement_reason,''),
+		       pricing_status, COALESCE(api_equiv_currency,'USD'), api_equiv_micros, safe_headers_json
 		FROM usage_events
-		WHERE `+whereSQL+`
-		ORDER BY requested_at DESC
-		LIMIT ? OFFSET ?
-	`), argsWithPage...)
+		WHERE ` + strings.Join(pageWhere, " AND ") + `
+		ORDER BY requested_at DESC, id DESC
+		LIMIT ?`
+	pageArgs = append(pageArgs, limit+1)
+	if !useCursor && offset > 0 {
+		query += ` OFFSET ?`
+		pageArgs = append(pageArgs, offset)
+	}
+
+	rows, err := s.store.SQL.QueryContext(ctx, s.store.Rebind(query), pageArgs...)
 	if err != nil {
 		internalError(w, "list requests", err)
 		return
 	}
 	defer rows.Close()
 
-	events := []map[string]any{}
+	type rowMeta struct {
+		id    int64
+		reqAt int64
+		ev    map[string]any
+	}
+	collected := make([]rowMeta, 0, limit+1)
 	for rows.Next() {
 		var (
-			reqID, traceID, src, prov, acctID, subID, alias, model, effort, tier, hID, projID, agID, attrSt, failCat, tokQ, prSt, hdrsJSON string
-			reqAt, latMs, inU, cR, cW, outNR, reas, totTok                                                                                 int64
-			isSub, streamInt, failedInt, httpSt                                                                                            int
-			ttft, apiM                                                                                                                     sql.NullInt64
+			id, reqAt, latMs, inU, cR, cW, outNR, reas, totTok                                                    int64
+			reqID, traceID, src, prov, acctID, subID, alias, model, effort, tier, hID, projID, agID, attrSt       string
+			failCat, tokQ, prSchedID, prSource, prMatchReason, prRestateReason, prSt, apiCur, hdrsJSON             string
+			isSub, streamInt, failedInt, httpSt                                                                   int
+			ttft, prSchedVer, prValAt, prRestateAt, apiM                                                          sql.NullInt64
 		)
 		if scanErr := rows.Scan(
-			&reqID, &traceID, &reqAt, &src, &prov,
+			&id, &reqID, &traceID, &reqAt, &src, &prov,
 			&acctID, &subID, &alias, &model, &isSub,
 			&effort, &tier, &streamInt,
 			&hID, &projID, &agID, &attrSt,
 			&latMs, &ttft, &failedInt, &httpSt, &failCat,
 			&tokQ, &inU, &cR, &cW,
 			&outNR, &reas, &totTok,
-			&prSt, &apiM, &hdrsJSON,
+			&prSchedID, &prSchedVer, &prSource, &prMatchReason,
+			&prValAt, &prRestateAt, &prRestateReason,
+			&prSt, &apiCur, &apiM, &hdrsJSON,
 		); scanErr != nil {
 			continue
 		}
-		var ttftPtr, apiPtr *int64
+		var ttftPtr, apiPtr, verPtr, valAtPtr, restateAtPtr *int64
 		if ttft.Valid {
 			v := ttft.Int64
 			ttftPtr = &v
@@ -2511,44 +3062,90 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 			v := apiM.Int64
 			apiPtr = &v
 		}
+		if prSchedVer.Valid {
+			v := prSchedVer.Int64
+			verPtr = &v
+		}
+		if prValAt.Valid {
+			v := prValAt.Int64
+			valAtPtr = &v
+		}
+		if prRestateAt.Valid {
+			v := prRestateAt.Int64
+			restateAtPtr = &v
+		}
 		var safeHdrs map[string]string
 		_ = json.Unmarshal([]byte(hdrsJSON), &safeHdrs)
-		events = append(events, map[string]any{
-			"request_id":               reqID,
-			"trace_id":                 traceID,
-			"requested_at_ms":          reqAt,
-			"collection_source":        src,
-			"provider_id":              prov,
-			"upstream_account_id":      acctID,
-			"subscription_id":          subID,
-			"requested_alias":          alias,
-			"executed_model":           model,
-			"is_substituted":           isSub != 0,
-			"reasoning_effort":         effort,
-			"service_tier":             tier,
-			"stream":                   streamInt != 0,
-			"harness_id":               hID,
-			"project_id":               projID,
-			"agent_id":                 agID,
-			"attribution_status":       attrSt,
-			"latency_ms":               latMs,
-			"ttft_ms":                  ttftPtr,
-			"failed":                   failedInt != 0,
-			"http_status":              httpSt,
-			"failure_category":         failCat,
-			"token_quality":            tokQ,
-			"input_uncached_tokens":    inU,
-			"cache_read_tokens":        cR,
-			"cache_write_tokens":       cW,
-			"output_non_reason_tokens": outNR,
-			"reasoning_tokens":         reas,
-			"total_tokens":             totTok,
-			"pricing_status":           prSt,
-			"api_equiv_micros":         apiPtr,
-			"safe_headers":             safeHdrs,
+		collected = append(collected, rowMeta{
+			id:    id,
+			reqAt: reqAt,
+			ev: map[string]any{
+				"id":                         id,
+				"request_id":                 reqID,
+				"trace_id":                   traceID,
+				"requested_at_ms":            reqAt,
+				"collection_source":          src,
+				"provider_id":                prov,
+				"upstream_account_id":        acctID,
+				"subscription_id":            subID,
+				"requested_alias":            alias,
+				"executed_model":             model,
+				"is_substituted":             isSub != 0,
+				"reasoning_effort":           effort,
+				"service_tier":               tier,
+				"stream":                     streamInt != 0,
+				"harness_id":                 hID,
+				"project_id":                 projID,
+				"agent_id":                   agID,
+				"attribution_status":         attrSt,
+				"latency_ms":                 latMs,
+				"ttft_ms":                    ttftPtr,
+				"failed":                     failedInt != 0,
+				"http_status":                httpSt,
+				"failure_category":           failCat,
+				"token_quality":              tokQ,
+				"input_uncached_tokens":      inU,
+				"cache_read_tokens":          cR,
+				"cache_write_tokens":         cW,
+				"output_non_reason_tokens":   outNR,
+				"reasoning_tokens":           reas,
+				"total_tokens":               totTok,
+				"pricing_schedule_id":        prSchedID,
+				"pricing_schedule_version":   verPtr,
+				"pricing_source":             prSource,
+				"pricing_match_reason":       prMatchReason,
+				"pricing_validated_at_ms":    valAtPtr,
+				"pricing_restated_at_ms":     restateAtPtr,
+				"pricing_restatement_reason": prRestateReason,
+				"pricing_status":             prSt,
+				"api_equiv_currency":         apiCur,
+				"api_equiv_micros":           apiPtr,
+				"safe_headers":               safeHdrs,
+			},
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"total": total, "events": events})
+
+	hasMore := len(collected) > limit
+	if hasMore {
+		collected = collected[:limit]
+	}
+	events := make([]map[string]any, 0, len(collected))
+	var nextCursor string
+	for _, rm := range collected {
+		events = append(events, rm.ev)
+	}
+	if hasMore && len(collected) > 0 {
+		last := collected[len(collected)-1]
+		nextCursor = fmt.Sprintf("%d:%d", last.reqAt, last.id)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total":           total,
+		"snapshot_max_id": snapshotMaxID,
+		"next_cursor":     nextCursor,
+		"has_more":        hasMore,
+		"events":          events,
+	})
 }
 
 // --- Upstream Accounts & Account-to-Subscription Links (H1.2) ---
@@ -3366,13 +3963,53 @@ func (s *Server) handleDeleteSubscription(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleListPricing(w http.ResponseWriter, r *http.Request) {
-	schedules := s.loadPricingSchedules(r.Context())
-	out := make([]PricingScheduleDTO, 0, len(schedules))
+	ctx := r.Context()
+	nowMs := s.nowMs()
+	staleAfter := s.staleAfterMs()
+	filter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("filter")))
+	includeSuperseded := r.URL.Query().Get("include_superseded") == "true"
+
+	schedules := s.loadPricingSchedules(ctx)
+	out := make([]PricingScheduleResponseDTO, 0, len(schedules))
 	for _, sc := range schedules {
-		out = append(out, PricingScheduleDTO{
+		freshness := computeScheduleFreshness(sc, nowMs, staleAfter)
+		if !includeSuperseded && freshness == "superseded" && filter != "superseded" {
+			continue
+		}
+		switch filter {
+		case "overrides":
+			if sc.PricingSource != "custom_override" {
+				continue
+			}
+		case "fallback":
+			if sc.PricingSource != "openrouter_estimate" && sc.PricingSource != "openrouter_catalog" {
+				continue
+			}
+		case "stale":
+			if freshness != "stale" && freshness != "legacy_baseline" {
+				continue
+			}
+		case "unsupported":
+			if sc.Status != "unsupported" && len(sc.UnsupportedDimensions) == 0 {
+				continue
+			}
+		case "legacy":
+			if !sc.IsLegacyBaseline && sc.PricingSource != "legacy_seed" {
+				continue
+			}
+		}
+		unsup := sc.UnsupportedDimensions
+		if unsup == nil {
+			unsup = []string{}
+		}
+		out = append(out, PricingScheduleResponseDTO{
 			ID:                      sc.ID,
 			ProviderID:              sc.ProviderID,
 			ModelID:                 sc.ModelID,
+			SourceProviderID:        sc.SourceProviderID,
+			SourceModelID:           sc.SourceModelID,
+			MatchReason:             sc.MatchReason,
+			Unit:                    sc.Unit,
 			ServiceTier:             sc.ServiceTier,
 			ContextTierMinTokens:    sc.ContextTierMinTokens,
 			Currency:                sc.Currency,
@@ -3385,10 +4022,24 @@ func (s *Server) handleListPricing(w http.ResponseWriter, r *http.Request) {
 			EffectiveFromMs:         sc.EffectiveFrom,
 			EffectiveToMs:           sc.EffectiveTo,
 			PricingSource:           sc.PricingSource,
+			Version:                 sc.Version,
+			ObservedAtMs:            sc.ObservedAt,
+			ValidatedAtMs:           sc.ValidatedAt,
+			IsLegacyBaseline:        sc.IsLegacyBaseline,
+			CacheWrite5mSupported:   sc.CacheWrite5mSupported,
+			CacheWrite1hSupported:   sc.CacheWrite1hSupported,
+			ReasoningRateMode:       sc.ReasoningRateMode,
+			UnsupportedDimensions:   unsup,
+			Status:                  sc.Status,
+			FreshnessStatus:         freshness,
 			Notes:                   sc.Notes,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"schedules": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"schedules":       out,
+		"unpriced_models": s.loadUnpricedObservedModels(ctx),
+		"sync_status":     s.pricingSyncer.GetStatus(ctx),
+	})
 }
 
 func (s *Server) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
@@ -3414,31 +4065,77 @@ func (s *Server) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
 	if dto.PricingSource == "" {
 		dto.PricingSource = "custom_override"
 	}
-	now := time.Now().UnixMilli()
+	now := s.nowMs()
+	// UX-02.1: Manual entries default effective_from to now (NEVER backdated to Jan 2025!)
 	if dto.EffectiveFromMs == 0 {
-		dto.EffectiveFromMs = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+		dto.EffectiveFromMs = now
+	}
+	matchReason := "manual_override"
+	if dto.PricingSource != "custom_override" {
+		matchReason = "exact_canonical"
+	}
+	cw5Sup := 1
+	if dto.CacheWrite5mSupported != nil && !*dto.CacheWrite5mSupported {
+		cw5Sup = 0
+	}
+	cw1Sup := 1
+	if dto.CacheWrite1hSupported != nil && !*dto.CacheWrite1hSupported {
+		cw1Sup = 0
+	}
+	reasMode := dto.ReasoningRateMode
+	if reasMode == "" {
+		if dto.ReasoningMicrosPer1M != nil {
+			reasMode = "separate"
+		} else {
+			reasMode = "included_in_output"
+		}
 	}
 	s.ensureProvider(r.Context(), s.store.SQL, dto.ProviderID, now)
 
 	_, err := s.store.SQL.ExecContext(r.Context(), s.store.Rebind(`
-		INSERT INTO pricing_schedules(id, provider_id, model_id, service_tier, context_tier_min_tokens, currency, input_micros_per_1m, output_micros_per_1m, cache_read_micros_per_1m, cache_write_5m_micros_per_1m, cache_write_1h_micros_per_1m, reasoning_micros_per_1m, effective_from, effective_to, pricing_source, notes)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO pricing_schedules(
+			id, provider_id, model_id, source_provider_id, source_model_id, match_reason, unit,
+			service_tier, context_tier_min_tokens, currency,
+			input_micros_per_1m, output_micros_per_1m, cache_read_micros_per_1m,
+			cache_write_5m_micros_per_1m, cache_write_1h_micros_per_1m, reasoning_micros_per_1m,
+			effective_from, effective_to, pricing_source, version, observed_at, validated_at,
+			is_legacy_baseline, cache_write_5m_supported, cache_write_1h_supported, reasoning_rate_mode,
+			unsupported_dimensions_json, status, notes
+		)
+		VALUES(?, ?, ?, ?, ?, ?, 'usd_per_1m_tokens', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, ?, ?, '[]', 'active', ?)
 		ON CONFLICT(id) DO UPDATE SET
-			provider_id=excluded.provider_id, model_id=excluded.model_id, service_tier=excluded.service_tier,
-			context_tier_min_tokens=excluded.context_tier_min_tokens, currency=excluded.currency,
+			provider_id=excluded.provider_id, model_id=excluded.model_id,
+			source_provider_id=excluded.source_provider_id, source_model_id=excluded.source_model_id,
+			match_reason=excluded.match_reason,
+			service_tier=excluded.service_tier, context_tier_min_tokens=excluded.context_tier_min_tokens,
+			currency=excluded.currency,
 			input_micros_per_1m=excluded.input_micros_per_1m, output_micros_per_1m=excluded.output_micros_per_1m,
-			cache_read_micros_per_1m=excluded.cache_read_micros_per_1m, cache_write_5m_micros_per_1m=excluded.cache_write_5m_micros_per_1m,
-			cache_write_1h_micros_per_1m=excluded.cache_write_1h_micros_per_1m, reasoning_micros_per_1m=excluded.reasoning_micros_per_1m,
-			effective_from=excluded.effective_from, effective_to=excluded.effective_to, pricing_source=excluded.pricing_source, notes=excluded.notes
-	`), dto.ID, dto.ProviderID, dto.ModelID, dto.ServiceTier, dto.ContextTierMinTokens, dto.Currency, dto.InputMicrosPer1M, dto.OutputMicrosPer1M, dto.CacheReadMicrosPer1M, dto.CacheWrite5mMicrosPer1M, dto.CacheWrite1hMicrosPer1M, dto.ReasoningMicrosPer1M, dto.EffectiveFromMs, dto.EffectiveToMs, dto.PricingSource, dto.Notes)
+			cache_read_micros_per_1m=excluded.cache_read_micros_per_1m,
+			cache_write_5m_micros_per_1m=excluded.cache_write_5m_micros_per_1m,
+			cache_write_1h_micros_per_1m=excluded.cache_write_1h_micros_per_1m,
+			reasoning_micros_per_1m=excluded.reasoning_micros_per_1m,
+			effective_from=excluded.effective_from, effective_to=excluded.effective_to,
+			pricing_source=excluded.pricing_source,
+			version=pricing_schedules.version + 1,
+			observed_at=excluded.observed_at, validated_at=excluded.validated_at,
+			is_legacy_baseline=0,
+			cache_write_5m_supported=excluded.cache_write_5m_supported,
+			cache_write_1h_supported=excluded.cache_write_1h_supported,
+			reasoning_rate_mode=excluded.reasoning_rate_mode,
+			status='active',
+			notes=excluded.notes
+	`), dto.ID, dto.ProviderID, dto.ModelID, dto.ProviderID, dto.ModelID, matchReason,
+		dto.ServiceTier, dto.ContextTierMinTokens, dto.Currency,
+		dto.InputMicrosPer1M, dto.OutputMicrosPer1M, dto.CacheReadMicrosPer1M,
+		dto.CacheWrite5mMicrosPer1M, dto.CacheWrite1hMicrosPer1M, dto.ReasoningMicrosPer1M,
+		dto.EffectiveFromMs, dto.EffectiveToMs, dto.PricingSource, now, now,
+		cw5Sup, cw1Sup, reasMode, dto.Notes)
 	if err != nil {
 		internalError(w, "upsert pricing", err)
 		return
 	}
-	if _, rErr := s.repriceEvents(r.Context(), dto.ProviderID, dto.ModelID); rErr != nil {
-		internalError(w, "reprice events after pricing upsert", rErr)
-		return
-	}
+	// UX-02.1: Never unconditionally reprice historical events on upsert.
+	// Operators preview & confirm historical repricing explicitly via /api/v1/pricing/reprice/preview + /api/v1/pricing/reprice.
 	writeJSON(w, http.StatusOK, dto)
 }
 
@@ -3453,12 +4150,16 @@ func (s *Server) handleDeletePricing(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReprice(w http.ResponseWriter, r *http.Request) {
-	n, err := s.repriceEvents(r.Context(), "", "")
+	var req RepriceRequestDTO
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req)
+	}
+	job, err := s.executeResumableReprice(r.Context(), req)
 	if err != nil {
 		internalError(w, "reprice events", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"repriced": n})
+	writeJSON(w, http.StatusOK, map[string]any{"repriced": job.UpdatedEvents, "job": job})
 }
 
 func (s *Server) repriceEvents(ctx context.Context, providerFilter, modelFilter string) (int64, error) {
@@ -3889,24 +4590,29 @@ func (s *Server) loadBillingPeriodsBySubscription(ctx context.Context) map[strin
 	return out
 }
 
+const quotaStaleAfterMs = int64(30 * 60 * 1000) // 30 minutes without refresh -> stale
+
 func (s *Server) loadLatestQuotasBySubscription(ctx context.Context) map[string][]QuotaSnapshotDTO {
+	nowMs := s.nowMs()
+	// UX-02.1 P1: Select the latest snapshot per (upstream_account_id, window_kind, unit_label, model_scope)
+	// ordered deterministically by (observed_at DESC, id DESC) so out-of-order replay with an older
+	// observed_at and higher id NEVER overwrites a fresher observation!
 	rows, err := s.store.SQL.QueryContext(ctx, `
 		SELECT q.id, q.upstream_account_id, COALESCE(q.subscription_id,''), q.observed_at, q.window_kind,
 		       q.model_scope, q.provenance, q.utilization_pct, q.remaining_units, q.limit_units,
 		       COALESCE(q.unit_label,''), q.resets_at, q.rate_limited
 		FROM quota_snapshots q
-		INNER JOIN (
-			SELECT upstream_account_id, window_kind, MAX(id) AS max_id
-			FROM quota_snapshots
-			GROUP BY upstream_account_id, window_kind
-		) latest ON q.id = latest.max_id
-		ORDER BY q.observed_at DESC
+		ORDER BY q.observed_at DESC, q.id DESC
 	`)
 	out := map[string][]QuotaSnapshotDTO{}
 	if err != nil {
 		return out
 	}
 	defer rows.Close()
+	type quotaKey struct {
+		acct, window, unit, scope string
+	}
+	seen := map[quotaKey]bool{}
 	for rows.Next() {
 		var dto QuotaSnapshotDTO
 		var util sql.NullFloat64
@@ -3914,6 +4620,16 @@ func (s *Server) loadLatestQuotasBySubscription(ctx context.Context) map[string]
 		var rl int
 		if err := rows.Scan(&dto.ID, &dto.UpstreamAccountID, &dto.SubscriptionID, &dto.ObservedAtMs,
 			&dto.WindowKind, &dto.ModelScope, &dto.Provenance, &util, &rem, &lim, &dto.UnitLabel, &rst, &rl); err == nil {
+			k := quotaKey{
+				acct:   dto.UpstreamAccountID,
+				window: dto.WindowKind,
+				unit:   dto.UnitLabel,
+				scope:  dto.ModelScope,
+			}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
 			if util.Valid {
 				v := util.Float64
 				dto.UtilizationPct = &v
@@ -3931,6 +4647,12 @@ func (s *Server) loadLatestQuotasBySubscription(ctx context.Context) map[string]
 				dto.ResetsAtMs = &v
 			}
 			dto.RateLimited = rl != 0
+			dto.AgeMs = nowMs - dto.ObservedAtMs
+			if dto.AgeMs < 0 {
+				dto.AgeMs = 0
+			}
+			dto.IsExpired = dto.ResetsAtMs != nil && *dto.ResetsAtMs <= nowMs
+			dto.IsStale = !dto.IsExpired && dto.AgeMs > quotaStaleAfterMs
 			key := dto.SubscriptionID
 			if key == "" {
 				key = "_unassigned"
@@ -3943,11 +4665,17 @@ func (s *Server) loadLatestQuotasBySubscription(ctx context.Context) map[string]
 
 func (s *Server) loadPricingSchedules(ctx context.Context) []engine.PricingSchedule {
 	rows, err := s.store.SQL.QueryContext(ctx, `
-		SELECT id, provider_id, model_id, service_tier, context_tier_min_tokens, currency,
+		SELECT id, provider_id, model_id, COALESCE(source_provider_id,''), COALESCE(source_model_id,''),
+		       COALESCE(match_reason,'exact_canonical'), COALESCE(unit,'usd_per_1m_tokens'),
+		       service_tier, context_tier_min_tokens, currency,
 		       input_micros_per_1m, output_micros_per_1m, cache_read_micros_per_1m,
 		       cache_write_5m_micros_per_1m, cache_write_1h_micros_per_1m, reasoning_micros_per_1m,
-		       effective_from, effective_to, pricing_source, notes
-		FROM pricing_schedules ORDER BY effective_from DESC
+		       effective_from, effective_to, pricing_source, COALESCE(version,1),
+		       observed_at, validated_at, COALESCE(is_legacy_baseline,0),
+		       COALESCE(cache_write_5m_supported,1), COALESCE(cache_write_1h_supported,1),
+		       COALESCE(reasoning_rate_mode,'included_in_output'), COALESCE(unsupported_dimensions_json,'[]'),
+		       COALESCE(status,'active'), notes
+		FROM pricing_schedules ORDER BY effective_from DESC, version DESC, id DESC
 	`)
 	if err != nil {
 		return nil
@@ -3956,11 +4684,19 @@ func (s *Server) loadPricingSchedules(ctx context.Context) []engine.PricingSched
 	var out []engine.PricingSchedule
 	for rows.Next() {
 		var sc engine.PricingSchedule
-		var reas, effTo sql.NullInt64
-		if err := rows.Scan(&sc.ID, &sc.ProviderID, &sc.ModelID, &sc.ServiceTier, &sc.ContextTierMinTokens, &sc.Currency,
+		var reas, effTo, obsAt, valAt sql.NullInt64
+		var isLeg, cw5Sup, cw1Sup int
+		var unsupJSON string
+		if err := rows.Scan(
+			&sc.ID, &sc.ProviderID, &sc.ModelID, &sc.SourceProviderID, &sc.SourceModelID,
+			&sc.MatchReason, &sc.Unit,
+			&sc.ServiceTier, &sc.ContextTierMinTokens, &sc.Currency,
 			&sc.InputMicrosPer1M, &sc.OutputMicrosPer1M, &sc.CacheReadMicrosPer1M,
 			&sc.CacheWrite5mMicrosPer1M, &sc.CacheWrite1hMicrosPer1M, &reas,
-			&sc.EffectiveFrom, &effTo, &sc.PricingSource, &sc.Notes); err == nil {
+			&sc.EffectiveFrom, &effTo, &sc.PricingSource, &sc.Version,
+			&obsAt, &valAt, &isLeg,
+			&cw5Sup, &cw1Sup, &sc.ReasoningRateMode, &unsupJSON, &sc.Status, &sc.Notes,
+		); err == nil {
 			if reas.Valid {
 				v := reas.Int64
 				sc.ReasoningMicrosPer1M = &v
@@ -3969,6 +4705,18 @@ func (s *Server) loadPricingSchedules(ctx context.Context) []engine.PricingSched
 				v := effTo.Int64
 				sc.EffectiveTo = &v
 			}
+			if obsAt.Valid {
+				v := obsAt.Int64
+				sc.ObservedAt = &v
+			}
+			if valAt.Valid {
+				v := valAt.Int64
+				sc.ValidatedAt = &v
+			}
+			sc.IsLegacyBaseline = isLeg != 0
+			sc.CacheWrite5mSupported = cw5Sup != 0
+			sc.CacheWrite1hSupported = cw1Sup != 0
+			_ = json.Unmarshal([]byte(unsupJSON), &sc.UnsupportedDimensions)
 			out = append(out, sc)
 		}
 	}

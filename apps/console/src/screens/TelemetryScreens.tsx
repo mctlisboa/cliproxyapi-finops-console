@@ -206,6 +206,8 @@ export const SubscriptionsScreen: React.FC = () => {
           providerId: s.provider_id,
           planName: s.plan_name,
           currency: s.currency ?? 'USD',
+          apiEquivCurrency: s.api_equiv_currency ?? s.currency ?? 'USD',
+          currencyMismatch: Boolean(s.currency_mismatch),
           billingMode: s.billing_mode,
           actualMicros: s.prorated_fee_micros,
           apiEquivMicros: s.api_equiv_micros,
@@ -229,11 +231,13 @@ export const SubscriptionsScreen: React.FC = () => {
       providerId: s.subscription.providerId,
       planName: s.subscription.planName,
       currency: s.subscription.currency ?? 'USD',
+      apiEquivCurrency: 'USD',
+      currencyMismatch: (s.subscription.currency ?? 'USD') !== 'USD' && s.apiEquivMicros > 0,
       billingMode: s.subscription.billingMode,
       actualMicros: s.actualExpenditureMicros,
       apiEquivMicros: s.apiEquivMicros,
-      savingsMicros: s.savingsMicros,
-      breakEvenRatio: s.breakEvenRatio ?? 0,
+      savingsMicros: s.savingsMicros as number | null,
+      breakEvenRatio: s.actualExpenditureMicros > 0 ? (s.breakEvenRatio ?? 0) : null,
       requests: s.requests,
       totalTokens: s.totalTokens,
       underutilized: s.underutilized,
@@ -351,10 +355,24 @@ export const SubscriptionsScreen: React.FC = () => {
               <Flex justifyContent="space-between" alignItems="center" gap="spacing-1">
                 <Text variant="subheader-2" ellipsis>{sub.name}</Text>
                 <Label
-                  theme={sub.underutilized ? 'warning' : sub.breakEvenRatio >= 1.5 ? 'success' : 'info'}
+                  theme={
+                    sub.currencyMismatch
+                      ? 'normal'
+                      : sub.underutilized
+                      ? 'warning'
+                      : (sub.breakEvenRatio ?? 0) >= 1.5
+                      ? 'success'
+                      : 'info'
+                  }
                   size="xs"
                 >
-                  {sub.billingMode === 'payg_metered' ? 'PAYG' : `${sub.breakEvenRatio.toFixed(2)}x ROI`}
+                  {sub.billingMode === 'payg_metered'
+                    ? 'PAYG'
+                    : sub.currencyMismatch
+                    ? 'FX Mismatch'
+                    : sub.breakEvenRatio == null
+                    ? 'Undefined ($0)'
+                    : `${sub.breakEvenRatio.toFixed(2)}x ROI`}
                 </Label>
               </Flex>
               <Text variant="caption-2" color="secondary">{sub.planName} · {sub.providerId}</Text>
@@ -365,13 +383,17 @@ export const SubscriptionsScreen: React.FC = () => {
                 </div>
                 <div className="cpa-kv-item">
                   <Text variant="caption-2" color="secondary">API-Equiv</Text>
-                  <Text variant="body-2" className="cpa-mono">{formatMicrosCurrency(sub.apiEquivMicros, sub.currency)}</Text>
+                  <Text variant="body-2" className="cpa-mono">{formatMicrosCurrency(sub.apiEquivMicros, sub.apiEquivCurrency === 'MIXED' ? 'USD' : sub.apiEquivCurrency)}</Text>
                 </div>
                 <div className="cpa-kv-item">
                   <Text variant="caption-2" color="secondary">Net Savings</Text>
-                  <Text variant="body-2" className="cpa-mono" color={sub.savingsMicros >= 0 ? 'positive' : 'danger'}>
-                    {sub.savingsMicros >= 0 ? '+' : ''}{formatMicrosCurrency(sub.savingsMicros, sub.currency)}
-                  </Text>
+                  {sub.currencyMismatch || sub.savingsMicros == null ? (
+                    <Text variant="body-2" color="secondary">FX separated</Text>
+                  ) : (
+                    <Text variant="body-2" className="cpa-mono" color={sub.savingsMicros >= 0 ? 'positive' : 'danger'}>
+                      {sub.savingsMicros >= 0 ? '+' : ''}{formatMicrosCurrency(sub.savingsMicros, sub.currency)}
+                    </Text>
+                  )}
                 </div>
                 <div className="cpa-kv-item">
                   <Text variant="caption-2" color="secondary">Quota</Text>
@@ -398,24 +420,32 @@ export const SubscriptionsScreen: React.FC = () => {
               { id: 'reqs', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
               { id: 'toks', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.totalTokens)}</span> },
               { id: 'actual', name: 'Actual Spend', cell: (r) => <span className="cpa-mono">{formatMicrosCurrency(r.actualMicros, r.currency)}</span> },
-              { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosCurrency(r.apiEquivMicros, r.currency)}</span> },
+              { id: 'equiv', name: 'API-Equiv', cell: (r) => <span className="cpa-mono">{formatMicrosCurrency(r.apiEquivMicros, r.apiEquivCurrency === 'MIXED' ? 'USD' : r.apiEquivCurrency)}</span> },
               {
                 id: 'savings',
                 name: 'Net Savings',
-                cell: (r) => (
-                  <Text variant="body-1" className="cpa-mono" color={r.savingsMicros >= 0 ? 'positive' : 'danger'}>
-                    {r.savingsMicros >= 0 ? '+' : ''}{formatMicrosCurrency(r.savingsMicros, r.currency)}
-                  </Text>
-                ),
+                cell: (r) =>
+                  r.currencyMismatch || r.savingsMicros == null ? (
+                    <Label theme="normal" size="xs">FX mismatch</Label>
+                  ) : (
+                    <Text variant="body-1" className="cpa-mono" color={r.savingsMicros >= 0 ? 'positive' : 'danger'}>
+                      {r.savingsMicros >= 0 ? '+' : ''}{formatMicrosCurrency(r.savingsMicros, r.currency)}
+                    </Text>
+                  ),
               },
               {
                 id: 'status',
                 name: 'Efficiency',
-                cell: (r) => (
-                  <Label theme={r.underutilized ? 'warning' : 'success'} size="xs">
-                    {r.underutilized ? 'Underutilized' : `${r.breakEvenRatio.toFixed(2)}x`}
-                  </Label>
-                ),
+                cell: (r) =>
+                  r.currencyMismatch ? (
+                    <Label theme="normal" size="xs">N/A (FX)</Label>
+                  ) : r.breakEvenRatio == null ? (
+                    <Label theme="normal" size="xs">Undefined ($0)</Label>
+                  ) : (
+                    <Label theme={r.underutilized ? 'warning' : 'success'} size="xs">
+                      {r.underutilized ? 'Underutilized' : `${r.breakEvenRatio.toFixed(2)}x`}
+                    </Label>
+                  ),
               },
             ]}
           />
@@ -469,6 +499,8 @@ export const SubscriptionsScreen: React.FC = () => {
 export const SubscriptionDetailScreen: React.FC = () => {
   const {
     dataMode,
+    connection,
+    connectionVersion,
     selectedSubscriptionId,
     liveSummary,
     liveSubscriptions,
@@ -494,6 +526,16 @@ export const SubscriptionDetailScreen: React.FC = () => {
       ? liveSubscriptions.find((s) => s.id === selectedSubscriptionId) ?? null
       : null;
 
+  // UX-02.1 P1: Pin open billing dialogs to the validated (server, subscription, currency) captured on open!
+  type PinnedBillingTarget = {
+    serverVersion: number;
+    serverLabel: string;
+    subscriptionId: string;
+    subscriptionName: string;
+    currency: string;
+    defaultFeeMicros: number;
+  };
+  const [pinnedTarget, setPinnedTarget] = useState<PinnedBillingTarget | null>(null);
   const [billingPeriods, setBillingPeriods] = useState<BillingPeriodDTO[]>([]);
   const [chargeDialogOpen, setChargeDialogOpen] = useState(false);
   const [chargeMonth, setChargeMonth] = useState(() => {
@@ -512,6 +554,20 @@ export const SubscriptionDetailScreen: React.FC = () => {
     return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
   });
   const [confirmInvoiceTotalUsd, setConfirmInvoiceTotalUsd] = useState('200.00');
+
+  const pinnedServerStale = Boolean(pinnedTarget && pinnedTarget.serverVersion !== connectionVersion);
+
+  const capturePinnedTarget = (): PinnedBillingTarget | null => {
+    if (!liveSub) return null;
+    return {
+      serverVersion: connectionVersion,
+      serverLabel: connection.serverName || connection.analyticsBaseUrl || connection.proxyBaseUrl || 'Active Server',
+      subscriptionId: liveSub.id,
+      subscriptionName: liveSub.name,
+      currency: liveSub.currency ?? 'USD',
+      defaultFeeMicros: liveSub.subscription_actual_spend_micros ?? liveSub.prorated_fee_micros,
+    };
+  };
 
   useEffect(() => {
     if (dataMode !== 'live' || !liveSub) {
@@ -533,7 +589,11 @@ export const SubscriptionDetailScreen: React.FC = () => {
   }, [dataMode, liveSub, analyticsClient]);
 
   const handleRecordConfirmedCharge = async () => {
-    if (!liveSub) return;
+    if (!pinnedTarget) return;
+    if (pinnedTarget.serverVersion !== connectionVersion) {
+      setChargeError('Server connection changed while this dialog was open. Close and reopen the dialog on the new server.');
+      return;
+    }
     setChargeError(null);
     const amt = Number(chargeAmountUsd);
     const m = /^(\d{4})-(\d{2})$/.exec(chargeMonth.trim());
@@ -550,13 +610,12 @@ export const SubscriptionDetailScreen: React.FC = () => {
     const pStart = Date.UTC(yr, mo, 1);
     const pEnd = Date.UTC(yr, mo + 1, 1);
     try {
-      // P0.3 fix: Idempotent create-or-get NEVER overwrites existing base_fee_micros or confirmed_total_micros!
-      const bp = await analyticsClient.createBillingPeriod(liveSub.id, {
+      const bp = await analyticsClient.createBillingPeriod(pinnedTarget.subscriptionId, {
         period_start_ms: pStart,
         period_end_ms: pEnd,
         status: 'open',
-        currency: liveSub.currency ?? 'USD',
-        base_fee_micros: liveSub.prorated_fee_micros,
+        currency: pinnedTarget.currency,
+        base_fee_micros: pinnedTarget.defaultFeeMicros,
         overage_micros: 0,
         confirmed_total_micros: null,
       });
@@ -564,19 +623,19 @@ export const SubscriptionDetailScreen: React.FC = () => {
         id: chargeIdempotencyKey,
         charge_type: chargeType,
         provenance: 'confirmed',
-        currency: liveSub.currency ?? 'USD',
+        currency: pinnedTarget.currency,
         amount_micros: Math.round(amt * 1_000_000),
         charged_at_ms: pStart,
         notes: chargeNotes.trim() || `Confirmed ${chargeType} for ${chargeMonth}`,
       });
-      const updated = await analyticsClient.listBillingPeriods(liveSub.id);
+      const updated = await analyticsClient.listBillingPeriods(pinnedTarget.subscriptionId);
       setBillingPeriods(updated.billing_periods ?? []);
       await refreshLive();
       setChargeNotice(
-        `Appended confirmed ${chargeType} (${formatMicrosCurrency(Math.round(amt * 1_000_000), liveSub.currency ?? 'USD')}) to ${chargeMonth} without overwriting prior charges.`
+        `Appended confirmed ${chargeType} (${formatMicrosCurrency(Math.round(amt * 1_000_000), pinnedTarget.currency)}) to ${pinnedTarget.subscriptionName} (${chargeMonth}).`
       );
       setChargeDialogOpen(false);
-      // Mint fresh idempotency key ONLY after confirmed success so retries reuse the same key!
+      setPinnedTarget(null);
       setChargeIdempotencyKey(`chg-ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
     } catch (err) {
       setChargeError(err instanceof Error ? err.message : 'Failed to record confirmed charge');
@@ -584,7 +643,11 @@ export const SubscriptionDetailScreen: React.FC = () => {
   };
 
   const handleConfirmInvoiceTotal = async () => {
-    if (!liveSub) return;
+    if (!pinnedTarget) return;
+    if (pinnedTarget.serverVersion !== connectionVersion) {
+      setChargeError('Server connection changed while this dialog was open. Close and reopen the dialog on the new server.');
+      return;
+    }
     setChargeError(null);
     const amt = Number(confirmInvoiceTotalUsd);
     const m = /^(\d{4})-(\d{2})$/.exec(confirmInvoiceMonth.trim());
@@ -597,23 +660,24 @@ export const SubscriptionDetailScreen: React.FC = () => {
     const pStart = Date.UTC(yr, mo, 1);
     const pEnd = Date.UTC(yr, mo + 1, 1);
     try {
-      const bp = await analyticsClient.createBillingPeriod(liveSub.id, {
+      const bp = await analyticsClient.createBillingPeriod(pinnedTarget.subscriptionId, {
         period_start_ms: pStart,
         period_end_ms: pEnd,
         status: 'open',
-        currency: liveSub.currency ?? 'USD',
+        currency: pinnedTarget.currency,
         base_fee_micros: Math.round(amt * 1_000_000),
         overage_micros: 0,
         confirmed_total_micros: null,
       });
       await analyticsClient.confirmBillingPeriod(bp.id, Math.round(amt * 1_000_000), 'reconciled');
-      const updated = await analyticsClient.listBillingPeriods(liveSub.id);
+      const updated = await analyticsClient.listBillingPeriods(pinnedTarget.subscriptionId);
       setBillingPeriods(updated.billing_periods ?? []);
       await refreshLive();
       setChargeNotice(
-        `Reconciled invoice total for ${confirmInvoiceMonth} at ${formatMicrosCurrency(Math.round(amt * 1_000_000), liveSub.currency ?? 'USD')}.`
+        `Reconciled invoice total for ${pinnedTarget.subscriptionName} (${confirmInvoiceMonth}) at ${formatMicrosCurrency(Math.round(amt * 1_000_000), pinnedTarget.currency)}.`
       );
       setConfirmInvoiceOpen(false);
+      setPinnedTarget(null);
     } catch (err) {
       setChargeError(err instanceof Error ? err.message : 'Failed to confirm invoice total');
     }
@@ -677,13 +741,22 @@ export const SubscriptionDetailScreen: React.FC = () => {
             </Label>
           </Flex>
           <Flex gap="spacing-2">
-            <Button view="outlined" size="m" onClick={() => setConfirmInvoiceOpen(true)}>
+            <Button
+              view="outlined"
+              size="m"
+              onClick={() => {
+                setPinnedTarget(capturePinnedTarget());
+                setChargeError(null);
+                setConfirmInvoiceOpen(true);
+              }}
+            >
               Confirm Invoice Total
             </Button>
             <Button
               view="action"
               size="m"
               onClick={() => {
+                setPinnedTarget(capturePinnedTarget());
                 setChargeIdempotencyKey(`chg-ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
                 setChargeError(null);
                 setChargeDialogOpen(true);
@@ -706,18 +779,30 @@ export const SubscriptionDetailScreen: React.FC = () => {
             </Text>
           </div>
           <div className="cpa-metric-cell">
-            <Text variant="caption-2" color="secondary">API-EQUIVALENT VALUE</Text>
-            <Text variant="header-2" className="cpa-num">{formatMicrosCurrency(liveSub.api_equiv_micros, liveSub.currency)}</Text>
-          </div>
-          <div className="cpa-metric-cell">
-            <Text variant="caption-2" color="secondary">NET SAVINGS</Text>
-            <Text variant="header-2" className="cpa-num" color={liveSub.net_savings_micros >= 0 ? 'positive' : 'danger'}>
-              {liveSub.net_savings_micros >= 0 ? '+' : ''}{formatMicrosCurrency(liveSub.net_savings_micros, liveSub.currency)}
+            <Text variant="caption-2" color="secondary">API-EQUIVALENT VALUE ({liveSub.api_equiv_currency ?? liveSub.currency ?? 'USD'})</Text>
+            <Text variant="header-2" className="cpa-num">
+              {formatMicrosCurrency(liveSub.api_equiv_micros, liveSub.api_equiv_currency === 'MIXED' ? 'USD' : (liveSub.api_equiv_currency ?? liveSub.currency))}
             </Text>
           </div>
           <div className="cpa-metric-cell">
+            <Text variant="caption-2" color="secondary">NET SAVINGS</Text>
+            {liveSub.currency_mismatch || liveSub.net_savings_micros == null ? (
+              <Text variant="header-2" className="cpa-num" color="secondary">FX separated</Text>
+            ) : (
+              <Text variant="header-2" className="cpa-num" color={liveSub.net_savings_micros >= 0 ? 'positive' : 'danger'}>
+                {liveSub.net_savings_micros >= 0 ? '+' : ''}{formatMicrosCurrency(liveSub.net_savings_micros, liveSub.currency)}
+              </Text>
+            )}
+          </div>
+          <div className="cpa-metric-cell">
             <Text variant="caption-2" color="secondary">BREAK-EVEN</Text>
-            <Text variant="header-2" className="cpa-num">{liveSub.break_even_ratio.toFixed(2)}x</Text>
+            <Text variant="header-2" className="cpa-num">
+              {liveSub.currency_mismatch
+                ? 'N/A (FX)'
+                : liveSub.break_even_ratio == null
+                ? 'Undefined ($0)'
+                : `${liveSub.break_even_ratio.toFixed(2)}x`}
+            </Text>
             <Text variant="caption-2" color="secondary">Alloc: {liveSub.allocation_method_used ?? 'api_equivalent'}</Text>
           </div>
         </div>
@@ -800,27 +885,68 @@ export const SubscriptionDetailScreen: React.FC = () => {
           />
         </div>
 
-        <Dialog open={confirmInvoiceOpen} onOpenChange={(open) => !open && setConfirmInvoiceOpen(false)}>
-          <Dialog.Header caption={`Confirm Invoice Total — ${liveSub.name}`} />
+        <Dialog
+          open={confirmInvoiceOpen}
+          onOpenChange={(open) => {
+            if (!open) {
+              setConfirmInvoiceOpen(false);
+              setPinnedTarget(null);
+            }
+          }}
+        >
+          <Dialog.Header caption={`Confirm Invoice Total — ${pinnedTarget?.subscriptionName ?? liveSub.name}`} />
           <Dialog.Body>
             <Flex direction="column" gap="spacing-3" style={{ minWidth: 340 }}>
+              {pinnedTarget && (
+                <Text variant="caption-2" color="secondary">
+                  Pinned target: {pinnedTarget.subscriptionName} · {pinnedTarget.currency} · {pinnedTarget.serverLabel}
+                </Text>
+              )}
+              {pinnedServerStale && (
+                <Alert theme="danger" title="Connection changed" message="Close and reopen this dialog on the new server before confirming an invoice." />
+              )}
               {chargeError && <Alert theme="danger" title={chargeError} />}
               <TextInput label="Billing Month (UTC YYYY-MM)" value={confirmInvoiceMonth} onUpdate={setConfirmInvoiceMonth} />
-              <TextInput label={`Confirmed Invoice Total (${liveSub.currency ?? 'USD'})`} type="number" value={confirmInvoiceTotalUsd} onUpdate={setConfirmInvoiceTotalUsd} />
+              <TextInput
+                label={`Confirmed Invoice Total (${pinnedTarget?.currency ?? liveSub.currency ?? 'USD'})`}
+                type="number"
+                value={confirmInvoiceTotalUsd}
+                onUpdate={setConfirmInvoiceTotalUsd}
+              />
             </Flex>
           </Dialog.Body>
           <Dialog.Footer
-            onClickButtonCancel={() => setConfirmInvoiceOpen(false)}
+            onClickButtonCancel={() => {
+              setConfirmInvoiceOpen(false);
+              setPinnedTarget(null);
+            }}
             onClickButtonApply={() => void handleConfirmInvoiceTotal()}
             textButtonCancel="Cancel"
             textButtonApply="Confirm & Reconcile"
+            propsButtonApply={{ disabled: pinnedServerStale || !pinnedTarget }}
           />
         </Dialog>
 
-        <Dialog open={chargeDialogOpen} onOpenChange={(open) => !open && setChargeDialogOpen(false)}>
-          <Dialog.Header caption={`Record Confirmed Billing Charge — ${liveSub.name}`} />
+        <Dialog
+          open={chargeDialogOpen}
+          onOpenChange={(open) => {
+            if (!open) {
+              setChargeDialogOpen(false);
+              setPinnedTarget(null);
+            }
+          }}
+        >
+          <Dialog.Header caption={`Record Confirmed Billing Charge — ${pinnedTarget?.subscriptionName ?? liveSub.name}`} />
           <Dialog.Body>
             <Flex direction="column" gap="spacing-3" style={{ minWidth: 340 }}>
+              {pinnedTarget && (
+                <Text variant="caption-2" color="secondary">
+                  Pinned target: {pinnedTarget.subscriptionName} · {pinnedTarget.currency} · {pinnedTarget.serverLabel}
+                </Text>
+              )}
+              {pinnedServerStale && (
+                <Alert theme="danger" title="Connection changed" message="Close and reopen this dialog on the new server before recording a charge." />
+              )}
               {chargeError && <Alert theme="danger" title={chargeError} />}
               <TextInput label="Billing Month (UTC YYYY-MM)" value={chargeMonth} onUpdate={setChargeMonth} />
               <Select
@@ -833,15 +959,29 @@ export const SubscriptionDetailScreen: React.FC = () => {
                   { value: 'credit', content: 'Billing Credit (negative amount)' },
                 ]}
               />
-              <TextInput label={`Confirmed Amount (${liveSub.currency ?? 'USD'})`} type="number" value={chargeAmountUsd} onUpdate={setChargeAmountUsd} />
-              <TextInput label="Invoice Notes" placeholder={`e.g. Invoice ref (${liveSub.currency ?? 'USD'})`} value={chargeNotes} onUpdate={setChargeNotes} />
+              <TextInput
+                label={`Confirmed Amount (${pinnedTarget?.currency ?? liveSub.currency ?? 'USD'})`}
+                type="number"
+                value={chargeAmountUsd}
+                onUpdate={setChargeAmountUsd}
+              />
+              <TextInput
+                label="Invoice Notes"
+                placeholder={`e.g. Invoice ref (${pinnedTarget?.currency ?? liveSub.currency ?? 'USD'})`}
+                value={chargeNotes}
+                onUpdate={setChargeNotes}
+              />
             </Flex>
           </Dialog.Body>
           <Dialog.Footer
-            onClickButtonCancel={() => setChargeDialogOpen(false)}
+            onClickButtonCancel={() => {
+              setChargeDialogOpen(false);
+              setPinnedTarget(null);
+            }}
             onClickButtonApply={() => void handleRecordConfirmedCharge()}
             textButtonCancel="Cancel"
             textButtonApply="Record Confirmed Charge"
+            propsButtonApply={{ disabled: pinnedServerStale || !pinnedTarget }}
           />
         </Dialog>
       </Flex>

@@ -12,6 +12,7 @@
     "test:e2e:browser": "node tests/e2e/workflows.browser.mjs",
     "test:e2e:signin": "node tests/e2e/signin.ux01.browser.mjs",
     "test:e2e:dashboard": "node tests/e2e/ux02.dashboard.browser.mjs",
+    "test:e2e:ux02-1": "node tests/e2e/ux02_1.pricing_and_polish.browser.mjs",
     "build:console": "pnpm --filter @cliproxy-finops/console build",
     "build:singlefile": "pnpm --filter @cliproxy-finops/console build:singlefile && cp apps/console/dist-singlefile/index.html apps/console/dist-singlefile/management.html && sha256sum apps/console/dist-singlefile/management.html > apps/console/dist-singlefile/management.html.sha256"
   }

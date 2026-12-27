@@ -4,9 +4,15 @@ import type {
   BillingPeriodDTO,
   ClientIdentityDTO,
   PricingScheduleDTO,
+  PricingSyncRunDTO,
+  PricingSyncStatusResponse,
   QuotaSnapshotDTO,
+  RepriceJobDTO,
+  RepricePreviewResponse,
+  RepriceRequestDTO,
   SubscriptionChargeDTO,
   SubscriptionDTO,
+  UnpricedObservedModelDTO,
   UpstreamAccountDTO,
 } from '@cliproxy-finops/analytics-contracts';
 
@@ -27,7 +33,12 @@ export class AnalyticsClient {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
-  private async req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async req<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal
+  ): Promise<T> {
     const headers: Record<string, string> = {};
     if (this.apiToken) headers.Authorization = `Bearer ${this.apiToken}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -35,6 +46,7 @@ export class AnalyticsClient {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     });
     if (!res.ok) {
       const msg = await res.text().catch(() => `HTTP ${res.status}`);
@@ -185,12 +197,53 @@ export class AnalyticsClient {
     return this.req('POST', '/api/v1/quotas', snapshot);
   }
 
-  public listPricing(): Promise<{ schedules: PricingScheduleDTO[] }> {
-    return this.req('GET', '/api/v1/pricing');
+  public listPricing(options?: {
+    filter?: string;
+    includeSuperseded?: boolean;
+  }): Promise<{
+    schedules: PricingScheduleDTO[];
+    unpriced_models?: UnpricedObservedModelDTO[];
+    sync_status?: PricingSyncStatusResponse;
+  }> {
+    const qs = new URLSearchParams();
+    if (options?.filter && options.filter !== 'all') qs.set('filter', options.filter);
+    if (options?.includeSuperseded) qs.set('include_superseded', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.req('GET', `/api/v1/pricing${suffix}`);
   }
 
   public upsertPricing(schedule: PricingScheduleDTO): Promise<PricingScheduleDTO> {
     return this.req('PUT', `/api/v1/pricing/${encodeURIComponent(schedule.id)}`, schedule);
+  }
+
+  public deletePricing(id: string): Promise<{ deleted: string }> {
+    return this.req('DELETE', `/api/v1/pricing/${encodeURIComponent(id)}`);
+  }
+
+  public getPricingSyncStatus(): Promise<PricingSyncStatusResponse> {
+    return this.req('GET', '/api/v1/pricing/sync/status');
+  }
+
+  public triggerPricingSync(): Promise<PricingSyncRunDTO> {
+    return this.req('POST', '/api/v1/pricing/sync');
+  }
+
+  public listPricingSyncRuns(limit = 20): Promise<{ runs: PricingSyncRunDTO[] }> {
+    return this.req('GET', `/api/v1/pricing/sync/runs?limit=${encodeURIComponent(String(limit))}`);
+  }
+
+  public previewReprice(payload: RepriceRequestDTO = {}): Promise<RepricePreviewResponse> {
+    return this.req('POST', '/api/v1/pricing/reprice/preview', payload);
+  }
+
+  public executeReprice(
+    payload: RepriceRequestDTO = {}
+  ): Promise<{ repriced: number; job: RepriceJobDTO }> {
+    return this.req('POST', '/api/v1/pricing/reprice', payload);
+  }
+
+  public listRepriceJobs(): Promise<{ jobs: RepriceJobDTO[] }> {
+    return this.req('GET', '/api/v1/pricing/reprice/jobs');
   }
 
   public listClientIdentities(): Promise<{ identities: ClientIdentityDTO[] }> {
@@ -213,24 +266,42 @@ export class AnalyticsClient {
     return this.req('POST', '/api/v1/backup');
   }
 
-  public listRequests(params: {
-    startMs: number;
-    endMs: number;
-    limit?: number;
-    offset?: number;
-    query?: string;
-    status?: string;
-    providerId?: string;
-    subscriptionId?: string;
-    harnessId?: string;
-    projectId?: string;
-  }): Promise<{ total: number; events: Array<Record<string, unknown>> }> {
+  public listRequests(
+    params: {
+      startMs: number;
+      endMs: number;
+      limit?: number;
+      offset?: number;
+      cursor?: string;
+      snapshotMaxId?: number;
+      query?: string;
+      status?: string;
+      providerId?: string;
+      subscriptionId?: string;
+      harnessId?: string;
+      projectId?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<{
+    total: number;
+    snapshot_max_id?: number;
+    next_cursor?: string;
+    has_more?: boolean;
+    events: Array<Record<string, unknown>>;
+  }> {
     const qs = new URLSearchParams({
       start_ms: String(params.startMs),
       end_ms: String(params.endMs),
       limit: String(params.limit ?? 50),
-      offset: String(params.offset ?? 0),
     });
+    if (params.cursor) {
+      qs.set('cursor', params.cursor);
+    } else if (params.offset && params.offset > 0) {
+      qs.set('offset', String(params.offset));
+    }
+    if (params.snapshotMaxId && params.snapshotMaxId > 0) {
+      qs.set('snapshot_max_id', String(params.snapshotMaxId));
+    }
     if (params.query) qs.set('q', params.query);
     if (params.status && params.status !== 'all') qs.set('status', params.status);
     if (params.providerId && params.providerId !== 'all') qs.set('provider_id', params.providerId);
@@ -238,7 +309,7 @@ export class AnalyticsClient {
       qs.set('subscription_id', params.subscriptionId);
     if (params.harnessId && params.harnessId !== 'all') qs.set('harness_id', params.harnessId);
     if (params.projectId && params.projectId !== 'all') qs.set('project_id', params.projectId);
-    return this.req('GET', `/api/v1/requests?${qs.toString()}`);
+    return this.req('GET', `/api/v1/requests?${qs.toString()}`, undefined, signal);
   }
 
   /**

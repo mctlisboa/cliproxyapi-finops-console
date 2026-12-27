@@ -11,8 +11,26 @@ export type TokenQuality = 'complete' | 'unclassified' | 'inconsistent' | 'missi
 export type PricingStatus =
   | 'priced'
   | 'unpriced_model'
+  | 'partial_unsupported'
   | 'missing_tokens'
   | 'failed_zero';
+
+export type PricingSource =
+  | 'models_dev'
+  | 'openrouter_catalog'
+  | 'openrouter_estimate'
+  | 'custom_override'
+  | 'legacy_seed'
+  | 'official_vendor_list';
+
+export type PricingFreshnessStatus =
+  | 'fresh'
+  | 'stale'
+  | 'override'
+  | 'legacy_baseline'
+  | 'unsupported'
+  | 'quarantined'
+  | 'superseded';
 
 export type BillingMode = 'fixed_recurring' | 'payg_metered' | 'hybrid';
 
@@ -239,6 +257,9 @@ export interface QuotaSnapshotDTO {
   unit_label: string;
   resets_at_ms: number | null;
   rate_limited: boolean;
+  age_ms?: number;
+  is_expired?: boolean;
+  is_stale?: boolean;
 }
 
 export interface SubscriptionDTO {
@@ -263,6 +284,10 @@ export interface PricingScheduleDTO {
   id: string;
   provider_id: string;
   model_id: string;
+  source_provider_id?: string;
+  source_model_id?: string;
+  match_reason?: string;
+  unit?: string;
   service_tier: ServiceTier;
   context_tier_min_tokens: number;
   currency: string;
@@ -274,8 +299,136 @@ export interface PricingScheduleDTO {
   reasoning_micros_per_1m: number | null;
   effective_from_ms: number;
   effective_to_ms: number | null;
-  pricing_source: 'official_vendor_list' | 'custom_override';
+  pricing_source: PricingSource;
+  version?: number;
+  observed_at_ms?: number | null;
+  validated_at_ms?: number | null;
+  is_legacy_baseline?: boolean;
+  cache_write_5m_supported?: boolean;
+  cache_write_1h_supported?: boolean;
+  reasoning_rate_mode?: string;
+  unsupported_dimensions?: string[];
+  status?: string;
+  freshness_status?: PricingFreshnessStatus;
   notes: string;
+}
+
+export interface PricingFeedStatusDTO {
+  feed_id: string;
+  feed_url: string;
+  status: string;
+  etag?: string;
+  last_attempt_at_ms: number | null;
+  last_success_at_ms: number | null;
+  last_error: string;
+  next_run_at_ms: number | null;
+  models_parsed: number;
+  models_published: number;
+  models_quarantined: number;
+}
+
+export interface PricingSyncChangeItem {
+  provider_id: string;
+  model_id: string;
+  source: string;
+  action: 'added' | 'updated' | 'quarantined' | 'override_preserved';
+  old_input_micros?: number | null;
+  new_input_micros: number;
+  old_output_micros?: number | null;
+  new_output_micros: number;
+  context_tier_min_tokens: number;
+  detail?: string;
+}
+
+export interface PricingSyncRunDTO {
+  id: string;
+  trigger_kind: string;
+  started_at_ms: number;
+  completed_at_ms: number | null;
+  status: string;
+  primary_status: string;
+  fallback_status: string;
+  added_count: number;
+  updated_count: number;
+  unchanged_count: number;
+  quarantined_count: number;
+  error_summary: string;
+  changes: PricingSyncChangeItem[];
+}
+
+export interface PricingSyncStatusResponse {
+  offline_mode: boolean;
+  sync_interval_hours: number;
+  stale_after_hours: number;
+  alias_table_version: string;
+  sync_in_progress: boolean;
+  feeds: PricingFeedStatusDTO[];
+  last_run: PricingSyncRunDTO | null;
+}
+
+export interface UnpricedObservedModelDTO {
+  provider_id: string;
+  model_id: string;
+  requests: number;
+  total_tokens: number;
+  first_seen_at_ms: number;
+  last_seen_at_ms: number;
+}
+
+export interface RepriceRequestDTO {
+  job_id?: string;
+  provider_id?: string;
+  model_id?: string;
+  start_ms?: number | null;
+  end_ms?: number | null;
+  allow_current_estimate?: boolean;
+  reason?: string;
+}
+
+export interface RepricePreviewResponse {
+  affected_events: number;
+  excluded_closed_events: number;
+  expired_raw_buckets_preserved: boolean;
+  earliest_event_ms: number | null;
+  latest_event_ms: number | null;
+  by_currency: Record<string, { old_micros: number; new_micros: number; delta_micros: number }>;
+  affected_subscriptions: string[];
+  affected_harnesses: string[];
+  uses_current_estimate: boolean;
+}
+
+export interface RepriceJobDTO {
+  id: string;
+  status: string;
+  provider_filter: string;
+  model_filter: string;
+  start_ms: number | null;
+  end_ms: number | null;
+  allow_current_estimate: boolean;
+  reason: string;
+  last_event_id: number;
+  affected_events: number;
+  updated_events: number;
+  excluded_closed_events: number;
+  old_totals: Record<string, number>;
+  new_totals: Record<string, number>;
+  created_at_ms: number;
+  completed_at_ms: number | null;
+  last_error: string;
+}
+
+export interface CurrencyReconciliationSlice {
+  actual_spend_micros: number;
+  allocated_micros: number;
+  unallocated_micros: number;
+  residual_micros: number;
+  reconciled: boolean;
+}
+
+export interface CurrencyReconciliationEntry {
+  currency: string;
+  fleet: CurrencyReconciliationSlice;
+  scoped: CurrencyReconciliationSlice;
 }
 
 export interface ClientIdentityDTO {

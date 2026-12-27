@@ -468,7 +468,7 @@ async function run() {
     await cdp.setInputById('cpa-mgmt-key', mock.state.validKey);
     await cdp.pressEnter('cpa-mgmt-key');
     await cdp.waitForText('Full access');
-    await cdp.waitForText('Operations Overview');
+    await cdp.waitForText('REQUESTS & TOKENS');
     await cdp.screenshot('12-full-access-authenticated-1440.png');
     await cdp.clickText('Sign Out');
     await cdp.waitForText('Sign in to CLIProxyAPI');
@@ -606,7 +606,7 @@ async function run() {
     await cdp.waitForText('Full access');
     // Navigation updates immediately without refresh -> Overview is now available and loads live data!
     await cdp.clickText('Overview');
-    await cdp.waitForText('Operations Overview');
+    await cdp.waitForText('REQUESTS & TOKENS');
     await cdp.clickText('Sign Out');
     await cdp.waitForText('Sign in to CLIProxyAPI');
 
@@ -622,7 +622,7 @@ async function run() {
     await cdp.waitForText('Continue with analytics only');
     await cdp.clickText('Continue with analytics only');
     await cdp.waitForText('Connected in analytics-only mode');
-    await cdp.waitForText('Operations Overview');
+    await cdp.waitForText('REQUESTS & TOKENS');
     await cdp.screenshot('08-analytics-only-access-1440.png');
 
     // Open Settings via contextual banner CTA, bring proxy online, test invalid key first!
@@ -676,7 +676,7 @@ async function run() {
     await cdp.waitForText('Full access', 6000);
     await cdp.waitForNoText('Connected in management-only mode', 4000);
     await cdp.clickText('Overview');
-    await cdp.waitForText('Operations Overview');
+    await cdp.waitForText('REQUESTS & TOKENS');
     mock.state.proxyDelayMs = 0;
     mock.state.analyticsDelayMs = 0;
 
@@ -716,7 +716,7 @@ async function run() {
     await cdp.clickText('Explore demo');
     await cdp.waitForText('Demo mode');
     await cdp.waitForText('Exit demo');
-    await cdp.waitForText('Operations Overview');
+    await cdp.waitForText('REQUESTS & TOKENS');
     await cdp.screenshot('11-demo-entry-1440.png');
 
     await cdp.clickText('Exit demo');
