@@ -261,11 +261,10 @@ jobs:
             -f "make_latest=${MAKE_LATEST}" >/dev/null
 
           # 4. Final publication assertion
-          FINAL_JSON="$(gh release view "${TAG}" --json isDraft,isPrerelease,isLatest,url)"
+          FINAL_JSON="$(gh release view "${TAG}" --json isDraft,isPrerelease,url)"
           echo "Published ${TAG}: ${FINAL_JSON}"
           FINAL_DRAFT="$(echo "${FINAL_JSON}" | jq -r '.isDraft')"
           FINAL_PRERELEASE="$(echo "${FINAL_JSON}" | jq -r '.isPrerelease')"
-          FINAL_LATEST="$(echo "${FINAL_JSON}" | jq -r '.isLatest')"
           if [[ "${FINAL_DRAFT}" != "false" ]]; then
             echo "ERROR: Release ${TAG} remained a draft!" >&2
             exit 1
@@ -274,7 +273,10 @@ jobs:
             echo "ERROR: Expected isPrerelease=${IS_PRERELEASE}, got ${FINAL_PRERELEASE}" >&2
             exit 1
           fi
-          if [[ "${IS_PRERELEASE}" == "true" && "${FINAL_LATEST}" == "true" ]]; then
-            echo "ERROR: Prerelease ${TAG} was unexpectedly marked as Latest!" >&2
-            exit 1
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            LATEST_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+            if [[ "${LATEST_TAG}" == "${TAG}" ]]; then
+              echo "ERROR: Prerelease ${TAG} was unexpectedly marked as Latest!" >&2
+              exit 1
+            fi
           fi
