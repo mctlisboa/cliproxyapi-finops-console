@@ -243,20 +243,42 @@ export interface SubscriptionChargeDTO {
   notes: string;
 }
 
+export interface QuotaBackfillStatus {
+  status: 'pending' | 'in_progress' | 'complete' | 'failed';
+  last_event_id: number;
+  scanned_events: number;
+  inserted_snapshots: number;
+  started_at_ms?: number | null;
+  completed_at_ms?: number | null;
+  last_error?: string;
+}
+
 export interface QuotaSnapshotDTO {
   id?: number;
+  proxy_instance_id?: string;
   upstream_account_id: string;
   subscription_id?: string;
+  subscription_name?: string;
+  provider_id?: string;
+  account_label?: string;
+  account_id?: string;
+  auth_id?: string;
+  auth_index?: string;
   observed_at_ms: number;
   window_kind: string;
   model_scope: string;
   provenance: QuotaProvenance;
   utilization_pct: number | null;
+  remaining_pct?: number | null;
   remaining_units: number | null;
   limit_units: number | null;
   unit_label: string;
   resets_at_ms: number | null;
   rate_limited: boolean;
+  window_status?: string;
+  plan_type?: string;
+  window_seconds?: number | null;
+  source_event_id?: number | null;
   age_ms?: number;
   is_expired?: boolean;
   is_stale?: boolean;
@@ -463,4 +485,57 @@ export interface ManagementCapabilities {
   supportsPlugin: boolean;
   homeModeDetected: boolean;
   v0DeprecationWarning: boolean;
+}
+
+export interface PluginConfigField {
+  name: string;
+  type: string;
+  enumValues: string[];
+  description: string;
+}
+
+export interface PluginMenu {
+  path: string;
+  menu: string;
+  description: string;
+}
+
+export interface PluginOAuthProviderEntry {
+  identifier: string;
+  name?: string;
+  logo?: string;
+}
+
+export interface PluginMetadata {
+  name: string;
+  version: string;
+  author: string;
+  githubRepository: string;
+  logo: string;
+  configFields: PluginConfigField[];
+}
+
+export interface PluginListEntry {
+  id: string;
+  path: string;
+  configured: boolean;
+  registered: boolean;
+  enabled: boolean;
+  effectiveEnabled: boolean;
+  supportsOAuth: boolean;
+  oauthProvider?: string;
+  oauthProviders?: string[];
+  oauthProviderEntries?: PluginOAuthProviderEntry[];
+  supportsQuota: boolean;
+  quotaProvider?: string;
+  logo: string;
+  configFields: PluginConfigField[];
+  menus: PluginMenu[];
+  metadata: PluginMetadata | null;
+}
+
+export interface PluginListResponse {
+  pluginsEnabled: boolean;
+  pluginsDir: string;
+  plugins: PluginListEntry[];
 }

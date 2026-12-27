@@ -1,4 +1,142 @@
-import type { ApiVersion, ManagementCapabilities } from '@cliproxy-finops/analytics-contracts';
+import type {
+  ApiVersion,
+  ManagementCapabilities,
+  PluginConfigField,
+  PluginListEntry,
+  PluginListResponse,
+  PluginMenu,
+  PluginMetadata,
+  PluginOAuthProviderEntry,
+} from '@cliproxy-finops/analytics-contracts';
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const asStr = (v: unknown): string => (v === undefined || v === null ? '' : String(v));
+
+const pluginEntities: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&#34;': '"',
+  '&#39;': "'",
+};
+const decodeEntityText = (v: unknown): string =>
+  asStr(v)
+    .replace(/&(?:amp|lt|gt|#34|#39);/g, (e) => pluginEntities[e] ?? e)
+    .trim();
+
+function normalizeConfigFields(value: unknown): PluginConfigField[] {
+  if (!Array.isArray(value)) return [];
+  const out: PluginConfigField[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    const name = asStr(item.name).trim();
+    if (!name) continue;
+    const enumValues = Array.isArray(item.enum_values)
+      ? item.enum_values.map((e) => asStr(e)).filter(Boolean)
+      : [];
+    out.push({
+      name,
+      type: asStr(item.type).trim() || 'string',
+      enumValues,
+      description: asStr(item.description).trim(),
+    });
+  }
+  return out;
+}
+
+function normalizePluginMenus(value: unknown): PluginMenu[] {
+  if (!Array.isArray(value)) return [];
+  const out: PluginMenu[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    const path = asStr(item.path).trim();
+    const menu = asStr(item.menu).trim();
+    if (!path && !menu) continue;
+    out.push({ path, menu, description: asStr(item.description).trim() });
+  }
+  return out;
+}
+
+function normalizePluginMetadata(value: unknown): PluginMetadata | null {
+  if (!isRecord(value)) return null;
+  const name = asStr(value.name).trim();
+  const version = asStr(value.version).trim();
+  const author = asStr(value.author).trim();
+  const githubRepository = asStr(value.github_repository).trim();
+  const logo = asStr(value.logo).trim();
+  const configFields = normalizeConfigFields(value.config_fields);
+  if (!name && !version && !author && !githubRepository && !logo && configFields.length === 0) {
+    return null;
+  }
+  return { name, version, author, githubRepository, logo, configFields };
+}
+
+export function normalizePluginListResponse(raw: unknown): PluginListResponse {
+  const source = isRecord(raw) ? raw : {};
+  const list = Array.isArray(source.plugins) ? source.plugins : [];
+  const plugins: PluginListEntry[] = [];
+
+  for (const item of list) {
+    if (!isRecord(item)) continue;
+    const id = asStr(item.id).trim();
+    if (!id) continue;
+    const metadata = normalizePluginMetadata(item.metadata);
+    const configFields = normalizeConfigFields(item.config_fields);
+    const oauthProvider = asStr(item.oauth_provider).trim().toLowerCase() || undefined;
+    const oauthProviders = Array.isArray(item.oauth_providers)
+      ? Array.from(
+          new Set(
+            item.oauth_providers
+              .map((p) => asStr(p).trim().toLowerCase())
+              .filter(Boolean)
+          )
+        )
+      : [];
+    const oauthProviderEntries: PluginOAuthProviderEntry[] = [];
+    if (Array.isArray(item.oauth_provider_entries) && oauthProviders.length > 0) {
+      for (const entry of item.oauth_provider_entries) {
+        if (!isRecord(entry)) continue;
+        const identifier = asStr(entry.identifier).trim().toLowerCase();
+        if (!identifier || !oauthProviders.includes(identifier)) continue;
+        if (oauthProviderEntries.some((e) => e.identifier === identifier)) continue;
+        const name = decodeEntityText(entry.name);
+        const logo = decodeEntityText(entry.logo);
+        oauthProviderEntries.push({
+          identifier,
+          ...(name ? { name } : {}),
+          ...(logo ? { logo } : {}),
+        });
+      }
+    }
+    const quotaProvider = asStr(item.quota_provider).trim().toLowerCase() || undefined;
+    plugins.push({
+      id,
+      path: asStr(item.path).trim(),
+      configured: item.configured === true,
+      registered: item.registered === true,
+      enabled: item.enabled !== false,
+      effectiveEnabled: item.effective_enabled === true,
+      supportsOAuth: item.supports_oauth === true,
+      ...(oauthProvider ? { oauthProvider } : {}),
+      ...(oauthProviders.length > 0 ? { oauthProviders } : {}),
+      ...(oauthProviderEntries.length > 0 ? { oauthProviderEntries } : {}),
+      supportsQuota: item.supports_quota === true,
+      ...(quotaProvider ? { quotaProvider } : {}),
+      logo: asStr(item.logo || metadata?.logo).trim(),
+      configFields: configFields.length > 0 ? configFields : (metadata?.configFields ?? []),
+      menus: normalizePluginMenus(item.menus),
+      metadata,
+    });
+  }
+
+  return {
+    pluginsEnabled: source.plugins_enabled !== false,
+    pluginsDir: asStr(source.plugins_dir).trim() || 'plugins',
+    plugins,
+  };
+}
 
 export interface ManagementAdapterOptions {
   baseUrl: string;
@@ -34,6 +172,10 @@ export class ManagementApiAdapter {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.managementKey = options.managementKey;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  public getBaseUrl(): string {
+    return this.baseUrl;
   }
 
   public getCapabilities(): ManagementCapabilities | null {
@@ -108,7 +250,8 @@ export class ManagementApiAdapter {
     method: string,
     fullPath: string,
     body?: unknown,
-    contentType = 'application/json'
+    contentType = 'application/json',
+    signal?: AbortSignal
   ): Promise<Response> {
     const headers: Record<string, string> = {};
     if (this.managementKey) {
@@ -126,6 +269,7 @@ export class ManagementApiAdapter {
           : contentType === 'application/json'
           ? JSON.stringify(body)
           : String(body),
+      signal,
     });
   }
 
@@ -133,11 +277,12 @@ export class ManagementApiAdapter {
     method: string,
     v8Path: string,
     v0Path: string,
-    body?: unknown
+    body?: unknown,
+    signal?: AbortSignal
   ): Promise<T> {
     const ver = await this.ensureVersion();
     const path = ver === 'v8' ? `/v8/management${v8Path}` : `/v0/management${v0Path}`;
-    const res = await this.rawRequest(method, path, body);
+    const res = await this.rawRequest(method, path, body, 'application/json', signal);
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
       throw new ManagementApiError(txt || `HTTP ${res.status}`, res.status, path);
@@ -173,6 +318,40 @@ export class ManagementApiAdapter {
   // Credentials & OAuth
   public listCredentials(): Promise<{ files?: Array<Record<string, unknown>> }> {
     return this.jsonRequest('GET', '/credentials', '/auth-files');
+  }
+
+  public async downloadCredentialText(name: string, signal?: AbortSignal): Promise<string> {
+    const ver = await this.ensureVersion();
+    const encoded = encodeURIComponent(name);
+    const path =
+      ver === 'v8'
+        ? `/v8/management/credentials/download?name=${encoded}`
+        : `/v0/management/auth-files/download?name=${encoded}`;
+    const res = await this.rawRequest('GET', path, undefined, 'application/json', signal);
+    if (!res.ok) throw new ManagementApiError(`HTTP ${res.status}`, res.status, path);
+    return res.text();
+  }
+
+  public getCredentialModels(name: string): Promise<{ models?: Array<{ id?: string }> }> {
+    const encoded = encodeURIComponent(name);
+    return this.jsonRequest(
+      'GET',
+      `/credentials/models?name=${encoded}`,
+      `/get-auth-file-models?name=${encoded}`
+    );
+  }
+
+  public getChannelModels(channel: string): Promise<{ models?: Array<{ id?: string }> }> {
+    const encoded = encodeURIComponent(channel);
+    return this.jsonRequest(
+      'GET',
+      `/routing/model-definitions/${encoded}`,
+      `/model-definitions/${encoded}`
+    );
+  }
+
+  public clearSessionAffinity(): Promise<unknown> {
+    return this.jsonRequest('DELETE', '/routing/session-affinity', '/routing/session-affinity');
   }
 
   public patchCredentialStatus(name: string, disabled: boolean): Promise<unknown> {
@@ -230,8 +409,47 @@ export class ManagementApiAdapter {
   }
 
   // Plugins
-  public listPlugins(): Promise<{ plugins?: Array<Record<string, unknown>> }> {
+  public listPlugins(): Promise<{
+    plugins_enabled?: boolean;
+    plugins_dir?: string;
+    plugins?: Array<Record<string, unknown>>;
+  }> {
     return this.jsonRequest('GET', '/plugins', '/plugins');
+  }
+
+  public async listPluginsNormalized(): Promise<PluginListResponse> {
+    const raw = await this.listPlugins();
+    return normalizePluginListResponse(raw);
+  }
+
+  public getPluginConfig(id: string): Promise<Record<string, unknown>> {
+    const enc = encodeURIComponent(id);
+    return this.jsonRequest('GET', `/config/plugins/configs/${enc}`, `/config/plugins/configs/${enc}`);
+  }
+
+  public putPluginConfig(id: string, value: Record<string, unknown>): Promise<unknown> {
+    const enc = encodeURIComponent(id);
+    return this.jsonRequest(
+      'PUT',
+      `/config/plugins/configs/${enc}`,
+      `/config/plugins/configs/${enc}`,
+      value
+    );
+  }
+
+  public updatePluginEnabled(id: string, enabled: boolean): Promise<unknown> {
+    const enc = encodeURIComponent(id);
+    return this.jsonRequest(
+      'PUT',
+      `/config/plugins/configs/${enc}/enabled`,
+      `/config/plugins/configs/${enc}/enabled`,
+      enabled
+    );
+  }
+
+  public deletePlugin(id: string): Promise<Record<string, unknown>> {
+    const enc = encodeURIComponent(id);
+    return this.jsonRequest('DELETE', `/plugins/${enc}`, `/plugins/${enc}`);
   }
 
   public listPluginStore(): Promise<{ plugins?: Array<Record<string, unknown>> }> {
@@ -279,7 +497,10 @@ export class ManagementApiAdapter {
     return this.jsonRequest('GET', '/server/latest-version', '/latest-version');
   }
 
-  public proxyApiCall(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.jsonRequest('POST', '/requests/api-call', '/api-call', payload);
+  public proxyApiCall(
+    payload: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<Record<string, unknown>> {
+    return this.jsonRequest('POST', '/requests/api-call', '/api-call', payload, signal);
   }
 }

@@ -13,9 +13,11 @@ import {
 import { AsideHeader, type MenuItem } from '@gravity-ui/navigation';
 import {
   Bars,
+  BranchesRight,
   ChartAreaStacked,
   ChartColumn,
   CircleDollar,
+  Clock,
   Cpu,
   CreditCard,
   FileText,
@@ -62,11 +64,13 @@ import {
   ConfigEditorScreen,
   CredentialsScreen,
   LogsDiagnosticsScreen,
-  PluginsScreen,
   PricingConfigScreen,
   ProvidersScreen,
   SettingsScreen,
 } from './screens/ManagementScreens';
+import { QuotasScreen } from './screens/QuotasScreen';
+import { RoutingScreen } from './screens/RoutingScreen';
+import { PluginsScreen } from './screens/PluginsScreen';
 
 const ConsoleShell: React.FC = () => {
   const {
@@ -169,6 +173,11 @@ const ConsoleShell: React.FC = () => {
       ? [
           { id: 'overview', title: 'Overview', icon: Pulse, current: route === 'overview', onItemClick: () => navigateTo('overview') },
           { id: 'live', title: 'Live Activity', icon: ChartAreaStacked, current: route === 'live', onItemClick: () => navigateTo('live') },
+        ]
+      : []),
+    { id: 'quota', title: 'Quotas', icon: Clock, current: route === 'quota', onItemClick: () => navigateTo('quota') },
+    ...(hasAnalytics
+      ? [
           { id: 'div-finops', type: 'divider' as const, title: '' },
           { id: 'subscriptions', title: 'Subscriptions', icon: CreditCard, current: route === 'subscriptions' || route === 'subscription-detail', onItemClick: () => navigateTo('subscriptions') },
           { id: 'harnesses', title: 'Harnesses & Projects', icon: Terminal, current: route === 'harnesses' || route === 'harness-detail', onItemClick: () => navigateTo('harnesses') },
@@ -180,7 +189,10 @@ const ConsoleShell: React.FC = () => {
         ]
       : []),
     ...(hasManagement
-      ? [{ id: 'providers', title: 'Providers & Routing', icon: Server, current: route === 'providers', onItemClick: () => navigateTo('providers') }]
+      ? [
+          { id: 'routing', title: 'Routing', icon: BranchesRight, current: route === 'routing', onItemClick: () => navigateTo('routing') },
+          { id: 'providers', title: 'Providers', icon: Server, current: route === 'providers', onItemClick: () => navigateTo('providers') },
+        ]
       : []),
     { id: 'credentials', title: 'Credentials & Keys', icon: Key, current: route === 'credentials', onItemClick: () => navigateTo('credentials') },
     ...(hasManagement
@@ -320,6 +332,8 @@ const ConsoleShell: React.FC = () => {
         return <OverviewScreen />;
       case 'live':
         return <LiveActivityScreen />;
+      case 'quota':
+        return <QuotasScreen />;
       case 'subscriptions':
         return <SubscriptionsScreen />;
       case 'subscription-detail':
@@ -336,6 +350,8 @@ const ConsoleShell: React.FC = () => {
         return <ModelComparisonScreen />;
       case 'requests':
         return <RequestExplorerScreen />;
+      case 'routing':
+        return <RoutingScreen />;
       case 'providers':
         return <ProvidersScreen />;
       case 'credentials':

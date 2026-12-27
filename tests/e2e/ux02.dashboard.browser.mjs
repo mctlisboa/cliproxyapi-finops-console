@@ -542,7 +542,7 @@ async function run() {
     console.log('[UX-02 2/8] Verifying Operations view, Needs attention & full-fleet quota ranking (94% 6th seat at top)...');
     await cdp.waitForText('Needs attention');
     await cdp.waitForText('Constrained 6th Seat');
-    await cdp.waitForText('94%');
+    await cdp.waitForText('6% left');
     await cdp.waitForText('Recent Activity');
     const firstQuotaLabel = await cdp.eval(`document.querySelector('.cpa-quota-row-btn')?.innerText || ''`);
     assert.ok(firstQuotaLabel.includes('Constrained 6th Seat'), `P1 REGRESSION: 94% 6th seat must rank #1 in Quota rail, got: ${firstQuotaLabel}`);
