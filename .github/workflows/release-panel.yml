@@ -1,4 +1,4 @@
-name: Release Management Panel & Native Plugin
+name: Release Management Panel, Plugin & Analytics Service
 
 on:
   workflow_dispatch:
@@ -11,42 +11,270 @@ permissions:
 
 jobs:
   build-and-publish:
-    runs-on: ubuntu-latest
+    # Build on ubuntu-22.04 (glibc 2.35) so finops-usage-observer.so runs cleanly
+    # across Ubuntu 22.04/24.04, Debian 12+, and modern Linux x86_64 hosts.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+
       - uses: pnpm/action-setup@v4
         with:
           version: 10
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
+
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
+
+      - name: Classify release channel
+        id: classify
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRERELEASE="true"
+            MAKE_LATEST="false"
+          else
+            IS_PRERELEASE="false"
+            MAKE_LATEST="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "make_latest=${MAKE_LATEST}" >> "$GITHUB_OUTPUT"
+          echo "Release tag=${TAG} is_prerelease=${IS_PRERELEASE} make_latest=${MAKE_LATEST}"
+
       - name: Build Self-Contained management.html (< 50 MiB CLIProxyAPI updater contract)
         run: |
           pnpm install --frozen-lockfile
           pnpm build:singlefile
-          cp apps/console/dist-singlefile/management.html management.html
-          sha256sum management.html > management.html.sha256
+
       - name: Build Linux amd64 Usage Observer C-ABI Plugin
         working-directory: plugins/usage-observer
-        run: make build
-      - uses: actions/upload-artifact@v4
+        run: |
+          ldd --version | head -n 1
+          make build
+          ldd dist/finops-usage-observer.so || true
+
+      - name: Build Static Linux amd64 Analytics Service Binary
+        working-directory: services/analytics
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/cliproxy-finops-analytics-linux-amd64 ./cmd/analytics
+          file dist/cliproxy-finops-analytics-linux-amd64
+
+      - name: Stage release artifacts, generate checksums, and verify integrity
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          cp apps/console/dist-singlefile/management.html release-assets/management.html
+          cp plugins/usage-observer/dist/finops-usage-observer.so release-assets/finops-usage-observer.so
+          cp services/analytics/dist/cliproxy-finops-analytics-linux-amd64 release-assets/cliproxy-finops-analytics-linux-amd64
+          cp docs/installation/RELEASE_INSTALL_AND_ROLLBACK.md release-assets/INSTALL_AND_ROLLBACK.md
+          cp deployments/release/config.yaml.example release-assets/config.yaml.example
+          cp deployments/release/analytics.env.example release-assets/analytics.env.example
+
+          # Enforce < 50 MiB limit for CLIProxyAPI management.html updater contract
+          PANEL_BYTES="$(stat -c%s release-assets/management.html)"
+          echo "management.html size: ${PANEL_BYTES} bytes"
+          if (( PANEL_BYTES >= 52428800 )); then
+            echo "ERROR: management.html exceeds 50 MiB (${PANEL_BYTES} bytes)" >&2
+            exit 1
+          fi
+
+          # Generate per-binary .sha256 files and combined checksums.txt with bare filenames
+          (
+            cd release-assets
+            sha256sum management.html > management.html.sha256
+            sha256sum finops-usage-observer.so > finops-usage-observer.so.sha256
+            sha256sum cliproxy-finops-analytics-linux-amd64 > cliproxy-finops-analytics-linux-amd64.sha256
+            sha256sum \
+              management.html \
+              finops-usage-observer.so \
+              cliproxy-finops-analytics-linux-amd64 \
+              INSTALL_AND_ROLLBACK.md \
+              config.yaml.example \
+              analytics.env.example \
+              > checksums.txt
+          )
+
+          # Verify every expected artifact exists and is non-empty
+          EXPECTED_ASSETS=(
+            management.html
+            management.html.sha256
+            finops-usage-observer.so
+            finops-usage-observer.so.sha256
+            cliproxy-finops-analytics-linux-amd64
+            cliproxy-finops-analytics-linux-amd64.sha256
+            checksums.txt
+            INSTALL_AND_ROLLBACK.md
+            config.yaml.example
+            analytics.env.example
+          )
+          for f in "${EXPECTED_ASSETS[@]}"; do
+            if [[ ! -s "release-assets/${f}" ]]; then
+              echo "ERROR: Missing or empty release artifact: ${f}" >&2
+              exit 1
+            fi
+          done
+
+          # Verify all checksums before publication
+          (
+            cd release-assets
+            sha256sum -c management.html.sha256
+            sha256sum -c finops-usage-observer.so.sha256
+            sha256sum -c cliproxy-finops-analytics-linux-amd64.sha256
+            sha256sum -c checksums.txt
+          )
+
+          # Ensure example configs contain no real credentials
+          if grep -Eq 'sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}' release-assets/config.yaml.example release-assets/analytics.env.example; then
+            echo "ERROR: Credential-like secret detected in example configuration!" >&2
+            exit 1
+          fi
+
+          cat release-assets/checksums.txt
+
+      - name: Upload workflow artifact bundle
+        uses: actions/upload-artifact@v4
         with:
           name: cliproxy-finops-release-assets
-          path: |
-            management.html
-            management.html.sha256
-            plugins/usage-observer/dist/finops-usage-observer.so
-            plugins/usage-observer/dist/finops-usage-observer.so.sha256
-      - name: Publish GitHub Release Assets (for panel-github-repository updater)
+          path: release-assets/
+
+      - name: Generate release notes
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.classify.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.classify.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          GLIBC_VER="$(ldd --version | head -n 1)"
+          GENERATED_NOTES="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" --jq '.body' || true)"
+
+          {
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              echo "> **Pre-release (${TAG})** — Published for controlled live qualification. Not marked as latest stable."
+              echo ""
+            fi
+            echo "## Platform Support & Verified Compatibility"
+            echo ""
+            echo "- **Tested Upstream CLIProxyAPI:** Official unmodified \`CLIProxyAPI v8.1.38\` (\`/v8/management\` primary with \`/v0/management\` fallback, C-ABI v1 / RPC Schema v6+)"
+            echo "- **Operating System / Architecture:** Linux \`x86_64\` (\`amd64\`)"
+            echo "- **Runtime Dependencies:**"
+            echo "  - \`management.html\`: Modern browser; drop-in compatible with \`MANAGEMENT_STATIC_PATH\` or \`panel-github-repository\`"
+            echo "  - \`cliproxy-finops-analytics-linux-amd64\`: Statically linked pure-Go binary (\`CGO_ENABLED=0\`, no libc/SQLite runtime required; built-in SQLite WAL or PostgreSQL 14–16+)"
+            echo "  - \`finops-usage-observer.so\`: Linux \`amd64\` C-ABI shared library built with \`${GLIBC_VER}\` (requires \`glibc >= 2.35\`; build from source for \`arm64\`, musl/Alpine, or macOS)"
+            echo ""
+            echo "## Verification & Installation"
+            echo ""
+            echo "Verify all artifacts before deployment with \`sha256sum -c checksums.txt\`. Full Native Linux, Docker Compose, Upgrade, and Rollback instructions are bundled in \`INSTALL_AND_ROLLBACK.md\`, with credential-free templates in \`config.yaml.example\` and \`analytics.env.example\`."
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo ""
+            echo '```text'
+            cat release-assets/checksums.txt
+            echo '```'
+            if [[ -n "${GENERATED_NOTES}" ]]; then
+              echo ""
+              echo "${GENERATED_NOTES}"
+            fi
+          } > release-notes.md
+
+      - name: Assemble draft release, verify attached assets, and publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.classify.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.classify.outputs.is_prerelease }}
+          MAKE_LATEST: ${{ steps.classify.outputs.make_latest }}
+        run: |
+          set -euo pipefail
+
+          # Remove any stale draft for this tag before assembling a clean draft
+          STALE_DRAFT_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=50" --jq ".[] | select(.tag_name == \"${TAG}\" and .draft == true) | .id" | head -n 1 || true)"
+          if [[ -n "${STALE_DRAFT_ID}" ]]; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${STALE_DRAFT_ID}"
+          fi
+
+          # 1. Create release as DRAFT with all assets attached
+          CREATE_ARGS=(
+            "${TAG}"
+            --draft
+            --title "${TAG}"
+            --notes-file release-notes.md
+          )
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            CREATE_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${CREATE_ARGS[@]}" \
+            release-assets/management.html \
+            release-assets/management.html.sha256 \
+            release-assets/finops-usage-observer.so \
+            release-assets/finops-usage-observer.so.sha256 \
+            release-assets/cliproxy-finops-analytics-linux-amd64 \
+            release-assets/cliproxy-finops-analytics-linux-amd64.sha256 \
+            release-assets/checksums.txt \
+            release-assets/INSTALL_AND_ROLLBACK.md \
+            release-assets/config.yaml.example \
+            release-assets/analytics.env.example
+
+          # 2. Look up the draft release ID and verify EVERY expected asset is attached before publishing
+          RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=50" --jq ".[] | select(.tag_name == \"${TAG}\" and .draft == true) | .id" | head -n 1)"
+          if [[ -z "${RELEASE_ID}" ]]; then
+            echo "ERROR: Could not locate draft release ID for ${TAG}" >&2
+            exit 1
+          fi
+          UPLOADED="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" --jq '.[].name')"
+          EXPECTED_ASSETS=(
             management.html
             management.html.sha256
-            plugins/usage-observer/dist/finops-usage-observer.so
-            plugins/usage-observer/dist/finops-usage-observer.so.sha256
+            finops-usage-observer.so
+            finops-usage-observer.so.sha256
+            cliproxy-finops-analytics-linux-amd64
+            cliproxy-finops-analytics-linux-amd64.sha256
+            checksums.txt
+            INSTALL_AND_ROLLBACK.md
+            config.yaml.example
+            analytics.env.example
+          )
+          for f in "${EXPECTED_ASSETS[@]}"; do
+            if ! echo "${UPLOADED}" | grep -Fxq "${f}"; then
+              echo "ERROR: Expected asset missing from draft release ${TAG}: ${f}" >&2
+              exit 1
+            fi
+          done
+
+          # 3. Publish the verified draft via GitHub Releases API (explicitly setting prerelease & make_latest)
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -F "prerelease=${IS_PRERELEASE}" \
+            -f "make_latest=${MAKE_LATEST}" >/dev/null
+
+          # 4. Final publication assertion
+          FINAL_JSON="$(gh release view "${TAG}" --json isDraft,isPrerelease,isLatest,url)"
+          echo "Published ${TAG}: ${FINAL_JSON}"
+          FINAL_DRAFT="$(echo "${FINAL_JSON}" | jq -r '.isDraft')"
+          FINAL_PRERELEASE="$(echo "${FINAL_JSON}" | jq -r '.isPrerelease')"
+          FINAL_LATEST="$(echo "${FINAL_JSON}" | jq -r '.isLatest')"
+          if [[ "${FINAL_DRAFT}" != "false" ]]; then
+            echo "ERROR: Release ${TAG} remained a draft!" >&2
+            exit 1
+          fi
+          if [[ "${FINAL_PRERELEASE}" != "${IS_PRERELEASE}" ]]; then
+            echo "ERROR: Expected isPrerelease=${IS_PRERELEASE}, got ${FINAL_PRERELEASE}" >&2
+            exit 1
+          fi
+          if [[ "${IS_PRERELEASE}" == "true" && "${FINAL_LATEST}" == "true" ]]; then
+            echo "ERROR: Prerelease ${TAG} was unexpectedly marked as Latest!" >&2
+            exit 1
+          fi

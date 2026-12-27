@@ -1,0 +1,30 @@
+# Example CLIProxyAPI configuration for FinOps Console & Usage Observer plugin.
+# CONTAINS NO CREDENTIALS — replace all REPLACE_WITH_* placeholders before use.
+#
+# Tested with official unmodified CLIProxyAPI v8.1.38.
+# Supply secrets via environment variables (FINOPS_ANALYTICS_TOKEN, FINOPS_HMAC_SALT),
+# never commit live management keys or API credentials to version control.
+
+host: "127.0.0.1"
+port: 8317
+
+remote-management:
+  # Set allow-remote: true only behind a trusted loopback port binding or authenticated reverse proxy.
+  allow-remote: false
+  secret-key: "REPLACE_WITH_STRONG_MANAGEMENT_KEY_OR_BCRYPT_HASH"
+  disable-control-panel: false
+
+plugins:
+  enabled: true
+  dir: "/opt/cliproxyapi/plugins"
+  configs:
+    finops-usage-observer:
+      enabled: true
+      analytics_endpoint: "http://127.0.0.1:8319"
+      analytics_token_env: "FINOPS_ANALYTICS_TOKEN"
+      hmac_salt_env: "FINOPS_HMAC_SALT"
+      proxy_instance_id: "proxy-primary"
+      spool_dir: "/var/spool/finops-usage-observer"
+      max_spool_mb: 64
+      buffer_size: 16384
+      flush_interval_ms: 1500
