@@ -318,3 +318,148 @@ test('Q04: buildRoutingFingerprint detects concurrent modifications to config OR
   assert.notEqual(fpBase, buildRoutingFingerprint(cfg, creds2PrioChanged), 'Must detect concurrent credential priority edit');
   assert.notEqual(fpBase, buildRoutingFingerprint(cfg, creds3WeightChanged), 'Must detect concurrent credential weight edit');
 });
+
+test('A02: Effective-dated historical quota attribution never retroactively reassigns pre-link snapshots via active_subscription_id', () => {
+  const T_0900 = Date.UTC(2026, 11, 27, 9, 0, 0);
+  const T_0920 = Date.UTC(2026, 11, 27, 9, 20, 0);
+
+  const seatA = makeSub('seat-a', 'claude', 'Seat A');
+  const cred: ManagementCredentialFile = {
+    name: 'claude-a.json',
+    type: 'claude',
+    auth_id: 'auth-a',
+    auth_index: 'idx-a',
+    email: 'a@example.com',
+  };
+
+  // 09:00 observation captured BEFORE Seat A assignment (persisted with subscription_id = undefined / empty)
+  const snap0900Unassigned = makeSnap({
+    upstream_account_id: 'acct-a',
+    proxy_instance_id: 'proxy-1',
+    provider_id: 'claude',
+    auth_id: 'auth-a',
+    auth_index: 'idx-a',
+    account_label: 'a@example.com',
+    subscription_id: undefined,
+    observed_at_ms: T_0900,
+    window_kind: 'rolling_5h',
+    model_scope: '*',
+    utilization_pct: 11,
+    remaining_pct: 89,
+    resets_at_ms: T_0920 + 3600_000,
+  });
+
+  // 09:15 account assigned to Seat A effective now (active_subscription_id = 'seat-a', backfill_unlinked = false)
+  const linkedAcct: UpstreamAccountDTO = {
+    id: 'acct-a',
+    proxy_instance_id: 'proxy-1',
+    provider_id: 'claude',
+    auth_id: 'auth-a',
+    auth_index: 'idx-a',
+    account_label: 'a@example.com',
+    auth_type: 'oauth',
+    status: 'active',
+    first_seen_at_ms: T_0900,
+    active_subscription_id: 'seat-a',
+  };
+
+  // 09:20 dashboard reload: earlier 09:00 snapshot MUST remain historically unassigned (NOT attached to Seat A!)
+  const reload0920 = buildFleetQuotaModel({
+    hasAnalytics: true,
+    subscriptions: [seatA],
+    upstreamAccounts: [linkedAcct],
+    storedQuotas: [snap0900Unassigned],
+    liveRefreshSnapshots: [],
+    mgmtCredentials: [cred],
+    refreshResults: {},
+    reconciledKeys: new Map(),
+    activeProxyInstanceId: 'proxy-1',
+    nowMs: T_0920,
+  });
+
+  assert.equal(reload0920.subscriptionRows.length, 1);
+  assert.equal(reload0920.subscriptionRows[0].fiveHourLeft, null, 'Seat A MUST NOT inherit pre-assignment 09:00 snapshot');
+  assert.equal(reload0920.subscriptionRows[0].fleetStatus, 'unknown');
+  assert.deepEqual(reload0920.subscriptionRows[0].matchingCredNames, ['claude-a.json']);
+  assert.equal(reload0920.unassignedRows.length, 1, 'Earlier 09:00 snapshot must remain historically unassigned');
+  assert.equal(reload0920.unassignedRows[0].fiveHourLeft?.remainingPct, 89);
+
+  // New 09:20 observation on a different window (rolling_7d) belongs to Seat A while 09:00 rolling_5h stays historically unassigned!
+  const snap0920SeatA7d = makeSnap({
+    upstream_account_id: 'acct-a',
+    proxy_instance_id: 'proxy-1',
+    provider_id: 'claude',
+    auth_id: 'auth-a',
+    auth_index: 'idx-a',
+    account_label: 'a@example.com',
+    subscription_id: 'seat-a',
+    observed_at_ms: T_0920,
+    window_kind: 'rolling_7d',
+    model_scope: '*',
+    utilization_pct: 25,
+    remaining_pct: 75,
+    resets_at_ms: T_0920 + 86400_000,
+  });
+  const mixedWindows = buildFleetQuotaModel({
+    hasAnalytics: true,
+    subscriptions: [seatA],
+    upstreamAccounts: [linkedAcct],
+    storedQuotas: [snap0900Unassigned, snap0920SeatA7d],
+    liveRefreshSnapshots: [],
+    mgmtCredentials: [cred],
+    refreshResults: {},
+    reconciledKeys: new Map(),
+    activeProxyInstanceId: 'proxy-1',
+    nowMs: T_0920,
+  });
+  assert.equal(mixedWindows.subscriptionRows[0].sevenDayLeft?.remainingPct, 75, 'New 09:20 observation must belong to Seat A');
+  assert.equal(mixedWindows.subscriptionRows[0].fiveHourLeft, null, 'Pre-assignment 5h snapshot must still stay off Seat A');
+  assert.equal(mixedWindows.unassignedRows.length, 1, 'Historical unassigned 5h snapshot must not be dropped when 7d attaches to Seat A');
+  assert.equal(mixedWindows.unassignedRows[0].fiveHourLeft?.remainingPct, 89);
+
+  // Explicit retrospective assignment reconciles 09:00 snapshot to Seat A with ZERO duplication
+  const reconciledRetro = buildFleetQuotaModel({
+    hasAnalytics: true,
+    subscriptions: [seatA],
+    upstreamAccounts: [linkedAcct],
+    storedQuotas: [{ ...snap0900Unassigned, subscription_id: 'seat-a' }, snap0920SeatA7d],
+    liveRefreshSnapshots: [],
+    mgmtCredentials: [cred],
+    refreshResults: {},
+    reconciledKeys: new Map(),
+    activeProxyInstanceId: 'proxy-1',
+    nowMs: T_0920,
+  });
+  assert.equal(reconciledRetro.subscriptionRows.length, 1);
+  assert.equal(reconciledRetro.subscriptionRows[0].fiveHourLeft?.remainingPct, 89);
+  assert.equal(reconciledRetro.subscriptionRows[0].sevenDayLeft?.remainingPct, 75);
+  assert.equal(reconciledRetro.unassignedRows.length, 0, 'Once retrospectively reconciled, unassigned row must disappear');
+
+  // Temporary live snapshot with empty upstream_account_id reconciles cleanly against stored authoritative snapshot on timestamp tie
+  const tempKey = computeCanonicalAccountKey({
+    proxyInstanceId: 'proxy-1',
+    providerId: 'claude',
+    authId: 'auth-a',
+    authIndex: 'idx-a',
+  });
+  const reconciledMap = new Map<string, string>([[tempKey, 'acct:acct-a']]);
+  const tempLiveSnap = {
+    ...snap0900Unassigned,
+    upstream_account_id: '',
+    subscription_id: 'seat-a', // optimistic live tag must NOT overwrite authoritative server unassigned stored snap at same timestamp!
+  };
+  const tieCheck = buildFleetQuotaModel({
+    hasAnalytics: true,
+    subscriptions: [seatA],
+    upstreamAccounts: [linkedAcct],
+    storedQuotas: [snap0900Unassigned],
+    liveRefreshSnapshots: [tempLiveSnap],
+    mgmtCredentials: [cred],
+    refreshResults: {},
+    reconciledKeys: reconciledMap,
+    activeProxyInstanceId: 'proxy-1',
+    nowMs: T_0920,
+  });
+  assert.equal(tieCheck.subscriptionRows[0].fiveHourLeft, null, 'Authoritative stored snapshot must win over temporary live snapshot on timestamp tie');
+  assert.equal(tieCheck.unassignedRows.length, 1, 'Reconciled temporary live snapshot must not duplicate the account row');
+});

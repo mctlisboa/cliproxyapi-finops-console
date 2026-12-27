@@ -3279,37 +3279,48 @@ func (s *Server) resolveAccountLinkEffectiveFrom(
 	ctx context.Context,
 	acctID string,
 	req linkAccountRequest,
-) (effFrom int64, acctProv string, subProv string, overlapErr string, httpErr int, errMsg string) {
+) (effFrom int64, acctProv string, subProv string, extendLinkID string, overlapErr string, httpErr int, errMsg string) {
 	var acctFirstSeen int64
 	if err := s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`
 		SELECT provider_id, first_seen_at FROM upstream_accounts WHERE id = ?
 	`), acctID).Scan(&acctProv, &acctFirstSeen); err != nil {
-		return 0, "", "", "", http.StatusNotFound, "upstream account not found"
+		return 0, "", "", "", "", http.StatusNotFound, "upstream account not found"
 	}
 
 	var subActivated int64
 	if err := s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`
 		SELECT provider_id, activated_at FROM subscriptions WHERE id = ?
 	`), req.SubscriptionID).Scan(&subProv, &subActivated); err != nil {
-		return 0, acctProv, "", "", http.StatusNotFound, "target subscription not found"
+		return 0, acctProv, "", "", "", http.StatusNotFound, "target subscription not found"
 	}
 
 	if !strings.EqualFold(acctProv, subProv) {
-		return 0, acctProv, subProv, "", http.StatusBadRequest, fmt.Sprintf("provider mismatch: account belongs to %q but subscription belongs to %q", acctProv, subProv)
+		return 0, acctProv, subProv, "", "", http.StatusBadRequest, fmt.Sprintf("provider mismatch: account belongs to %q but subscription belongs to %q", acctProv, subProv)
 	}
 
 	now := time.Now().UnixMilli()
 	mode := strings.ToLower(strings.TrimSpace(req.EffectiveMode))
 	switch mode {
 	case "first_activity":
-		var minEvt sql.NullInt64
+		var minEvt, minQuota sql.NullInt64
 		_ = s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`
 			SELECT MIN(requested_at) FROM usage_events WHERE upstream_account_id = ?
 		`), acctID).Scan(&minEvt)
+		_ = s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`
+			SELECT MIN(observed_at) FROM quota_snapshots WHERE upstream_account_id = ?
+		`), acctID).Scan(&minQuota)
+		var earliest int64
 		if minEvt.Valid && minEvt.Int64 > 0 {
-			effFrom = minEvt.Int64
-		} else if acctFirstSeen > 0 {
-			effFrom = acctFirstSeen
+			earliest = minEvt.Int64
+		}
+		if minQuota.Valid && minQuota.Int64 > 0 && (earliest == 0 || minQuota.Int64 < earliest) {
+			earliest = minQuota.Int64
+		}
+		if acctFirstSeen > 0 && (earliest == 0 || acctFirstSeen < earliest) {
+			earliest = acctFirstSeen
+		}
+		if earliest > 0 {
+			effFrom = earliest
 		} else {
 			effFrom = now
 		}
@@ -3325,12 +3336,22 @@ func (s *Server) resolveAccountLinkEffectiveFrom(
 		if req.EffectiveFromMs > 0 {
 			effFrom = req.EffectiveFromMs
 		} else if req.BackfillUnlinked {
-			var minEvt sql.NullInt64
+			var minEvt, minQuota sql.NullInt64
 			_ = s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`
 				SELECT MIN(requested_at) FROM usage_events WHERE upstream_account_id = ? AND subscription_id IS NULL
 			`), acctID).Scan(&minEvt)
+			_ = s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`
+				SELECT MIN(observed_at) FROM quota_snapshots WHERE upstream_account_id = ? AND subscription_id IS NULL
+			`), acctID).Scan(&minQuota)
+			var earliest int64
 			if minEvt.Valid && minEvt.Int64 > 0 {
-				effFrom = minEvt.Int64
+				earliest = minEvt.Int64
+			}
+			if minQuota.Valid && minQuota.Int64 > 0 && (earliest == 0 || minQuota.Int64 < earliest) {
+				earliest = minQuota.Int64
+			}
+			if earliest > 0 {
+				effFrom = earliest
 			} else {
 				effFrom = now
 			}
@@ -3339,21 +3360,47 @@ func (s *Server) resolveAccountLinkEffectiveFrom(
 		}
 	}
 
-	// Prevent overlapping historical assignments: reject if effFrom overlaps any closed link
-	// or predates an existing link's start timestamp
-	var overlapCount int64
+	// Prevent overlapping historical assignments: always reject if effFrom overlaps any closed link.
+	var closedOverlapCount int64
 	_ = s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`
 		SELECT COUNT(*) FROM account_subscription_links
 		WHERE upstream_account_id = ?
-		  AND (
-		    (effective_to IS NOT NULL AND effective_to > ?)
-		    OR (effective_to IS NULL AND effective_from >= ?)
-		  )
-	`), acctID, effFrom, effFrom).Scan(&overlapCount)
-	if overlapCount > 0 {
+		  AND effective_to IS NOT NULL AND effective_to > ?
+	`), acctID, effFrom).Scan(&closedOverlapCount)
+	if closedOverlapCount > 0 {
 		overlapErr = "effective_from_ms overlaps an existing historical or active subscription assignment for this account"
+		return effFrom, acctProv, subProv, "", overlapErr, 0, ""
 	}
-	return effFrom, acctProv, subProv, overlapErr, 0, ""
+
+	// Check open links with effective_from >= effFrom.
+	// Allow explicit retrospective extension (backfill_unlinked = true) ONLY when the sole open link
+	// belongs to the exact same target subscription and no closed historical link overlaps [effFrom, effective_from).
+	rows, qErr := s.store.SQL.QueryContext(ctx, s.store.Rebind(`
+		SELECT id, subscription_id FROM account_subscription_links
+		WHERE upstream_account_id = ?
+		  AND effective_to IS NULL AND effective_from >= ?
+		ORDER BY effective_from ASC
+	`), acctID, effFrom)
+	if qErr == nil {
+		defer rows.Close()
+		type openHit struct {
+			id    string
+			subID string
+		}
+		var hits []openHit
+		for rows.Next() {
+			var h openHit
+			if sErr := rows.Scan(&h.id, &h.subID); sErr == nil {
+				hits = append(hits, h)
+			}
+		}
+		if len(hits) == 1 && req.BackfillUnlinked && hits[0].subID == req.SubscriptionID {
+			extendLinkID = hits[0].id
+		} else if len(hits) > 0 {
+			overlapErr = "effective_from_ms overlaps an existing historical or active subscription assignment for this account"
+		}
+	}
+	return effFrom, acctProv, subProv, extendLinkID, overlapErr, 0, ""
 }
 
 func (s *Server) handlePreviewLinkAccountSubscription(w http.ResponseWriter, r *http.Request) {
@@ -3368,7 +3415,7 @@ func (s *Server) handlePreviewLinkAccountSubscription(w http.ResponseWriter, r *
 		return
 	}
 	ctx := r.Context()
-	effFrom, _, _, overlapErr, httpErr, errMsg := s.resolveAccountLinkEffectiveFrom(ctx, acctID, req)
+	effFrom, _, _, _, overlapErr, httpErr, errMsg := s.resolveAccountLinkEffectiveFrom(ctx, acctID, req)
 	if httpErr != 0 {
 		writeJSON(w, httpErr, map[string]any{"error": errMsg})
 		return
@@ -3419,7 +3466,7 @@ func (s *Server) handleLinkAccountSubscription(w http.ResponseWriter, r *http.Re
 	}
 
 	ctx := r.Context()
-	effFrom, _, _, overlapErr, httpErr, errMsg := s.resolveAccountLinkEffectiveFrom(ctx, acctID, req)
+	effFrom, _, _, extendLinkID, overlapErr, httpErr, errMsg := s.resolveAccountLinkEffectiveFrom(ctx, acctID, req)
 	if httpErr != 0 {
 		writeJSON(w, httpErr, map[string]any{"error": errMsg})
 		return
@@ -3437,30 +3484,44 @@ func (s *Server) handleLinkAccountSubscription(w http.ResponseWriter, r *http.Re
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Close any currently open assignment at effFrom (preserving prior historical attribution!)
-	_, err = tx.ExecContext(ctx, s.store.Rebind(`
-		UPDATE account_subscription_links
-		SET effective_to = ?
-		WHERE upstream_account_id = ? AND effective_to IS NULL AND effective_from < ?
-	`), effFrom, acctID, effFrom)
-	if err != nil {
-		internalError(w, "close prior link", err)
-		return
+	var linkID string
+	if extendLinkID != "" {
+		// Explicit retrospective extension of the same active subscription link (A02)
+		linkID = extendLinkID
+		if _, err = tx.ExecContext(ctx, s.store.Rebind(`
+			UPDATE account_subscription_links
+			SET effective_from = ?
+			WHERE id = ?
+		`), effFrom, linkID); err != nil {
+			internalError(w, "extend existing link effective_from", err)
+			return
+		}
+	} else {
+		// Close any currently open assignment at effFrom (preserving prior historical attribution!)
+		_, err = tx.ExecContext(ctx, s.store.Rebind(`
+			UPDATE account_subscription_links
+			SET effective_to = ?
+			WHERE upstream_account_id = ? AND effective_to IS NULL AND effective_from < ?
+		`), effFrom, acctID, effFrom)
+		if err != nil {
+			internalError(w, "close prior link", err)
+			return
+		}
+
+		randBuf := make([]byte, 6)
+		_, _ = rand.Read(randBuf)
+		linkID = "lnk-" + hex.EncodeToString(randBuf)
+		_, err = tx.ExecContext(ctx, s.store.Rebind(`
+			INSERT INTO account_subscription_links(id, upstream_account_id, subscription_id, effective_from, effective_to, created_at)
+			VALUES(?, ?, ?, ?, NULL, ?)
+		`), linkID, acctID, req.SubscriptionID, effFrom, now)
+		if err != nil {
+			internalError(w, "create link", err)
+			return
+		}
 	}
 
-	randBuf := make([]byte, 6)
-	_, _ = rand.Read(randBuf)
-	linkID := "lnk-" + hex.EncodeToString(randBuf)
-	_, err = tx.ExecContext(ctx, s.store.Rebind(`
-		INSERT INTO account_subscription_links(id, upstream_account_id, subscription_id, effective_from, effective_to, created_at)
-		VALUES(?, ?, ?, ?, NULL, ?)
-	`), linkID, acctID, req.SubscriptionID, effFrom, now)
-	if err != nil {
-		internalError(w, "create link", err)
-		return
-	}
-
-	var backfilled int64
+	var backfilled, backfilledQuotas int64
 	if req.BackfillUnlinked {
 		res, bErr := tx.ExecContext(ctx, s.store.Rebind(`
 			UPDATE usage_events
@@ -3473,15 +3534,17 @@ func (s *Server) handleLinkAccountSubscription(w http.ResponseWriter, r *http.Re
 		}
 		backfilled, _ = res.RowsAffected()
 
-		// P1.5: Also reconcile previously unattributed quota snapshots from effFrom onward
-		if _, qErr := tx.ExecContext(ctx, s.store.Rebind(`
+		// P1.5 + A02: Reconcile eligible earlier unattributed quota snapshots from effFrom onward without duplication
+		qRes, qErr := tx.ExecContext(ctx, s.store.Rebind(`
 			UPDATE quota_snapshots
 			SET subscription_id = ?
 			WHERE upstream_account_id = ? AND subscription_id IS NULL AND observed_at >= ?
-		`), req.SubscriptionID, acctID, effFrom); qErr != nil {
+		`), req.SubscriptionID, acctID, effFrom)
+		if qErr != nil {
 			internalError(w, "backfill unlinked quota snapshots", qErr)
 			return
 		}
+		backfilledQuotas, _ = qRes.RowsAffected()
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -3501,6 +3564,7 @@ func (s *Server) handleLinkAccountSubscription(w http.ResponseWriter, r *http.Re
 		"subscription_id":     req.SubscriptionID,
 		"effective_from_ms":   effFrom,
 		"backfilled_events":   backfilled,
+		"backfilled_quotas":   backfilledQuotas,
 	})
 }
 

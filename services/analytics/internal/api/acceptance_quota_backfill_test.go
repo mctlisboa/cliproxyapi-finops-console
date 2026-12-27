@@ -554,6 +554,218 @@ func TestQuotaIdleAccountPersistenceAndReconciliation(t *testing.T) {
 	}
 }
 
+// TestQuotaEffectiveDatedHistoricalAttribution_A02 verifies the exact A02 timeline:
+// - 09:00 account reports 89% remaining without subscription.
+// - 09:15 account assigned to Seat A effective at 09:15 (backfill_unlinked=false).
+// - 09:20 reload: earlier 09:00 snapshot remains historically unassigned (subscription_id = NULL);
+//   delayed observation before 09:15 also stays unassigned even if caller supplies Seat A.
+// - 09:20 new observation belongs to Seat A (effective_from boundary respected).
+// - Explicit retrospective assignment reconciles eligible earlier 09:00 snapshot to Seat A with ZERO duplication.
+// - Reassignment to Seat B at 09:30 respects effective_to boundary (09:25 -> Seat A, 09:35 -> Seat B)
+//   and rejects overlapping retrospective link into closed Seat A interval with HTTP 409.
+func TestQuotaEffectiveDatedHistoricalAttribution_A02(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, "sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer store.Close()
+
+	srv := api.NewServer(config.Config{
+		ProxyInstanceID:    "proxy-primary",
+		HMACSalt:           "a02-test-salt",
+		PricingSyncOffline: true,
+		PricingStaleAfter:  48 * time.Hour,
+	}, store)
+	defer srv.CloseSSE()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	t0900 := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC).UnixMilli()
+	t0910 := time.Date(2026, 12, 27, 9, 10, 0, 0, time.UTC).UnixMilli()
+	t0915 := time.Date(2026, 12, 27, 9, 15, 0, 0, time.UTC).UnixMilli()
+	t0920 := time.Date(2026, 12, 27, 9, 20, 0, 0, time.UTC).UnixMilli()
+	t0925 := time.Date(2026, 12, 27, 9, 25, 0, 0, time.UTC).UnixMilli()
+	t0930 := time.Date(2026, 12, 27, 9, 30, 0, 0, time.UTC).UnixMilli()
+	t0935 := time.Date(2026, 12, 27, 9, 35, 0, 0, time.UTC).UnixMilli()
+
+	for _, sub := range []struct{ id, name string }{
+		{"seat-a", "Seat A"},
+		{"seat-b", "Seat B"},
+	} {
+		doJSON(t, http.MethodPut, ts.URL+"/api/v1/subscriptions/"+sub.id, api.SubscriptionDTO{
+			ID: sub.id, Name: sub.name, ProviderID: "claude", PlanName: "Max 20x",
+			BillingMode: "fixed_recurring", Currency: "USD", MonthlyFeeMicros: 200_000_000,
+			BillingFrequency: "monthly", BillingAnchorDay: 1, ActivatedAtMs: t0900 - 86400_000,
+			CostProvenance: "configured_recurring", AllocationMethod: "api_equivalent",
+		}, nil)
+	}
+
+	// 1. 09:00: Account reports 89% remaining (11% used) without subscription
+	u11 := 11.0
+	var b1 struct {
+		Recorded           int      `json:"recorded"`
+		ResolvedAccountIDs []string `json:"resolved_account_ids"`
+	}
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/quotas/batch", map[string]any{
+		"snapshots": []api.QuotaSnapshotDTO{
+			{
+				ProxyInstanceID: "proxy-primary",
+				ProviderID:      "claude",
+				AuthID:          "auth-a02-seat",
+				AuthIndex:       "idx-a02",
+				AccountLabel:    "a02@example.com",
+				ObservedAtMs:    t0900,
+				WindowKind:      "rolling_5h",
+				ModelScope:      "*",
+				Provenance:      "provider_reported",
+				UtilizationPct:  &u11,
+				UnitLabel:       "percent",
+			},
+		},
+	}, &b1)
+	if b1.Recorded != 1 || len(b1.ResolvedAccountIDs) != 1 || b1.ResolvedAccountIDs[0] == "" {
+		t.Fatalf("expected 1 recorded 09:00 snapshot, got %+v", b1)
+	}
+	acctID := b1.ResolvedAccountIDs[0]
+
+	// 2. 09:15: Assign account to Seat A effective at 09:15 (backfill_unlinked=false)
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/upstream-accounts/"+acctID+"/subscription-link", map[string]any{
+		"subscription_id":   "seat-a",
+		"effective_mode":    "custom",
+		"effective_from_ms": t0915,
+		"backfill_unlinked": false,
+	}, nil)
+
+	// 3. 09:20 reload (before new observation): 09:00 snapshot MUST remain historically unassigned!
+	var qReload struct {
+		Quotas []api.QuotaSnapshotDTO `json:"quotas"`
+	}
+	doJSON(t, http.MethodGet, ts.URL+"/api/v1/quotas", nil, &qReload)
+	if len(qReload.Quotas) != 1 {
+		t.Fatalf("expected 1 quota snapshot, got %d", len(qReload.Quotas))
+	}
+	if qReload.Quotas[0].SubscriptionID != "" {
+		t.Fatalf("A02 failure: 09:00 snapshot must remain unassigned, got subscription_id=%q", qReload.Quotas[0].SubscriptionID)
+	}
+
+	// Verify effective_from boundary: delayed 09:10 snapshot (before 09:15) stays unassigned even if caller tags seat-a
+	u15 := 15.0
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/quotas/batch", map[string]any{
+		"snapshots": []api.QuotaSnapshotDTO{
+			{
+				ProxyInstanceID:   "proxy-primary",
+				UpstreamAccountID: acctID,
+				SubscriptionID:    "seat-a",
+				ProviderID:        "claude",
+				ObservedAtMs:      t0910,
+				WindowKind:        "rolling_7d",
+				ModelScope:        "*",
+				UtilizationPct:    &u15,
+				UnitLabel:         "percent",
+			},
+		},
+	}, nil)
+	var subAt0910 sql.NullString
+	_ = store.SQL.QueryRowContext(ctx, `SELECT subscription_id FROM quota_snapshots WHERE upstream_account_id = ? AND observed_at = ?`, acctID, t0910).Scan(&subAt0910)
+	if subAt0910.Valid && subAt0910.String != "" {
+		t.Fatalf("A02 boundary failure: 09:10 observation predating 09:15 link must stay unassigned, got %q", subAt0910.String)
+	}
+
+	// 4. 09:20: New observation belongs to Seat A
+	u26 := 26.0
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/quotas/batch", map[string]any{
+		"snapshots": []api.QuotaSnapshotDTO{
+			{
+				ProxyInstanceID:   "proxy-primary",
+				UpstreamAccountID: acctID,
+				ProviderID:        "claude",
+				ObservedAtMs:      t0920,
+				WindowKind:        "rolling_5h",
+				ModelScope:        "*",
+				UtilizationPct:    &u26,
+				UnitLabel:         "percent",
+			},
+		},
+	}, nil)
+	var subAt0900, subAt0920 sql.NullString
+	_ = store.SQL.QueryRowContext(ctx, `SELECT subscription_id FROM quota_snapshots WHERE upstream_account_id = ? AND observed_at = ?`, acctID, t0900).Scan(&subAt0900)
+	_ = store.SQL.QueryRowContext(ctx, `SELECT subscription_id FROM quota_snapshots WHERE upstream_account_id = ? AND observed_at = ?`, acctID, t0920).Scan(&subAt0920)
+	if subAt0900.Valid && subAt0900.String != "" {
+		t.Fatalf("A02 failure: 09:00 snapshot should still be unassigned before explicit backfill, got %q", subAt0900.String)
+	}
+	if !subAt0920.Valid || subAt0920.String != "seat-a" {
+		t.Fatalf("A02 failure: 09:20 observation must belong to seat-a, got %v", subAt0920)
+	}
+
+	// 5. Explicit retrospective assignment (first_activity + backfill_unlinked=true) reconciles 09:00 & 09:10 to seat-a WITHOUT duplication!
+	var countBeforeRetro int
+	_ = store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM quota_snapshots WHERE upstream_account_id = ?`, acctID).Scan(&countBeforeRetro)
+	var retroResp struct {
+		EffectiveFromMs  int64 `json:"effective_from_ms"`
+		BackfilledQuotas int64 `json:"backfilled_quotas"`
+	}
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/upstream-accounts/"+acctID+"/subscription-link", map[string]any{
+		"subscription_id":   "seat-a",
+		"effective_mode":    "first_activity",
+		"backfill_unlinked": true,
+	}, &retroResp)
+	if retroResp.EffectiveFromMs != t0900 {
+		t.Fatalf("expected first_activity effective_from=%d, got %d", t0900, retroResp.EffectiveFromMs)
+	}
+	if retroResp.BackfilledQuotas != 2 {
+		t.Fatalf("expected 2 earlier quota snapshots reconciled, got %d", retroResp.BackfilledQuotas)
+	}
+	var countAfterRetro, unlinkedAfterRetro, linkCountAfterRetro int
+	_ = store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM quota_snapshots WHERE upstream_account_id = ?`, acctID).Scan(&countAfterRetro)
+	_ = store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM quota_snapshots WHERE upstream_account_id = ? AND subscription_id IS NULL`, acctID).Scan(&unlinkedAfterRetro)
+	_ = store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_subscription_links WHERE upstream_account_id = ?`, acctID).Scan(&linkCountAfterRetro)
+	if countAfterRetro != countBeforeRetro || unlinkedAfterRetro != 0 || linkCountAfterRetro != 1 {
+		t.Fatalf("A02 retrospective failure: before=%d after=%d unlinked=%d links=%d", countBeforeRetro, countAfterRetro, unlinkedAfterRetro, linkCountAfterRetro)
+	}
+
+	// 6. Verify effective_to boundary: reassign to Seat B at 09:30 -> 09:25 resolves to Seat A, 09:35 resolves to Seat B!
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/upstream-accounts/"+acctID+"/subscription-link", map[string]any{
+		"subscription_id":   "seat-b",
+		"effective_mode":    "custom",
+		"effective_from_ms": t0930,
+		"backfill_unlinked": false,
+	}, nil)
+	u30 := 30.0
+	u40 := 40.0
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/quotas/batch", map[string]any{
+		"snapshots": []api.QuotaSnapshotDTO{
+			{ProxyInstanceID: "proxy-primary", UpstreamAccountID: acctID, ProviderID: "claude", ObservedAtMs: t0925, WindowKind: "rolling_5h", ModelScope: "*", UtilizationPct: &u30, UnitLabel: "percent"},
+			{ProxyInstanceID: "proxy-primary", UpstreamAccountID: acctID, ProviderID: "claude", ObservedAtMs: t0935, WindowKind: "rolling_5h", ModelScope: "*", UtilizationPct: &u40, UnitLabel: "percent"},
+		},
+	}, nil)
+	var subAt0925, subAt0935 sql.NullString
+	_ = store.SQL.QueryRowContext(ctx, `SELECT subscription_id FROM quota_snapshots WHERE upstream_account_id = ? AND observed_at = ?`, acctID, t0925).Scan(&subAt0925)
+	_ = store.SQL.QueryRowContext(ctx, `SELECT subscription_id FROM quota_snapshots WHERE upstream_account_id = ? AND observed_at = ?`, acctID, t0935).Scan(&subAt0935)
+	if !subAt0925.Valid || subAt0925.String != "seat-a" {
+		t.Fatalf("A02 effective_to failure: 09:25 must resolve to seat-a, got %v", subAt0925)
+	}
+	if !subAt0935.Valid || subAt0935.String != "seat-b" {
+		t.Fatalf("A02 effective_to failure: 09:35 must resolve to seat-b, got %v", subAt0935)
+	}
+
+	// Overlapping retrospective link into closed Seat A interval (09:20 < Seat A effective_to 09:30) MUST be rejected with HTTP 409!
+	conflictBody, _ := json.Marshal(map[string]any{
+		"subscription_id":   "seat-b",
+		"effective_mode":    "custom",
+		"effective_from_ms": t0920,
+		"backfill_unlinked": true,
+	})
+	conflictResp, err := http.Post(ts.URL+"/api/v1/upstream-accounts/"+acctID+"/subscription-link", "application/json", bytes.NewReader(conflictBody))
+	if err != nil {
+		t.Fatalf("conflict post: %v", err)
+	}
+	defer conflictResp.Body.Close()
+	if conflictResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected HTTP 409 for overlap into closed historical link, got %d", conflictResp.StatusCode)
+	}
+}
+
 func TestQuotaUnifiedHeaders_PostgresMigrationAndBackfill(t *testing.T) {
 	dsn := os.Getenv("ANALYTICS_TEST_PG_DSN")
 	if dsn == "" {

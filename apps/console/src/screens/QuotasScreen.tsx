@@ -202,7 +202,13 @@ export const QuotasScreen: React.FC = () => {
   );
 
   const activeProxyInstanceId = instanceResolution.instanceId;
-  const instanceAmbiguous = hasAnalytics && instanceResolution.status === 'ambiguous';
+  const instanceBlocked = hasAnalytics && instanceResolution.status !== 'resolved';
+  const showProxyBindingControl =
+    dataMode === 'live' &&
+    hasAnalytics &&
+    (instanceResolution.candidates.length > 1 ||
+      Boolean(explicitInstanceId) ||
+      instanceResolution.status !== 'resolved');
 
   const handleBackfillFromHeaders = async () => {
     if (!hasAnalytics) return;
@@ -241,7 +247,7 @@ export const QuotasScreen: React.FC = () => {
       const results = await coordinatorRef.current.refreshCredentials(
         mgmtAdapter,
         selectedFiles,
-        hasAnalytics && !instanceAmbiguous ? liveUpstreamAccounts : [],
+        hasAnalytics && !instanceBlocked ? liveUpstreamAccounts : [],
         {
           proxyInstanceId: activeProxyInstanceId,
           force: true,
@@ -262,12 +268,15 @@ export const QuotasScreen: React.FC = () => {
 
       let persistedNote = '';
       const reconciledPairs = new Map<string, string>(); // tempKey -> canonical upstream_account_id
+      const persistedCanonKeys = new Set<string>();
 
       if (hasAnalytics && freshWithOrigin.length > 0) {
-        if (instanceAmbiguous) {
-          // Q03: Block ambiguous persistence writes while retaining read-only visibility!
+        if (instanceBlocked) {
+          // Q03 + A01: Block persistence writes when instance is ambiguous, stale, or conflicting!
           persistedNote =
-            ' Persistence blocked: bind this management connection to a specific proxy instance above to persist snapshots.';
+            instanceResolution.status === 'binding_conflict' || instanceResolution.status === 'stale_binding'
+              ? ' Persistence blocked: clear or update the stale/conflicting proxy instance binding above before persisting snapshots.'
+              : ' Persistence blocked: bind this management connection to a specific proxy instance above to persist snapshots.';
         } else {
           const batchRes = await analyticsClient.recordQuotaSnapshotsBatch(
             freshWithOrigin.map((x) => x.snap)
@@ -277,6 +286,7 @@ export const QuotasScreen: React.FC = () => {
             const canonId = resolvedIds[i];
             if (canonId) {
               reconciledPairs.set(freshWithOrigin[i].tempKey, canonId);
+              persistedCanonKeys.add(`acct:${canonId}`);
               coordinatorRef.current.reconcileAccountId(freshWithOrigin[i].tempKey, canonId);
             }
           }
@@ -311,13 +321,6 @@ export const QuotasScreen: React.FC = () => {
         }
         for (const r of results) {
           const canonId = reconciledPairs.get(r.credentialKey) ?? r.upstreamAccountId;
-          const canonKey = computeCanonicalAccountKey({
-            upstreamAccountId: canonId,
-            proxyInstanceId: r.proxyInstanceId || activeProxyInstanceId,
-            providerId: r.providerId,
-            fileName: r.credentialName,
-            reconciledMap,
-          });
           const key = canonId ? `acct:${canonId}` : r.credentialKey;
           next[key] = {
             ...r,
@@ -326,14 +329,13 @@ export const QuotasScreen: React.FC = () => {
               canonId ? { ...s, upstream_account_id: canonId } : s
             ),
           };
-          void canonKey;
         }
         return next;
       });
 
-      if (hasAnalytics && !instanceAmbiguous && freshWithOrigin.length > 0) {
+      if (hasAnalytics && !instanceBlocked && freshWithOrigin.length > 0) {
         // Reload authoritative stored quotas + upstream accounts from Analytics and clear
-        // superseded temporary liveRefreshSnapshots so ZERO duplicate rows can ever appear!
+        // superseded temporary liveRefreshSnapshots so stored server attribution is authoritative (Q01 + A02)!
         await Promise.all([loadStoredQuotas(), refreshLive()]);
         setLiveRefreshSnapshots((prev) =>
           prev
@@ -345,11 +347,15 @@ export const QuotasScreen: React.FC = () => {
                 authId: s.auth_id,
                 authIndex: s.auth_index,
                 accountId: s.account_id,
+                reconciledMap,
               });
               const resolved = reconciledPairs.get(tempK);
               return resolved ? { ...s, upstream_account_id: resolved } : s;
             })
-            .filter((s) => Boolean(s.upstream_account_id))
+            .filter((s) => {
+              if (!s.upstream_account_id) return false;
+              return !persistedCanonKeys.has(`acct:${s.upstream_account_id}`);
+            })
         );
       } else {
         // Management-only or ambiguous read-only preview: store merged snapshots under ONE canonical key
@@ -450,7 +456,7 @@ export const QuotasScreen: React.FC = () => {
         refreshResults: dataMode === 'synthetic' ? {} : refreshResults,
         reconciledKeys: coordinatorRef.current.getReconciledMap(),
         activeProxyInstanceId,
-        instanceAmbiguous,
+        instanceAmbiguous: instanceBlocked,
         nowMs,
       }),
     [
@@ -465,7 +471,7 @@ export const QuotasScreen: React.FC = () => {
       refreshResults,
       reconcileVersion,
       activeProxyInstanceId,
-      instanceAmbiguous,
+      instanceBlocked,
       nowMs,
     ]
   );
@@ -645,14 +651,17 @@ export const QuotasScreen: React.FC = () => {
           </Text>
         </Flex>
         <Flex alignItems="center" gap="spacing-2" wrap="wrap">
-          {dataMode === 'live' && hasAnalytics && instanceResolution.candidates.length > 1 && (
+          {showProxyBindingControl && (
             <Select
               size="s"
               label="Proxy instance"
               value={[explicitInstanceId || (instanceResolution.status === 'resolved' ? instanceResolution.instanceId : '')]}
               onUpdate={(v) => handleBindProxyInstance(v[0] ?? '')}
               options={[
-                { value: '', content: 'Auto-detect (requires unambiguous match)' },
+                { value: '', content: 'Auto-detect (recommended)' },
+                ...(explicitInstanceId && !instanceResolution.candidates.includes(explicitInstanceId)
+                  ? [{ value: explicitInstanceId, content: `${explicitInstanceId} (obsolete binding)` }]
+                  : []),
                 ...instanceResolution.candidates.map((id) => ({ value: id, content: id })),
               ]}
             />
@@ -683,13 +692,45 @@ export const QuotasScreen: React.FC = () => {
         </Flex>
       </Flex>
 
-      {instanceAmbiguous && (
+      {instanceBlocked && (
         <Alert
           theme="warning"
-          title="Multiple proxy instances detected — persistence writes blocked until bound"
+          title={
+            instanceResolution.status === 'binding_conflict'
+              ? 'Saved proxy binding conflicts with connected proxy — persistence writes blocked'
+              : instanceResolution.status === 'stale_binding'
+              ? 'Saved proxy binding is obsolete — persistence writes blocked'
+              : 'Multiple proxy instances detected — persistence writes blocked until bound'
+          }
           message={
             instanceResolution.reason ??
-            'Select the proxy instance matching this Management API connection above to enable quota persistence. Read-only inspection remains available.'
+            'Select or clear the proxy instance binding above to enable quota persistence. Read-only inspection remains available.'
+          }
+          actions={
+            instanceResolution.suggestedInstanceId || explicitInstanceId ? (
+              <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+                {instanceResolution.suggestedInstanceId && (
+                  <Button
+                    view="action"
+                    size="s"
+                    onClick={() => handleBindProxyInstance(instanceResolution.suggestedInstanceId!)}
+                    data-testid="use-suggested-proxy-btn"
+                  >
+                    Use {instanceResolution.suggestedInstanceId}
+                  </Button>
+                )}
+                {explicitInstanceId && (
+                  <Button
+                    view="outlined"
+                    size="s"
+                    onClick={() => handleBindProxyInstance('')}
+                    data-testid="clear-proxy-binding-btn"
+                  >
+                    Clear saved binding
+                  </Button>
+                )}
+              </Flex>
+            ) : undefined
           }
         />
       )}

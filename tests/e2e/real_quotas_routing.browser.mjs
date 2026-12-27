@@ -534,7 +534,24 @@ async function main() {
     assert.ok(reloadedText.includes('65% left'), 'Expected Codex 65% left preserved after reload from SQLite');
     assert.ok(reloadedText.includes('72% left'), 'Expected Antigravity 72% left preserved after reload from SQLite');
 
-    // 5. Assign idle Claude credential to sub-claude-09 -> standalone unassigned row MUST disappear (3 -> 2)!
+    // 5. A01: Inject obsolete sessionStorage binding (proxy replacement at same URL) with single candidate ->
+    //    must detect stale binding, block persistence, and allow clearing even with only 1 candidate!
+    await cdp.evalJS(`(() => {
+      window.sessionStorage.setItem(${JSON.stringify(`cpa_proxy_instance_binding::${proxyBase}`)}, 'old-replaced-proxy');
+      window.location.reload();
+    })()`);
+    await sleep(800);
+    const staleBindingText = await cdp.waitForText('Saved proxy binding is obsolete — persistence writes blocked');
+    assert.ok(staleBindingText.includes('old-replaced-proxy'), 'A01: Expected obsolete binding name surfaced');
+    // Click Clear saved binding (available even though only 1 candidate exists!)
+    await cdp.evalJS(`document.querySelector('[data-testid="clear-proxy-binding-btn"]').click()`);
+    await sleep(300);
+    const clearedBindingText = await cdp.evalJS('document.body.innerText');
+    assert.ok(!clearedBindingText.includes('Saved proxy binding is obsolete'), 'A01: Clearing saved binding must remove warning immediately');
+    assert.ok(clearedBindingText.includes('Instance: proxy-prod-01'), 'A01: Must resolve back to proxy-prod-01 after clearing');
+
+    // 6. A02: Assign idle Claude credential to sub-claude-09 effective NOW (backfill_unlinked: false) ->
+    //    earlier 89% snapshot MUST remain historically unassigned on reload!
     const persistedAccts = await apiReq(analyticsBase, analyticsToken, 'GET', '/api/v1/upstream-accounts');
     const idleClaudeAcct = persistedAccts.accounts.find((a) => a.auth_id === 'auth-claude-idle-09');
     assert.ok(idleClaudeAcct, 'Expected idle Claude account in real SQLite');
@@ -543,14 +560,32 @@ async function main() {
 
     await apiReq(analyticsBase, analyticsToken, 'POST', `/api/v1/upstream-accounts/${idleClaudeAcct.id}/subscription-link`, {
       subscription_id: 'sub-claude-09',
+      effective_mode: 'now',
+      backfill_unlinked: false,
+    });
+    await cdp.evalJS('window.location.reload()');
+    await sleep(800);
+    const postNowLinkText = await cdp.waitForText('Unassigned & Idle Credentials (3 of 3)');
+    assert.ok(postNowLinkText.includes('Paid Subscriptions (14 of 14)'), 'A02: Expected 14 paid subscriptions');
+    const seat9CardBeforeBackfill = await cdp.evalJS(`document.querySelector('[data-testid="quota-seat-card-sub:sub-claude-09"]')?.innerText || ''`);
+    assert.ok(
+      !seat9CardBeforeBackfill.includes('89% left') && seat9CardBeforeBackfill.includes('Awaiting refresh'),
+      `A02: Seat 9 must NOT retroactively inherit earlier 89% snapshot before explicit backfill:\n${seat9CardBeforeBackfill}`
+    );
+
+    // 7. A02: Explicit retrospective assignment (first_activity + backfill_unlinked: true) ->
+    //    reconciles earlier 89% snapshot onto sub-claude-09 and removes unassigned row (3 -> 2) with ZERO duplication!
+    await apiReq(analyticsBase, analyticsToken, 'POST', `/api/v1/upstream-accounts/${idleClaudeAcct.id}/subscription-link`, {
+      subscription_id: 'sub-claude-09',
       effective_mode: 'first_activity',
       backfill_unlinked: true,
     });
     await cdp.evalJS('window.location.reload()');
     await sleep(800);
     const postLinkText = await cdp.waitForText('Unassigned & Idle Credentials (2 of 2)');
-    assert.ok(postLinkText.includes('Paid Subscriptions (14 of 14)'), 'Expected 14 paid subscriptions after idle assignment');
-    assert.ok(postLinkText.includes('89% left'), 'Expected assigned idle Claude quota now attached to sub-claude-09');
+    assert.ok(postLinkText.includes('Paid Subscriptions (14 of 14)'), 'Expected 14 paid subscriptions after retrospective assignment');
+    const seat9CardAfterBackfill = await cdp.evalJS(`document.querySelector('[data-testid="quota-seat-card-sub:sub-claude-09"]')?.innerText || ''`);
+    assert.ok(seat9CardAfterBackfill.includes('89% left'), `A02: Expected 89% left on Seat 9 after explicit retrospective backfill:\n${seat9CardAfterBackfill}`);
 
     // 5. Inspect #/routing & #/plugins -> ZERO proxy mutations!
     await cdp.evalJS(`window.location.hash = '#/routing'`);

@@ -563,3 +563,64 @@ test('Q03: Two proxies sharing identical credentials, different subscriptions & 
   const tempKey = computeCanonicalAccountKey({ proxyInstanceId: 'proxy-eu', providerId: 'codex', authId: 'idle-1' });
   assert.equal(coord.reconcileAccountId(tempKey, 'acct-codex-canon'), 'acct:acct-codex-canon');
 });
+
+test('A01: Proxy replacement at same URL detects obsolete/conflicting sessionStorage bindings and never persists to stale instance', () => {
+  // Exact A01 reproduction:
+  // Stored binding = old-proxy, Management plugin instance = current-proxy, Known collectors = [current-proxy]
+  const conflict = resolveActiveProxyInstance({
+    explicitInstanceId: 'old-proxy',
+    managementPluginInstanceId: 'current-proxy',
+    collectorInstanceIds: ['current-proxy'],
+  });
+  assert.equal(conflict.status, 'binding_conflict');
+  assert.equal(conflict.instanceId, '', 'Must NEVER silently resolve to old-proxy');
+  assert.equal(conflict.invalidBindingId, 'old-proxy');
+  assert.equal(conflict.suggestedInstanceId, 'current-proxy');
+  assert.deepEqual(conflict.candidates, ['current-proxy']);
+
+  // Stale binding without plugin config (single known collector after proxy replacement)
+  const staleSingle = resolveActiveProxyInstance({
+    explicitInstanceId: 'old-proxy',
+    collectorInstanceIds: ['current-proxy'],
+  });
+  assert.equal(staleSingle.status, 'stale_binding');
+  assert.equal(staleSingle.instanceId, '');
+  assert.equal(staleSingle.invalidBindingId, 'old-proxy');
+  assert.equal(staleSingle.suggestedInstanceId, 'current-proxy');
+  assert.deepEqual(staleSingle.candidates, ['current-proxy']);
+
+  // Authoritative plugin conflict even when saved binding still exists in known collectors (two proxies)
+  const conflictMulti1 = resolveActiveProxyInstance({
+    explicitInstanceId: 'proxy-us',
+    managementPluginInstanceId: 'proxy-eu',
+    collectorInstanceIds: ['proxy-us', 'proxy-eu'],
+  });
+  const conflictMulti2 = resolveActiveProxyInstance({
+    explicitInstanceId: 'proxy-us',
+    managementPluginInstanceId: 'proxy-eu',
+    collectorInstanceIds: ['proxy-eu', 'proxy-us'],
+  });
+  assert.equal(conflictMulti1.status, 'binding_conflict');
+  assert.equal(conflictMulti1.suggestedInstanceId, 'proxy-eu');
+  assert.deepEqual(conflictMulti1, conflictMulti2, 'Must preserve heartbeat-order independence');
+
+  // Clearing the stale binding resolves cleanly to current-proxy even with 1 candidate
+  const cleared = resolveActiveProxyInstance({
+    explicitInstanceId: '',
+    managementPluginInstanceId: 'current-proxy',
+    collectorInstanceIds: ['current-proxy'],
+  });
+  assert.equal(cleared.status, 'resolved');
+  assert.equal(cleared.instanceId, 'current-proxy');
+  assert.equal(cleared.source, 'management_config');
+
+  // Updating the explicit binding to current-proxy resolves cleanly
+  const corrected = resolveActiveProxyInstance({
+    explicitInstanceId: 'current-proxy',
+    managementPluginInstanceId: 'current-proxy',
+    collectorInstanceIds: ['current-proxy'],
+  });
+  assert.equal(corrected.status, 'resolved');
+  assert.equal(corrected.instanceId, 'current-proxy');
+  assert.equal(corrected.source, 'explicit_binding');
+});

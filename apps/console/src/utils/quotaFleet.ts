@@ -297,9 +297,14 @@ export function buildFleetQuotaModel(params: {
     }
   }
 
-  // Merge stored + live snapshots strictly by (canonicalAccountKey | window_kind | unit_label | model_scope)
-  const mergedSnapshotMap = new Map<string, { snap: QuotaSnapshotDTO; canonKey: string }>();
-  const addSnap = (q: QuotaSnapshotDTO) => {
+  // Merge stored + live snapshots strictly by (canonicalAccountKey | window_kind | unit_label | model_scope).
+  // A02: Preserve server-side historical attribution verbatim — NEVER fall back from a missing
+  // persisted subscription_id to the account's current active_subscription_id!
+  const mergedSnapshotMap = new Map<
+    string,
+    { snap: QuotaSnapshotDTO; canonKey: string; isStored: boolean }
+  >();
+  const addSnap = (q: QuotaSnapshotDTO, isStored: boolean) => {
     const canonKey = computeCanonicalAccountKey({
       upstreamAccountId: q.upstream_account_id,
       proxyInstanceId: q.proxy_instance_id || params.activeProxyInstanceId,
@@ -315,17 +320,24 @@ export function buildFleetQuotaModel(params: {
     const normalizedSnap: QuotaSnapshotDTO = {
       ...q,
       upstream_account_id: resolvedAcctId,
-      proxy_instance_id: q.proxy_instance_id || linkedAcct?.proxy_instance_id || params.activeProxyInstanceId || undefined,
-      subscription_id: q.subscription_id || linkedAcct?.active_subscription_id || undefined,
+      proxy_instance_id:
+        q.proxy_instance_id || linkedAcct?.proxy_instance_id || params.activeProxyInstanceId || undefined,
+      subscription_id: q.subscription_id || undefined,
     };
     const dedupKey = `${canonKey}|${normalizedSnap.window_kind}|${normalizedSnap.unit_label || 'percent'}|${normalizedSnap.model_scope || '*'}`;
     const prev = mergedSnapshotMap.get(dedupKey);
-    if (!prev || normalizedSnap.observed_at_ms >= prev.snap.observed_at_ms) {
-      mergedSnapshotMap.set(dedupKey, { snap: normalizedSnap, canonKey });
+    // Authoritative stored snapshots win over temporary live snapshots on timestamp ties.
+    const shouldReplace =
+      !prev ||
+      (prev.isStored && !isStored
+        ? normalizedSnap.observed_at_ms > prev.snap.observed_at_ms
+        : normalizedSnap.observed_at_ms >= prev.snap.observed_at_ms);
+    if (shouldReplace) {
+      mergedSnapshotMap.set(dedupKey, { snap: normalizedSnap, canonKey, isStored });
     }
   };
-  for (const q of params.storedQuotas) addSnap(q);
-  for (const q of params.liveRefreshSnapshots) addSnap(q);
+  for (const q of params.storedQuotas) addSnap(q, true);
+  for (const q of params.liveRefreshSnapshots) addSnap(q, false);
 
   // Build Paid Subscription rows FIRST (every registered subscription is ALWAYS present!)
   const subRowsMap = new Map<string, FleetSeatRow>();
@@ -449,8 +461,11 @@ export function buildFleetQuotaModel(params: {
       if (snap.upstream_account_id && !subRow.upstreamAccountIds.includes(snap.upstream_account_id)) {
         subRow.upstreamAccountIds.push(snap.upstream_account_id);
       }
-      // Once linked to a paid subscription, ensure no standalone unassigned row remains!
-      unassignedMap.delete(canonKey);
+      // Remove only an empty placeholder row; preserve any historical unassigned observations!
+      const existingUnassigned = unassignedMap.get(canonKey);
+      if (existingUnassigned && existingUnassigned.snapshots.length === 0) {
+        unassignedMap.delete(canonKey);
+      }
     } else {
       const acct = snap.upstream_account_id ? acctById.get(snap.upstream_account_id) : undefined;
       const credInfo = credInfoByCanonKey.get(canonKey);
@@ -487,7 +502,10 @@ export function buildFleetQuotaModel(params: {
       if (!subRow.matchingCredNames.includes(r.credentialName)) {
         subRow.matchingCredNames.push(r.credentialName);
       }
-      unassignedMap.delete(canonKey);
+      const existingUnassigned = unassignedMap.get(canonKey);
+      if (existingUnassigned && existingUnassigned.snapshots.length === 0) {
+        unassignedMap.delete(canonKey);
+      }
     } else {
       const keyForResult = params.reconciledKeys.get(r.credentialKey) ?? (resolvedAcctId ? `acct:${resolvedAcctId}` : r.credentialKey);
       const row = ensureUnassignedRow(keyForResult, {

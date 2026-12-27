@@ -61,33 +61,52 @@ export type QuotaRefreshOutcome =
   | 'error'
   | 'cached';
 
+export type ProxyInstanceResolutionStatus =
+  | 'resolved'
+  | 'ambiguous'
+  | 'stale_binding'
+  | 'binding_conflict';
+
 export type ProxyInstanceResolutionSource =
   | 'explicit_binding'
   | 'management_config'
   | 'server_id'
   | 'single_known_instance'
   | 'ambiguous_multiple'
+  | 'stale_explicit_binding'
+  | 'conflicting_explicit_binding'
   | 'local_only';
 
 export interface ProxyInstanceResolution {
-  status: 'resolved' | 'ambiguous';
+  status: ProxyInstanceResolutionStatus;
   instanceId: string;
   source: ProxyInstanceResolutionSource;
   candidates: string[];
+  /** Set when a saved explicit binding was rejected as stale or conflicting with authoritative evidence. */
+  invalidBindingId?: string;
+  /** Valid candidate suggested to replace a stale/conflicting binding when unambiguous. */
+  suggestedInstanceId?: string;
   reason?: string;
 }
 
 /**
  * Resolves the active proxy_instance_id for a Management API connection without
- * relying on heartbeat arrival order (`collectors[0]`) (Q03).
+ * relying on heartbeat arrival order (`collectors[0]`) (Q03 + A01).
  *
- * Precedence:
- *   1. Explicit operator binding for this management connection.
+ * Validation & Precedence:
+ *   1. Explicit operator binding for this management connection — VALIDATED against
+ *      current connection evidence:
+ *        - If the connected proxy's authoritative Usage Observer plugin reports a
+ *          different `managementPluginInstanceId`, returns `binding_conflict` (blocks writes).
+ *        - Else if known Analytics instances exist and the saved binding is NOT among
+ *          them, returns `stale_binding` (blocks writes; prevents persisting to an
+ *          obsolete instance after proxy replacement at the same URL).
+ *        - Otherwise resolves to the validated explicit binding.
  *   2. Authoritative instance ID read directly from the connected proxy's
- *      Usage Observer plugin config / health (`proxy_instance_id`).
+ *      Usage Observer plugin config (`proxy_instance_id`).
  *   3. Exact match of the proxy's `/server/server-id` against known instances.
  *   4. Single unambiguous known instance across collectors & upstream accounts.
- *   5. When >1 known instances exist with no binding or config match -> `ambiguous`
+ *   5. When >1 known instances exist with no valid binding or config match -> `ambiguous`
  *      (blocks persistence writes while preserving read-only visibility).
  */
 export function resolveActiveProxyInstance(params: {
@@ -97,7 +116,7 @@ export function resolveActiveProxyInstance(params: {
   collectorInstanceIds?: readonly string[];
   accountInstanceIds?: readonly string[];
 }): ProxyInstanceResolution {
-  const candidates = Array.from(
+  const knownInstances = Array.from(
     new Set(
       [...(params.collectorInstanceIds ?? []), ...(params.accountInstanceIds ?? [])]
         .map((id) => (id ?? '').trim())
@@ -105,8 +124,50 @@ export function resolveActiveProxyInstance(params: {
     )
   ).sort();
 
+  const fromPlugin = (params.managementPluginInstanceId ?? '').trim();
+  const serverId = (params.managementServerId ?? '').trim();
   const explicit = (params.explicitInstanceId ?? '').trim();
+
+  const candidates = Array.from(
+    new Set([...knownInstances, ...(fromPlugin ? [fromPlugin] : [])])
+  ).sort();
+
   if (explicit) {
+    // A01: Authoritative connected proxy plugin config overrides/flags a conflicting saved binding.
+    if (fromPlugin && explicit !== fromPlugin) {
+      const alsoMissing = knownInstances.length > 0 && !knownInstances.includes(explicit);
+      return {
+        status: 'binding_conflict',
+        instanceId: '',
+        source: 'conflicting_explicit_binding',
+        candidates,
+        invalidBindingId: explicit,
+        suggestedInstanceId: fromPlugin,
+        reason: alsoMissing
+          ? `Saved proxy binding "${explicit}" is no longer among known instances (${candidates.join(', ')}) and conflicts with the connected proxy's authoritative plugin instance "${fromPlugin}". Clear or update the binding before persisting quota snapshots.`
+          : `Saved proxy binding "${explicit}" conflicts with the connected proxy's authoritative plugin instance "${fromPlugin}". Clear or update the binding before persisting quota snapshots.`,
+      };
+    }
+
+    // A01: Saved binding that no longer exists among known Analytics candidates is stale.
+    if (!fromPlugin && knownInstances.length > 0 && !knownInstances.includes(explicit)) {
+      const suggested =
+        serverId && knownInstances.includes(serverId)
+          ? serverId
+          : knownInstances.length === 1
+          ? knownInstances[0]
+          : undefined;
+      return {
+        status: 'stale_binding',
+        instanceId: '',
+        source: 'stale_explicit_binding',
+        candidates,
+        invalidBindingId: explicit,
+        suggestedInstanceId: suggested,
+        reason: `Saved proxy binding "${explicit}" does not match any known proxy instance (${knownInstances.join(', ')}). Clear or update the binding before persisting quota snapshots.`,
+      };
+    }
+
     return {
       status: 'resolved',
       instanceId: explicit,
@@ -115,7 +176,6 @@ export function resolveActiveProxyInstance(params: {
     };
   }
 
-  const fromPlugin = (params.managementPluginInstanceId ?? '').trim();
   if (fromPlugin) {
     return {
       status: 'resolved',
@@ -125,8 +185,7 @@ export function resolveActiveProxyInstance(params: {
     };
   }
 
-  const serverId = (params.managementServerId ?? '').trim();
-  if (serverId && candidates.includes(serverId)) {
+  if (serverId && knownInstances.includes(serverId)) {
     return {
       status: 'resolved',
       instanceId: serverId,
@@ -135,22 +194,22 @@ export function resolveActiveProxyInstance(params: {
     };
   }
 
-  if (candidates.length === 1) {
+  if (knownInstances.length === 1) {
     return {
       status: 'resolved',
-      instanceId: candidates[0],
+      instanceId: knownInstances[0],
       source: 'single_known_instance',
       candidates,
     };
   }
 
-  if (candidates.length > 1) {
+  if (knownInstances.length > 1) {
     return {
       status: 'ambiguous',
       instanceId: '',
       source: 'ambiguous_multiple',
       candidates,
-      reason: `Multiple proxy instances (${candidates.join(', ')}) report to Analytics. Bind this management connection to a specific proxy instance before persisting quota snapshots.`,
+      reason: `Multiple proxy instances (${knownInstances.join(', ')}) report to Analytics. Bind this management connection to a specific proxy instance before persisting quota snapshots.`,
     };
   }
 
