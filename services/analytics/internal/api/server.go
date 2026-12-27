@@ -68,6 +68,7 @@ func NewServer(cfg config.Config, store *db.Store) *Server {
 	}
 	s.registerRoutes()
 	s.ensureRollupBackfillOnStartup()
+	s.ensureQuotaBackfillOnStartup()
 	return s
 }
 
@@ -142,12 +143,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/upstream-accounts/{id}/subscription-link/preview", s.handlePreviewLinkAccountSubscription)
 	s.mux.HandleFunc("POST /api/v1/upstream-accounts/{id}/subscription-link", s.handleLinkAccountSubscription)
 
-	// Rollup Migration Backfill Admin Endpoint (P0.1)
+	// Rollup & Quota Migration Backfill Admin Endpoints
 	s.mux.HandleFunc("POST /api/v1/admin/rollup-backfill", s.handleRunRollupBackfill)
+	s.mux.HandleFunc("POST /api/v1/admin/quota-backfill", s.handleRunQuotaBackfill)
 
-	// Quota Snapshots (H1.7)
+	// Quota Snapshots (H1.7 / Remaining Quota by Window)
 	s.mux.HandleFunc("GET /api/v1/quotas", s.handleListQuotas)
 	s.mux.HandleFunc("POST /api/v1/quotas", s.handleRecordQuotaSnapshot)
+	s.mux.HandleFunc("POST /api/v1/quotas/batch", s.handleRecordQuotaSnapshotBatch)
 
 	// Pricing, Automated Catalogue Sync & Auditable Repricing (UX-02.1)
 	s.mux.HandleFunc("GET /api/v1/pricing", s.handleListPricing)
@@ -333,16 +336,26 @@ type QuotaSnapshotDTO struct {
 	ID                int64    `json:"id,omitempty"`
 	UpstreamAccountID string   `json:"upstream_account_id"`
 	SubscriptionID    string   `json:"subscription_id,omitempty"`
+	SubscriptionName  string   `json:"subscription_name,omitempty"`
+	ProviderID        string   `json:"provider_id,omitempty"`
+	AccountLabel      string   `json:"account_label,omitempty"`
+	AuthID            string   `json:"auth_id,omitempty"`
+	AuthIndex         string   `json:"auth_index,omitempty"`
 	ObservedAtMs      int64    `json:"observed_at_ms"`
 	WindowKind        string   `json:"window_kind"`
 	ModelScope        string   `json:"model_scope"`
 	Provenance        string   `json:"provenance"` // provider_reported | local_count | estimated | unknown
 	UtilizationPct    *float64 `json:"utilization_pct"`
+	RemainingPct      *float64 `json:"remaining_pct"`
 	RemainingUnits    *int64   `json:"remaining_units"`
 	LimitUnits        *int64   `json:"limit_units"`
 	UnitLabel         string   `json:"unit_label"`
 	ResetsAtMs        *int64   `json:"resets_at_ms"`
 	RateLimited       bool     `json:"rate_limited"`
+	WindowStatus      string   `json:"window_status,omitempty"`
+	PlanType          string   `json:"plan_type,omitempty"`
+	WindowSeconds     *int64   `json:"window_seconds,omitempty"`
+	SourceEventID     *int64   `json:"source_event_id,omitempty"`
 	AgeMs             int64    `json:"age_ms"`
 	IsExpired         bool     `json:"is_expired"`
 	IsStale           bool     `json:"is_stale"`
@@ -805,51 +818,20 @@ func (s *Server) upsertRollupDelta(ctx context.Context, tx *sql.Tx, d *rollupDel
 	return execErr
 }
 
-// extractQuotaSnapshotsFromHeaders parses provider-reported rate-limit headers into quota_snapshots (H1.7).
-func (s *Server) recordHeaderQuotaSnapshot(ctx context.Context, tx *sql.Tx, acctID, subID string, observedAtMs int64, safeHeaders map[string]string, httpStatus int) {
-	if acctID == "" || len(safeHeaders) == 0 {
-		return
-	}
-	type candidate struct {
-		limitKey, remKey, resetKey, windowKind, unit string
-	}
-	candidates := []candidate{
-		{"anthropic-ratelimit-tokens-limit", "anthropic-ratelimit-tokens-remaining", "anthropic-ratelimit-tokens-reset", "rolling_tokens", "tokens"},
-		{"anthropic-ratelimit-requests-limit", "anthropic-ratelimit-requests-remaining", "anthropic-ratelimit-requests-reset", "rolling_requests", "requests"},
-		{"x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens", "rolling_tokens", "tokens"},
-		{"x-ratelimit-limit-requests", "x-ratelimit-remaining-requests", "x-ratelimit-reset-requests", "rolling_requests", "requests"},
-	}
-	for _, c := range candidates {
-		limStr, hasLim := safeHeaders[c.limitKey]
-		remStr, hasRem := safeHeaders[c.remKey]
-		if !hasLim || !hasRem {
-			continue
-		}
-		lim, err1 := strconv.ParseInt(strings.TrimSpace(limStr), 10, 64)
-		rem, err2 := strconv.ParseInt(strings.TrimSpace(remStr), 10, 64)
-		if err1 != nil || err2 != nil || lim <= 0 {
-			continue
-		}
-		util := math.Max(0, math.Min(100, float64(lim-rem)*100.0/float64(lim)))
-		var subNull sql.NullString
-		if subID != "" {
-			subNull = sql.NullString{String: subID, Valid: true}
-		}
-		var resetNull sql.NullInt64
-		if rs := strings.TrimSpace(safeHeaders[c.resetKey]); rs != "" {
-			if t, err := time.Parse(time.RFC3339, rs); err == nil {
-				resetNull = sql.NullInt64{Int64: t.UnixMilli(), Valid: true}
-			}
-		}
-		rl := 0
-		if httpStatus == 429 || rem == 0 {
-			rl = 1
-		}
-		_, _ = tx.ExecContext(ctx, s.store.Rebind(`
-			INSERT INTO quota_snapshots(upstream_account_id, subscription_id, observed_at, window_kind, model_scope, provenance, utilization_pct, remaining_units, limit_units, unit_label, resets_at, rate_limited)
-			VALUES(?, ?, ?, ?, '*', 'provider_reported', ?, ?, ?, ?, ?, ?)
-		`), acctID, subNull, observedAtMs, c.windowKind, util, rem, lim, c.unit, resetNull, rl)
-	}
+// recordHeaderQuotaSnapshot parses provider-reported rate-limit headers (including
+// Anthropic unified 5h/7d/monthly windows and generic request/token pairs) into
+// quota_snapshots, surfacing SQL errors instead of ignoring them.
+func (s *Server) recordHeaderQuotaSnapshot(
+	ctx context.Context,
+	tx *sql.Tx,
+	acctID, subID string,
+	observedAtMs int64,
+	sourceEventID *int64,
+	safeHeaders map[string]string,
+	httpStatus int,
+) error {
+	_, err := s.insertParsedHeaderQuotas(ctx, tx, acctID, subID, observedAtMs, sourceEventID, safeHeaders, httpStatus)
+	return err
 }
 
 func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSource string, events []IngestUsageEvent) (accepted, dedup, rejected int, err error) {
@@ -894,7 +876,7 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 	if s.store.Driver == "sqlite" {
 		insertQ = strings.Replace(insertQ, "INSERT INTO ", "INSERT OR IGNORE INTO ", 1)
 	} else {
-		insertQ = insertQ + " ON CONFLICT(proxy_instance_id, request_id) DO NOTHING"
+		insertQ = insertQ + " ON CONFLICT(proxy_instance_id, request_id) DO NOTHING RETURNING id"
 	}
 	insertQ = s.store.Rebind(insertQ)
 
@@ -1058,30 +1040,61 @@ func (s *Server) IngestEvents(ctx context.Context, defaultInstance, defaultSourc
 			}
 		}
 
-		res, execErr := tx.ExecContext(ctx, insertQ,
-			instID, ev.RequestID, ev.TraceID, ev.SelectionID, ev.SessionIDHash,
-			reqAt, now, src,
-			prov, ev.ExecutorType, acctNull, subNull,
-			ev.RequestedAlias, ev.ExecutedModel, ev.ResponseModel, isSubst, effort, tier, streamInt,
-			ev.ClientKeyHash, clientIdentID, harnessID, projectID, agentID, attrStatus,
-			ev.LatencyMs, ttftVal, failedInt, httpStatus, ev.FailureCategory,
-			string(breakdown.Quality), breakdown.InputUncachedTokens, breakdown.CacheReadTokens, breakdown.CacheWrite5mTokens, breakdown.CacheWrite1hTokens,
-			breakdown.OutputNonReasonTokens, breakdown.ReasoningTokens, breakdown.UnclassifiedTokens, breakdown.TotalTokens,
-			schedIDVal, schedVerVal, priced.PricingSource, priced.MatchReason, schedValAt, freshAtIngest,
-			string(priced.Status), priced.Currency, apiMicrosVal, meteredVal, string(headersJSON),
-		)
-		if execErr != nil {
-			return accepted, dedup, rejected, execErr
-		}
-		rowsAffected, _ := res.RowsAffected()
-		if rowsAffected == 0 {
-			dedup++
-			continue
+		var insertedEventID int64
+		if s.store.Driver == "sqlite" {
+			res, execErr := tx.ExecContext(ctx, insertQ,
+				instID, ev.RequestID, ev.TraceID, ev.SelectionID, ev.SessionIDHash,
+				reqAt, now, src,
+				prov, ev.ExecutorType, acctNull, subNull,
+				ev.RequestedAlias, ev.ExecutedModel, ev.ResponseModel, isSubst, effort, tier, streamInt,
+				ev.ClientKeyHash, clientIdentID, harnessID, projectID, agentID, attrStatus,
+				ev.LatencyMs, ttftVal, failedInt, httpStatus, ev.FailureCategory,
+				string(breakdown.Quality), breakdown.InputUncachedTokens, breakdown.CacheReadTokens, breakdown.CacheWrite5mTokens, breakdown.CacheWrite1hTokens,
+				breakdown.OutputNonReasonTokens, breakdown.ReasoningTokens, breakdown.UnclassifiedTokens, breakdown.TotalTokens,
+				schedIDVal, schedVerVal, priced.PricingSource, priced.MatchReason, schedValAt, freshAtIngest,
+				string(priced.Status), priced.Currency, apiMicrosVal, meteredVal, string(headersJSON),
+			)
+			if execErr != nil {
+				return accepted, dedup, rejected, execErr
+			}
+			rowsAffected, _ := res.RowsAffected()
+			if rowsAffected == 0 {
+				dedup++
+				continue
+			}
+			insertedEventID, _ = res.LastInsertId()
+		} else {
+			scanErr := tx.QueryRowContext(ctx, insertQ,
+				instID, ev.RequestID, ev.TraceID, ev.SelectionID, ev.SessionIDHash,
+				reqAt, now, src,
+				prov, ev.ExecutorType, acctNull, subNull,
+				ev.RequestedAlias, ev.ExecutedModel, ev.ResponseModel, isSubst, effort, tier, streamInt,
+				ev.ClientKeyHash, clientIdentID, harnessID, projectID, agentID, attrStatus,
+				ev.LatencyMs, ttftVal, failedInt, httpStatus, ev.FailureCategory,
+				string(breakdown.Quality), breakdown.InputUncachedTokens, breakdown.CacheReadTokens, breakdown.CacheWrite5mTokens, breakdown.CacheWrite1hTokens,
+				breakdown.OutputNonReasonTokens, breakdown.ReasoningTokens, breakdown.UnclassifiedTokens, breakdown.TotalTokens,
+				schedIDVal, schedVerVal, priced.PricingSource, priced.MatchReason, schedValAt, freshAtIngest,
+				string(priced.Status), priced.Currency, apiMicrosVal, meteredVal, string(headersJSON),
+			).Scan(&insertedEventID)
+			if errors.Is(scanErr, sql.ErrNoRows) {
+				dedup++
+				continue
+			}
+			if scanErr != nil {
+				return accepted, dedup, rejected, scanErr
+			}
 		}
 		accepted++
 
-		// H1.7: Capture provider-reported quota windows from upstream rate-limit headers
-		s.recordHeaderQuotaSnapshot(ctx, tx, acctID, resolvedSubID, reqAt, safeHeaders, httpStatus)
+		// Capture provider-reported quota windows from upstream rate-limit headers
+		var srcEvPtr *int64
+		if insertedEventID > 0 {
+			evIDCopy := insertedEventID
+			srcEvPtr = &evIDCopy
+		}
+		if qErr := s.recordHeaderQuotaSnapshot(ctx, tx, acctID, resolvedSubID, reqAt, srcEvPtr, safeHeaders, httpStatus); qErr != nil {
+			return accepted, dedup, rejected, qErr
+		}
 
 		// H1.5: Accumulate incremental hourly rollup delta in memory for this tx
 		bucket := (reqAt / hourMs) * hourMs
@@ -3834,15 +3847,104 @@ func (s *Server) handleAddSubscriptionCharge(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, dto)
 }
 
-// --- Quotas (H1.7) ---
+// --- Quotas (H1.7 / Remaining Quotas by Seat, Window & Model) ---
 
 func (s *Server) handleListQuotas(w http.ResponseWriter, r *http.Request) {
 	bySub := s.loadLatestQuotasBySubscription(r.Context())
 	out := []QuotaSnapshotDTO{}
-	for _, list := range bySub {
-		out = append(out, list...)
+	keys := make([]string, 0, len(bySub))
+	for k := range bySub {
+		keys = append(keys, k)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"quotas": out})
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, bySub[k]...)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].ObservedAtMs != out[j].ObservedAtMs {
+			return out[i].ObservedAtMs > out[j].ObservedAtMs
+		}
+		return out[i].ID > out[j].ID
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"quotas":         out,
+		"quota_backfill": s.GetQuotaBackfillStatus(r.Context()),
+	})
+}
+
+func (s *Server) insertManualQuotaSnapshot(ctx context.Context, tx *sql.Tx, dto QuotaSnapshotDTO) error {
+	if dto.UpstreamAccountID == "" || dto.WindowKind == "" {
+		return fmt.Errorf("upstream_account_id and window_kind are required")
+	}
+	if dto.UtilizationPct != nil {
+		u := *dto.UtilizationPct
+		if math.IsNaN(u) || math.IsInf(u, 0) || u < 0 || u > 100 {
+			return fmt.Errorf("utilization_pct must be a finite number in [0, 100]")
+		}
+	}
+	if dto.ObservedAtMs == 0 {
+		dto.ObservedAtMs = s.nowMs()
+	}
+	if dto.ModelScope == "" {
+		dto.ModelScope = "*"
+	}
+	if dto.Provenance == "" {
+		dto.Provenance = "provider_reported"
+	}
+	if dto.UnitLabel == "" {
+		dto.UnitLabel = "percent"
+	}
+
+	// Ensure non-secret upstream account exists if caller supplied idle credential metadata.
+	var existsID string
+	if err := tx.QueryRowContext(ctx, s.store.Rebind(`SELECT id FROM upstream_accounts WHERE id = ?`), dto.UpstreamAccountID).Scan(&existsID); errors.Is(err, sql.ErrNoRows) {
+		if dto.ProviderID != "" {
+			prov := strings.ToLower(strings.TrimSpace(dto.ProviderID))
+			s.ensureProxyInstance(ctx, tx, s.cfg.ProxyInstanceID, "management_refresh", dto.ObservedAtMs)
+			s.ensureProvider(ctx, tx, prov, dto.ObservedAtMs)
+			label := strings.TrimSpace(dto.AccountLabel)
+			if label == "" {
+				label = dto.UpstreamAccountID
+			}
+			_, insErr := tx.ExecContext(ctx, s.store.Rebind(`
+				INSERT INTO upstream_accounts(id, proxy_instance_id, provider_id, auth_id, auth_index, account_label, auth_type, status, first_seen_at)
+				VALUES(?, ?, ?, ?, ?, ?, 'oauth', 'active', ?)
+			`), dto.UpstreamAccountID, s.cfg.ProxyInstanceID, prov, dto.AuthID, dto.AuthIndex, label, dto.ObservedAtMs)
+			if insErr != nil {
+				return fmt.Errorf("register idle upstream account: %w", insErr)
+			}
+		}
+	}
+
+	resolvedSubID := strings.TrimSpace(dto.SubscriptionID)
+	if resolvedSubID == "" {
+		resolvedSubID = s.resolveSubscriptionForAccountAt(ctx, tx, dto.UpstreamAccountID, dto.ObservedAtMs)
+	}
+	var subNull sql.NullString
+	if resolvedSubID != "" {
+		subNull = sql.NullString{String: resolvedSubID, Valid: true}
+	}
+	var statusNull, planNull sql.NullString
+	if strings.TrimSpace(dto.WindowStatus) != "" {
+		statusNull = sql.NullString{String: strings.ToLower(strings.TrimSpace(dto.WindowStatus)), Valid: true}
+	}
+	if strings.TrimSpace(dto.PlanType) != "" {
+		planNull = sql.NullString{String: strings.TrimSpace(dto.PlanType), Valid: true}
+	}
+	rl := 0
+	if dto.RateLimited {
+		rl = 1
+	}
+	_, err := tx.ExecContext(ctx, s.store.Rebind(`
+		INSERT INTO quota_snapshots(
+			upstream_account_id, subscription_id, observed_at, window_kind, model_scope,
+			provenance, utilization_pct, remaining_units, limit_units, unit_label,
+			resets_at, rate_limited, window_status, plan_type, window_seconds
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), dto.UpstreamAccountID, subNull, dto.ObservedAtMs, dto.WindowKind, dto.ModelScope,
+		dto.Provenance, dto.UtilizationPct, dto.RemainingUnits, dto.LimitUnits, dto.UnitLabel,
+		dto.ResetsAtMs, rl, statusNull, planNull, dto.WindowSeconds)
+	return err
 }
 
 func (s *Server) handleRecordQuotaSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -3855,32 +3957,62 @@ func (s *Server) handleRecordQuotaSnapshot(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "upstream_account_id and window_kind are required"})
 		return
 	}
-	if dto.ObservedAtMs == 0 {
-		dto.ObservedAtMs = time.Now().UnixMilli()
-	}
-	if dto.ModelScope == "" {
-		dto.ModelScope = "*"
-	}
-	if dto.Provenance == "" {
-		dto.Provenance = "provider_reported"
-	}
-	var subNull sql.NullString
-	if dto.SubscriptionID != "" {
-		subNull = sql.NullString{String: dto.SubscriptionID, Valid: true}
-	}
-	rl := 0
-	if dto.RateLimited {
-		rl = 1
-	}
-	_, err := s.store.SQL.ExecContext(r.Context(), s.store.Rebind(`
-		INSERT INTO quota_snapshots(upstream_account_id, subscription_id, observed_at, window_kind, model_scope, provenance, utilization_pct, remaining_units, limit_units, unit_label, resets_at, rate_limited)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`), dto.UpstreamAccountID, subNull, dto.ObservedAtMs, dto.WindowKind, dto.ModelScope, dto.Provenance, dto.UtilizationPct, dto.RemainingUnits, dto.LimitUnits, dto.UnitLabel, dto.ResetsAtMs, rl)
+	tx, err := s.store.SQL.BeginTx(r.Context(), nil)
 	if err != nil {
+		internalError(w, "begin quota tx", err)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.insertManualQuotaSnapshot(r.Context(), tx, dto); err != nil {
+		if strings.Contains(err.Error(), "must be a finite") || strings.Contains(err.Error(), "required") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
 		internalError(w, "record quota snapshot", err)
 		return
 	}
+	if err := tx.Commit(); err != nil {
+		internalError(w, "commit quota tx", err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRecordQuotaSnapshotBatch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Snapshots []QuotaSnapshotDTO `json:"snapshots"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	if len(req.Snapshots) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recorded": 0})
+		return
+	}
+	tx, err := s.store.SQL.BeginTx(r.Context(), nil)
+	if err != nil {
+		internalError(w, "begin quota batch tx", err)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	recorded := 0
+	for _, dto := range req.Snapshots {
+		if err := s.insertManualQuotaSnapshot(r.Context(), tx, dto); err != nil {
+			if strings.Contains(err.Error(), "must be a finite") || strings.Contains(err.Error(), "required") {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			internalError(w, "record quota batch snapshot", err)
+			return
+		}
+		recorded++
+	}
+	if err := tx.Commit(); err != nil {
+		internalError(w, "commit quota batch tx", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recorded": recorded})
 }
 
 // --- Subscriptions, Pricing, Identities, Alerts, Backup, SSE ---
@@ -4715,71 +4847,124 @@ const quotaStaleAfterMs = int64(30 * 60 * 1000) // 30 minutes without refresh ->
 
 func (s *Server) loadLatestQuotasBySubscription(ctx context.Context) map[string][]QuotaSnapshotDTO {
 	nowMs := s.nowMs()
-	// UX-02.1 P1: Select the latest snapshot per (upstream_account_id, window_kind, unit_label, model_scope)
-	// ordered deterministically by (observed_at DESC, id DESC) so out-of-order replay with an older
-	// observed_at and higher id NEVER overwrites a fresher observation!
+	// Select the latest valid observation per (upstream_account_id, window_kind, unit_label, model_scope),
+	// ordered deterministically by event time (observed_at DESC), source_event_id DESC, then id DESC.
+	// Newer malformed/unknown observations never overwrite a valid observation.
 	rows, err := s.store.SQL.QueryContext(ctx, `
-		SELECT q.id, q.upstream_account_id, COALESCE(q.subscription_id,''), q.observed_at, q.window_kind,
+		SELECT q.id, q.upstream_account_id, COALESCE(q.subscription_id,''),
+		       COALESCE(sub.name,''), COALESCE(ua.provider_id,''), COALESCE(ua.account_label,''),
+		       COALESCE(ua.auth_id,''), COALESCE(ua.auth_index,''),
+		       q.observed_at, q.window_kind,
 		       q.model_scope, q.provenance, q.utilization_pct, q.remaining_units, q.limit_units,
-		       COALESCE(q.unit_label,''), q.resets_at, q.rate_limited
+		       COALESCE(q.unit_label,''), q.resets_at, q.rate_limited,
+		       COALESCE(q.window_status,''), COALESCE(q.plan_type,''), q.window_seconds, q.source_event_id
 		FROM quota_snapshots q
-		ORDER BY q.observed_at DESC, q.id DESC
+		LEFT JOIN upstream_accounts ua ON ua.id = q.upstream_account_id
+		LEFT JOIN subscriptions sub ON sub.id = q.subscription_id
+		ORDER BY q.observed_at DESC, COALESCE(q.source_event_id, 0) DESC, q.id DESC
 	`)
 	out := map[string][]QuotaSnapshotDTO{}
 	if err != nil {
 		return out
 	}
 	defer rows.Close()
+
 	type quotaKey struct {
 		acct, window, unit, scope string
 	}
-	seen := map[quotaKey]bool{}
+	validBest := map[quotaKey]QuotaSnapshotDTO{}
+	unknownBest := map[quotaKey]QuotaSnapshotDTO{}
+	keyOrder := []quotaKey{}
+	keySeen := map[quotaKey]bool{}
+
 	for rows.Next() {
 		var dto QuotaSnapshotDTO
 		var util sql.NullFloat64
-		var rem, lim, rst sql.NullInt64
+		var rem, lim, rst, winSec, srcEv sql.NullInt64
 		var rl int
-		if err := rows.Scan(&dto.ID, &dto.UpstreamAccountID, &dto.SubscriptionID, &dto.ObservedAtMs,
-			&dto.WindowKind, &dto.ModelScope, &dto.Provenance, &util, &rem, &lim, &dto.UnitLabel, &rst, &rl); err == nil {
-			k := quotaKey{
-				acct:   dto.UpstreamAccountID,
-				window: dto.WindowKind,
-				unit:   dto.UnitLabel,
-				scope:  dto.ModelScope,
-			}
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-			if util.Valid {
-				v := util.Float64
-				dto.UtilizationPct = &v
-			}
-			if rem.Valid {
-				v := rem.Int64
-				dto.RemainingUnits = &v
-			}
-			if lim.Valid {
-				v := lim.Int64
-				dto.LimitUnits = &v
-			}
-			if rst.Valid {
-				v := rst.Int64
-				dto.ResetsAtMs = &v
-			}
-			dto.RateLimited = rl != 0
-			dto.AgeMs = nowMs - dto.ObservedAtMs
-			if dto.AgeMs < 0 {
-				dto.AgeMs = 0
-			}
-			dto.IsExpired = dto.ResetsAtMs != nil && *dto.ResetsAtMs <= nowMs
-			dto.IsStale = !dto.IsExpired && dto.AgeMs > quotaStaleAfterMs
-			key := dto.SubscriptionID
-			if key == "" {
-				key = "_unassigned"
-			}
-			out[key] = append(out[key], dto)
+		if err := rows.Scan(
+			&dto.ID, &dto.UpstreamAccountID, &dto.SubscriptionID,
+			&dto.SubscriptionName, &dto.ProviderID, &dto.AccountLabel,
+			&dto.AuthID, &dto.AuthIndex,
+			&dto.ObservedAtMs, &dto.WindowKind,
+			&dto.ModelScope, &dto.Provenance, &util, &rem, &lim,
+			&dto.UnitLabel, &rst, &rl,
+			&dto.WindowStatus, &dto.PlanType, &winSec, &srcEv,
+		); err != nil {
+			continue
 		}
+		k := quotaKey{
+			acct:   dto.UpstreamAccountID,
+			window: dto.WindowKind,
+			unit:   dto.UnitLabel,
+			scope:  dto.ModelScope,
+		}
+		if !keySeen[k] {
+			keySeen[k] = true
+			keyOrder = append(keyOrder, k)
+		}
+		if util.Valid && !math.IsNaN(util.Float64) && !math.IsInf(util.Float64, 0) && util.Float64 >= 0 && util.Float64 <= 100 {
+			u := util.Float64
+			r := math.Round((100.0-u)*100.0) / 100.0
+			if r < 0 {
+				r = 0
+			}
+			if r > 100 {
+				r = 100
+			}
+			dto.UtilizationPct = &u
+			dto.RemainingPct = &r
+		}
+		if rem.Valid {
+			v := rem.Int64
+			dto.RemainingUnits = &v
+		}
+		if lim.Valid {
+			v := lim.Int64
+			dto.LimitUnits = &v
+		}
+		if rst.Valid {
+			v := rst.Int64
+			dto.ResetsAtMs = &v
+		}
+		if winSec.Valid {
+			v := winSec.Int64
+			dto.WindowSeconds = &v
+		}
+		if srcEv.Valid {
+			v := srcEv.Int64
+			dto.SourceEventID = &v
+		}
+		dto.RateLimited = rl != 0
+		dto.AgeMs = nowMs - dto.ObservedAtMs
+		if dto.AgeMs < 0 {
+			dto.AgeMs = 0
+		}
+		dto.IsExpired = dto.ResetsAtMs != nil && *dto.ResetsAtMs <= nowMs
+		dto.IsStale = !dto.IsExpired && dto.AgeMs > quotaStaleAfterMs
+
+		isValidObs := dto.UtilizationPct != nil || dto.RemainingUnits != nil
+		if isValidObs {
+			if _, exists := validBest[k]; !exists {
+				validBest[k] = dto
+			}
+		} else {
+			if _, exists := unknownBest[k]; !exists {
+				unknownBest[k] = dto
+			}
+		}
+	}
+
+	for _, k := range keyOrder {
+		dto, ok := validBest[k]
+		if !ok {
+			dto = unknownBest[k]
+		}
+		subKey := dto.SubscriptionID
+		if subKey == "" {
+			subKey = "_unassigned"
+		}
+		out[subKey] = append(out[subKey], dto)
 	}
 	return out
 }

@@ -47,7 +47,7 @@ function redactRemoteManagement(rm: unknown): Record<string, unknown> | undefine
 }
 
 export const ProvidersScreen: React.FC = () => {
-  const { dataMode, liveSummary, syntheticCatalog, mgmtAdapter, mgmtCaps } = useConsole();
+  const { dataMode, liveSummary, syntheticCatalog, mgmtAdapter, mgmtCaps, setRoute } = useConsole();
   const [liveConfig, setLiveConfig] = useState<Record<string, unknown> | null>(null);
 
   useEffect(() => {
@@ -143,14 +143,19 @@ export const ProvidersScreen: React.FC = () => {
     <Flex direction="column" gap="spacing-3">
       <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
         <Flex direction="column" gap="spacing-half">
-          <Text variant="header-2">Provider &amp; Routing Management</Text>
+          <Text variant="header-2">Provider Inventory &amp; Token Semantics</Text>
           <Text variant="body-1" color="secondary">
             Direct /v8/management provider pools, OAuth model aliases, and token accounting semantics
           </Text>
         </Flex>
-        <Label theme={mgmtCaps ? 'success' : 'info'} size="s">
-          {mgmtCaps ? `Connected: ${mgmtCaps.apiVersion.toUpperCase()} (${mgmtCaps.serverVersion ?? 'live'})` : 'Proxy management not connected'}
-        </Label>
+        <Flex alignItems="center" gap="spacing-2">
+          <Button view="outlined" size="s" onClick={() => setRoute('routing')}>
+            Open Routing Policy
+          </Button>
+          <Label theme={mgmtCaps ? 'success' : 'info'} size="s">
+            {mgmtCaps ? `Connected: ${mgmtCaps.apiVersion.toUpperCase()} (${mgmtCaps.serverVersion ?? 'live'})` : 'Proxy management not connected'}
+          </Label>
+        </Flex>
       </Flex>
 
       <div className="cpa-panel">

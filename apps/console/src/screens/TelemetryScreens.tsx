@@ -23,11 +23,13 @@ import {
   Plus,
   TriangleExclamation,
 } from '@gravity-ui/icons';
-import type { BillingPeriodDTO } from '@cliproxy-finops/analytics-contracts';
+import type { BillingPeriodDTO, QuotaSnapshotDTO } from '@cliproxy-finops/analytics-contracts';
 import { ConsoleChart, ConsoleTable, ProvenanceLabel, StateNotice } from '@cliproxy-finops/ui';
 import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import { generateLiveTickEvent } from '@cliproxy-finops/synthetic-data';
 import { useConsole } from '../state/consoleStore';
+import { QuotaWindowsPanel } from '../components/QuotaWindowsPanel';
+import { formatRemainingLabel, normalizeQuotaWindow, sortNormalizedWindows } from '../utils/quotaDisplay';
 
 export const LiveActivityScreen: React.FC = () => {
   const { dataMode, liveSSEEvents, syntheticSnapshot, syntheticSchedules } = useConsole();
@@ -195,11 +197,13 @@ export const SubscriptionsScreen: React.FC = () => {
   const [formError, setFormError] = useState<string | null>(null);
 
   const items = useMemo(() => {
+    const nowMs = Date.now();
     if (dataMode === 'live') {
       return (liveSummary?.subscriptions ?? []).map((s) => {
-        const topQuota = [...(s.quota_snapshots ?? [])].sort(
-          (a, b) => (b.utilization_pct ?? -1) - (a.utilization_pct ?? -1)
-        )[0];
+        const normWindows = sortNormalizedWindows(
+          (s.quota_snapshots ?? []).map((q) => normalizeQuotaWindow(q, nowMs))
+        ).filter((w) => !w.isGenericRateLimit);
+        const topQuota = normWindows[0];
         return {
           id: s.id,
           name: s.name,
@@ -216,8 +220,9 @@ export const SubscriptionsScreen: React.FC = () => {
           requests: s.requests,
           totalTokens: s.total_tokens,
           underutilized: s.underutilized,
-          highestQuotaPct: topQuota?.utilization_pct ?? null,
-          quotaProvenance: (topQuota?.provenance ?? 'unknown') as
+          quotaWindows: normWindows,
+          highestQuotaPct: topQuota?.utilizationPct ?? null,
+          quotaProvenance: (topQuota?.snapshot.provenance ?? 'unknown') as
             | 'provider_reported'
             | 'local_count'
             | 'estimated'
@@ -225,25 +230,46 @@ export const SubscriptionsScreen: React.FC = () => {
         };
       });
     }
-    return syntheticSnapshot.subscriptions.map((s) => ({
-      id: s.subscription.id,
-      name: s.subscription.name,
-      providerId: s.subscription.providerId,
-      planName: s.subscription.planName,
-      currency: s.subscription.currency ?? 'USD',
-      apiEquivCurrency: 'USD',
-      currencyMismatch: (s.subscription.currency ?? 'USD') !== 'USD' && s.apiEquivMicros > 0,
-      billingMode: s.subscription.billingMode,
-      actualMicros: s.actualExpenditureMicros,
-      apiEquivMicros: s.apiEquivMicros,
-      savingsMicros: s.savingsMicros as number | null,
-      breakEvenRatio: s.actualExpenditureMicros > 0 ? (s.breakEvenRatio ?? 0) : null,
-      requests: s.requests,
-      totalTokens: s.totalTokens,
-      underutilized: s.underutilized,
-      highestQuotaPct: s.highestQuotaPct,
-      quotaProvenance: s.highestQuotaProvenance,
-    }));
+    return syntheticSnapshot.subscriptions.map((s) => {
+      const snaps: QuotaSnapshotDTO[] = s.subscription.quotaWindows.map((qw) => ({
+        upstream_account_id: `acct-${s.subscription.id}`,
+        subscription_id: s.subscription.id,
+        provider_id: s.subscription.providerId,
+        observed_at_ms: nowMs - 45_000,
+        window_kind: qw.windowKind,
+        model_scope: qw.modelScope || '*',
+        provenance: qw.provenance,
+        utilization_pct: qw.utilizationPct,
+        remaining_pct: qw.utilizationPct != null ? 100 - qw.utilizationPct : null,
+        remaining_units: qw.remainingUnits ?? null,
+        limit_units: qw.limitUnits ?? null,
+        unit_label: qw.unitLabel || 'percent',
+        resets_at_ms: qw.resetsAtMs ?? null,
+        rate_limited: (qw.utilizationPct ?? 0) >= 100,
+      }));
+      return {
+        id: s.subscription.id,
+        name: s.subscription.name,
+        providerId: s.subscription.providerId,
+        planName: s.subscription.planName,
+        currency: s.subscription.currency ?? 'USD',
+        apiEquivCurrency: 'USD',
+        currencyMismatch: (s.subscription.currency ?? 'USD') !== 'USD' && s.apiEquivMicros > 0,
+        billingMode: s.subscription.billingMode,
+        actualMicros: s.actualExpenditureMicros,
+        apiEquivMicros: s.apiEquivMicros,
+        savingsMicros: s.savingsMicros as number | null,
+        breakEvenRatio: s.actualExpenditureMicros > 0 ? (s.breakEvenRatio ?? 0) : null,
+        requests: s.requests,
+        totalTokens: s.totalTokens,
+        underutilized: s.underutilized,
+        quotaWindows: sortNormalizedWindows(snaps.map((q) => normalizeQuotaWindow(q, nowMs))).filter(
+          (w) => !w.isGenericRateLimit
+        ),
+        highestQuotaPct: s.highestQuotaPct,
+        quotaProvenance: s.highestQuotaProvenance,
+      };
+    });
   }, [dataMode, liveSummary, syntheticSnapshot]);
 
   const handleSaveSubscription = async () => {
@@ -396,13 +422,31 @@ export const SubscriptionsScreen: React.FC = () => {
                   )}
                 </div>
                 <div className="cpa-kv-item">
-                  <Text variant="caption-2" color="secondary">Quota</Text>
-                  <Flex alignItems="center" gap="spacing-1">
-                    <Text variant="body-2" className="cpa-mono">
-                      {sub.highestQuotaPct === null ? '—' : `${Math.round(sub.highestQuotaPct)}%`}
-                    </Text>
-                    <ProvenanceLabel provenance={sub.quotaProvenance} />
-                  </Flex>
+                  <Text variant="caption-2" color="secondary">Remaining Quota</Text>
+                  {sub.quotaWindows.length === 0 ? (
+                    <Text variant="body-2" color="secondary">Unavailable</Text>
+                  ) : (
+                    <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+                      {sub.quotaWindows.slice(0, 3).map((w) => (
+                        <Label
+                          key={w.key}
+                          size="xs"
+                          theme={
+                            w.isExpired
+                              ? 'normal'
+                              : w.isStale
+                              ? 'warning'
+                              : w.isRejected || (w.remainingPct != null && w.remainingPct <= 15)
+                              ? 'danger'
+                              : 'success'
+                          }
+                        >
+                          {w.shortLabel}
+                          {w.modelScopeLabel ? `·${w.modelScopeLabel}` : ''}: {formatRemainingLabel(w)}
+                        </Label>
+                      ))}
+                    </Flex>
+                  )}
                 </div>
               </div>
             </div>
@@ -808,36 +852,11 @@ export const SubscriptionDetailScreen: React.FC = () => {
         </div>
         <div className="cpa-grid-even">
           <div className="cpa-panel">
-            <Text variant="subheader-2">Quota Windows &amp; Provenance</Text>
-            {liveQuotas.length === 0 ? (
-              <Text variant="body-1" color="secondary">
-                No live provider-reported quota snapshots observed yet for this seat. Unknown quota limits are never fabricated from token totals.
-              </Text>
-            ) : (
-              <Flex direction="column" gap="spacing-2">
-                {liveQuotas.map((qw, idx) => (
-                  <Flex key={`${qw.window_kind}-${qw.model_scope}-${idx}`} direction="column" gap="spacing-half">
-                    <Flex justifyContent="space-between" alignItems="center">
-                      <Text variant="body-1">
-                        {qw.window_kind} ({qw.unit_label || 'units'})
-                      </Text>
-                      <Flex alignItems="center" gap="spacing-1">
-                        <ProvenanceLabel provenance={qw.provenance} />
-                        <Text variant="caption-2" className="cpa-mono">
-                          {qw.utilization_pct == null ? 'Unknown' : `${Math.round(qw.utilization_pct)}%`}
-                        </Text>
-                      </Flex>
-                    </Flex>
-                    <div className="cpa-bar-track">
-                      <div
-                        className={(qw.utilization_pct ?? 0) >= 85 ? 'cpa-bar-fill-danger' : 'cpa-bar-fill-brand'}
-                        style={{ width: `${Math.min(100, qw.utilization_pct ?? 0)}%` }}
-                      />
-                    </div>
-                  </Flex>
-                ))}
-              </Flex>
-            )}
+            <Text variant="subheader-2">Remaining Quota Windows &amp; Provenance</Text>
+            <QuotaWindowsPanel
+              snapshots={liveQuotas}
+              emptyMessage="Unavailable — no live provider-reported quota snapshots observed yet for this seat. Missing allowances are never fabricated from billing cycles or token totals."
+            />
           </div>
           <div className="cpa-panel">
             <Text variant="subheader-2">Harness Cost Allocation Share</Text>

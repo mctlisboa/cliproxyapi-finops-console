@@ -6,6 +6,7 @@ import type {
   PricingScheduleDTO,
   PricingSyncRunDTO,
   PricingSyncStatusResponse,
+  QuotaBackfillStatus,
   QuotaSnapshotDTO,
   RepriceJobDTO,
   RepricePreviewResponse,
@@ -189,12 +190,28 @@ export class AnalyticsClient {
     );
   }
 
-  public listQuotas(): Promise<{ quotas: QuotaSnapshotDTO[] }> {
+  public listQuotas(): Promise<{
+    quotas: QuotaSnapshotDTO[];
+    quota_backfill?: QuotaBackfillStatus;
+  }> {
     return this.req('GET', '/api/v1/quotas');
   }
 
   public recordQuotaSnapshot(snapshot: QuotaSnapshotDTO): Promise<{ ok: boolean }> {
     return this.req('POST', '/api/v1/quotas', snapshot);
+  }
+
+  public recordQuotaSnapshotsBatch(
+    snapshots: QuotaSnapshotDTO[]
+  ): Promise<{ ok: boolean; recorded: number }> {
+    return this.req('POST', '/api/v1/quotas/batch', { snapshots });
+  }
+
+  public runQuotaBackfill(fullRescan = false): Promise<{
+    ok: boolean;
+    quota_backfill: QuotaBackfillStatus;
+  }> {
+    return this.req('POST', '/api/v1/admin/quota-backfill', { full_rescan: fullRescan });
   }
 
   public listPricing(options?: {

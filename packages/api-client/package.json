@@ -11,7 +11,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit",
-    "test": "node --test --experimental-strip-types ./src/adapter.test.ts"
+    "test": "node --test --experimental-strip-types ./src/adapter.test.ts ./src/quotaRefresh.test.ts"
   },
   "dependencies": {
     "@cliproxy-finops/analytics-contracts": "workspace:*"

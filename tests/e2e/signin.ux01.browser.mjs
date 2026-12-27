@@ -575,7 +575,7 @@ async function run() {
     console.log('[UX-01 10/14] Management-only -> invalid replacement preserved -> Settings upgrade to Full access...');
     await cdp.clickText('Continue with management only');
     await cdp.waitForText('Connected in management-only mode');
-    await cdp.waitForText('Provider & Routing Management');
+    await cdp.waitForText('Provider Inventory & Token Semantics');
     const lsRaw = await cdp.eval(`localStorage.getItem('cpa_console_conn') || ''`);
     assert.ok(!lsRaw.includes(mock.state.validKey), 'SECURITY FAILURE: management key found in localStorage');
     await cdp.screenshot('07-management-only-access-1440.png');
@@ -592,8 +592,8 @@ async function run() {
     await cdp.waitForText('Management only');
 
     // Verify management functionality still works after rejected replacement
-    await cdp.clickText('Providers & Routing');
-    await cdp.waitForText('Provider & Routing Management');
+    await cdp.clickText('Providers');
+    await cdp.waitForText('Provider Inventory & Token Semantics');
 
     // Now recover analytics service and upgrade Management-only -> Full access in Settings without logout/refresh!
     mock.state.analyticsMode = 'ok';
@@ -641,8 +641,8 @@ async function run() {
     await cdp.waitForText('active mode is now Full access');
     await cdp.waitForText('Full access');
     // Proxy management routes immediately appear and work!
-    await cdp.clickText('Providers & Routing');
-    await cdp.waitForText('Provider & Routing Management');
+    await cdp.clickText('Providers');
+    await cdp.waitForText('Provider Inventory & Token Semantics');
     await cdp.clickText('Sign Out');
     await cdp.waitForText('Sign in to CLIProxyAPI');
 

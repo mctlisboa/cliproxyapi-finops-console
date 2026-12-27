@@ -23,6 +23,15 @@ import { ConsoleChart, ConsoleTable, ProvenanceLabel, StateNotice } from '@clipr
 import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import { SubscriptionHarnessMatrix } from '../components/SubscriptionHarnessMatrix';
 import { useConsole, type OverviewLens } from '../state/consoleStore';
+import {
+  formatCountdown,
+  formatLocalResetTime,
+  formatObservationAge,
+  formatRemainingLabel,
+  normalizeQuotaWindow,
+  sortNormalizedWindows,
+  type NormalizedQuotaWindow,
+} from '../utils/quotaDisplay';
 
 function renderCurrencyCell(
   mixed: boolean | undefined,
@@ -309,6 +318,8 @@ export const OverviewScreen: React.FC = () => {
     type RankedQuotaItem = {
       id: string;
       name: string;
+      providerId: string;
+      windows: NormalizedQuotaWindow[];
       pct: number | null;
       provenance: 'provider_reported' | 'local_count' | 'estimated' | 'unknown';
       rateLimited: boolean;
@@ -322,22 +333,52 @@ export const OverviewScreen: React.FC = () => {
       ageMs?: number;
     };
 
+    const nowMs = Date.now();
     if (dataMode === 'synthetic') {
-      const all: RankedQuotaItem[] = syntheticSnapshot.subscriptions.map((s) => ({
-        id: s.subscription.id,
-        name: s.subscription.name,
-        pct: s.highestQuotaPct,
-        provenance: s.highestQuotaProvenance,
-        rateLimited: (s.highestQuotaPct ?? 0) >= 99,
-        isExpired: false,
-        isStale: false,
-        windowKind: s.subscription.quotaWindows[0]?.windowKind ?? 'rolling_window',
-        remainingUnits: null,
-        limitUnits: null,
-        unitLabel: 'quota',
-        resetsAtMs: s.subscription.quotaWindows[0]?.resetsAtMs ?? null,
-        ageMs: 45_000,
-      }));
+      const all: RankedQuotaItem[] = syntheticSnapshot.subscriptions.map((s) => {
+        const windows = sortNormalizedWindows(
+          s.subscription.quotaWindows.map((qw) =>
+            normalizeQuotaWindow(
+              {
+                upstream_account_id: `acct-${s.subscription.id}`,
+                subscription_id: s.subscription.id,
+                provider_id: s.subscription.providerId,
+                observed_at_ms: nowMs - 45_000,
+                window_kind: qw.windowKind,
+                model_scope: qw.modelScope || '*',
+                provenance: qw.provenance,
+                utilization_pct: qw.utilizationPct,
+                remaining_pct: qw.utilizationPct != null ? 100 - qw.utilizationPct : null,
+                remaining_units: qw.remainingUnits ?? null,
+                limit_units: qw.limitUnits ?? null,
+                unit_label: qw.unitLabel || 'percent',
+                resets_at_ms: qw.resetsAtMs ?? null,
+                rate_limited: (qw.utilizationPct ?? 0) >= 100,
+              },
+              nowMs
+            )
+          )
+        );
+        const planWindows = windows.filter((w) => !w.isGenericRateLimit);
+        const top = planWindows[0] ?? windows[0];
+        return {
+          id: s.subscription.id,
+          name: s.subscription.name,
+          providerId: s.subscription.providerId,
+          windows: planWindows.length > 0 ? planWindows : windows,
+          pct: top?.utilizationPct ?? s.highestQuotaPct,
+          provenance: (top?.snapshot.provenance ?? s.highestQuotaProvenance) as RankedQuotaItem['provenance'],
+          rateLimited: windows.some((w) => w.isRejected),
+          isExpired: windows.length > 0 && windows.every((w) => w.isExpired),
+          isStale: windows.length > 0 && windows.every((w) => w.isStale),
+          windowKind: top?.snapshot.window_kind ?? 'rolling_window',
+          remainingUnits: top?.snapshot.remaining_units ?? null,
+          limitUnits: top?.snapshot.limit_units ?? null,
+          unitLabel: top?.snapshot.unit_label ?? 'percent',
+          resetsAtMs: top?.snapshot.resets_at_ms ?? null,
+          ageMs: 45_000,
+        };
+      });
       all.sort((a, b) => {
         if (a.rateLimited !== b.rateLimited) return a.rateLimited ? -1 : 1;
         return (b.pct ?? -1) - (a.pct ?? -1);
@@ -346,41 +387,41 @@ export const OverviewScreen: React.FC = () => {
         items: all.slice(0, 5),
         totalCount: all.length,
         constrained: all.filter((q) => !q.isExpired && !q.isStale && (q.rateLimited || (q.pct ?? 0) >= 85)),
-        hasAnyQuotaData: all.some((q) => q.pct !== null),
+        hasAnyQuotaData: all.some((q) => q.windows.length > 0 || q.pct !== null),
       };
     }
 
     const subs = liveSummary?.subscriptions ?? [];
-    const nowMs = Date.now();
     const all: RankedQuotaItem[] = subs.map((s) => {
-      const snaps = (s.quota_snapshots ?? []).map((q) => {
-        const isExpired = q.is_expired ?? (q.resets_at_ms != null && q.resets_at_ms <= nowMs);
-        const ageMs = q.age_ms ?? Math.max(0, nowMs - q.observed_at_ms);
-        const isStale = q.is_stale ?? (!isExpired && ageMs > 30 * 60 * 1000);
-        return { ...q, isExpired, isStale, ageMs };
-      });
-      // Prefer fresh non-expired snapshots over stale/expired ones when picking the seat's active quota
-      snaps.sort((a, b) => {
+      const normalized = sortNormalizedWindows(
+        (s.quota_snapshots ?? []).map((q) => normalizeQuotaWindow(q, nowMs))
+      );
+      const planWindows = normalized.filter((w) => !w.isGenericRateLimit);
+      const activeList = planWindows.length > 0 ? planWindows : normalized;
+      // Pick most constrained fresh window for ranking ONLY; render ALL windows per seat!
+      const ranked = [...activeList].sort((a, b) => {
         const aFresh = !a.isExpired && !a.isStale;
         const bFresh = !b.isExpired && !b.isStale;
         if (aFresh !== bFresh) return aFresh ? -1 : 1;
-        if (a.rate_limited !== b.rate_limited) return a.rate_limited ? -1 : 1;
-        return (b.utilization_pct ?? -1) - (a.utilization_pct ?? -1);
+        if (a.isRejected !== b.isRejected) return a.isRejected ? -1 : 1;
+        return (b.utilizationPct ?? -1) - (a.utilizationPct ?? -1);
       });
-      const top = snaps[0];
+      const top = ranked[0];
       return {
         id: s.id,
         name: s.name,
-        pct: top?.utilization_pct ?? null,
-        provenance: (top?.provenance ?? 'unknown') as RankedQuotaItem['provenance'],
-        rateLimited: Boolean(top?.rate_limited && !top?.isExpired && !top?.isStale),
-        isExpired: Boolean(top?.isExpired),
-        isStale: Boolean(top?.isStale),
-        windowKind: top?.window_kind ?? '',
-        remainingUnits: top?.remaining_units ?? null,
-        limitUnits: top?.limit_units ?? null,
-        unitLabel: top?.unit_label ?? '',
-        resetsAtMs: top?.resets_at_ms ?? null,
+        providerId: s.provider_id,
+        windows: activeList,
+        pct: top?.utilizationPct ?? null,
+        provenance: (top?.snapshot.provenance ?? 'unknown') as RankedQuotaItem['provenance'],
+        rateLimited: activeList.some((w) => w.isRejected),
+        isExpired: activeList.length > 0 && activeList.every((w) => w.isExpired),
+        isStale: activeList.length > 0 && activeList.every((w) => w.isStale),
+        windowKind: top?.snapshot.window_kind ?? '',
+        remainingUnits: top?.snapshot.remaining_units ?? null,
+        limitUnits: top?.snapshot.limit_units ?? null,
+        unitLabel: top?.snapshot.unit_label ?? '',
+        resetsAtMs: top?.snapshot.resets_at_ms ?? null,
         ageMs: top?.ageMs,
       };
     });
@@ -398,7 +439,7 @@ export const OverviewScreen: React.FC = () => {
       items: all.slice(0, 5),
       totalCount: all.length,
       constrained: all.filter((q) => !q.isExpired && !q.isStale && (q.rateLimited || (q.pct ?? 0) >= 85)),
-      hasAnyQuotaData: all.some((q) => q.pct !== null),
+      hasAnyQuotaData: all.some((q) => q.windows.length > 0 || q.pct !== null),
     };
   }, [dataMode, liveSummary, syntheticSnapshot]);
 
@@ -968,23 +1009,20 @@ export const OverviewScreen: React.FC = () => {
 
             <div className="cpa-panel">
               <div className="cpa-panel-header">
-                <Text variant="subheader-2">Quota &amp; Rate-Limit Pressure</Text>
-                <Button view="flat" size="xs" onClick={() => setRoute('subscriptions')}>
-                  All Seats ({rankedQuotas.totalCount})
-                </Button>
+                <Text variant="subheader-2">Remaining Quota by Seat &amp; Window</Text>
+                <Flex alignItems="center" gap="spacing-1">
+                  <Button view="flat" size="xs" onClick={() => setRoute('quota')}>
+                    Quotas View
+                  </Button>
+                  <Button view="flat" size="xs" onClick={() => setRoute('subscriptions')}>
+                    All Seats ({rankedQuotas.totalCount})
+                  </Button>
+                </Flex>
               </div>
               <Flex direction="column" gap="spacing-2">
                 {rankedQuotas.hasAnyQuotaData ? (
                   rankedQuotas.items.map((q) => {
-                    const pct = q.pct ?? 0;
-                    const muted = q.isExpired || q.isStale;
-                    const fillClass = muted
-                      ? 'cpa-bar-fill-brand'
-                      : q.rateLimited || pct >= 85
-                      ? 'cpa-bar-fill-danger'
-                      : pct >= 65
-                      ? 'cpa-bar-fill-warn'
-                      : 'cpa-bar-fill-ok';
+                    const nowMs = Date.now();
                     return (
                       <button
                         key={q.id}
@@ -993,38 +1031,69 @@ export const OverviewScreen: React.FC = () => {
                         onClick={() => openSubscription(q.id)}
                       >
                         <Flex justifyContent="space-between" alignItems="center" gap="spacing-1">
-                          <Text variant="body-1" ellipsis>{q.name}</Text>
                           <Flex alignItems="center" gap="spacing-1">
-                            {q.isExpired ? (
-                              <Label size="xs" theme="normal">Expired</Label>
-                            ) : q.isStale ? (
-                              <Label size="xs" theme="warning">Stale</Label>
-                            ) : q.rateLimited ? (
-                              <Label size="xs" theme="danger">Blocked</Label>
-                            ) : null}
-                            <ProvenanceLabel provenance={q.provenance} />
-                            <Text variant="caption-2" className="cpa-mono">
-                              {q.pct === null ? 'Unknown' : `${Math.round(pct)}%`}
-                            </Text>
+                            <Text variant="body-1" ellipsis>{q.name}</Text>
+                            <Label size="xs" theme="normal">{q.providerId}</Label>
                           </Flex>
+                          <ProvenanceLabel provenance={q.provenance} />
                         </Flex>
-                        <div className="cpa-bar-track">
-                          <div className={fillClass} style={{ width: `${Math.min(100, pct)}%` }} />
-                        </div>
-                        <Text variant="caption-2" color="secondary">
-                          {q.windowKind || 'window'}
-                          {q.remainingUnits != null && q.limitUnits != null
-                            ? ` · ${formatCompactNumber(q.remainingUnits)}/${formatCompactNumber(q.limitUnits)} ${q.unitLabel} left`
-                            : ''}
-                          {q.resetsAtMs ? ` · resets ${new Date(q.resetsAtMs).toLocaleTimeString()}` : ''}
-                          {q.ageMs != null ? ` · ${formatRelativeAge(q.ageMs)}` : ''}
-                        </Text>
+                        {q.windows.length === 0 ? (
+                          <Text variant="caption-2" color="secondary">Unavailable</Text>
+                        ) : (
+                          <Flex direction="column" gap="spacing-1">
+                            {q.windows.map((w) => {
+                              const rem = w.remainingPct;
+                              const width = w.isExpired || rem === null ? 0 : Math.max(0, Math.min(100, rem));
+                              const fillClass =
+                                w.isExpired || w.isStale
+                                  ? 'cpa-bar-fill-brand'
+                                  : w.isRejected || (rem !== null && rem <= 15)
+                                  ? 'cpa-bar-fill-danger'
+                                  : rem !== null && rem <= 35
+                                  ? 'cpa-bar-fill-warn'
+                                  : 'cpa-bar-fill-ok';
+                              return (
+                                <Flex key={w.key} direction="column" gap="spacing-half">
+                                  <Flex justifyContent="space-between" alignItems="center" gap="spacing-1">
+                                    <Flex alignItems="center" gap="spacing-1">
+                                      <Text variant="caption-2" color="secondary">
+                                        {w.windowLabel}
+                                        {w.modelScopeLabel ? ` · ${w.modelScopeLabel}` : ''}
+                                      </Text>
+                                      {w.isExpired ? (
+                                        <Label size="xs" theme="normal">Expired</Label>
+                                      ) : w.isStale ? (
+                                        <Label size="xs" theme="warning">Last known</Label>
+                                      ) : w.isRejected ? (
+                                        <Label size="xs" theme="danger">Exhausted</Label>
+                                      ) : null}
+                                    </Flex>
+                                    <Text variant="caption-2" className="cpa-mono">
+                                      {formatRemainingLabel(w)}
+                                    </Text>
+                                  </Flex>
+                                  {!w.isExpired && rem !== null && (
+                                    <div className="cpa-bar-track">
+                                      <div className={fillClass} style={{ width: `${width}%` }} />
+                                    </div>
+                                  )}
+                                  <Text variant="caption-2" color="secondary">
+                                    {w.snapshot.resets_at_ms != null
+                                      ? `Resets ${formatCountdown(w.snapshot.resets_at_ms, nowMs)} (${formatLocalResetTime(w.snapshot.resets_at_ms, nowMs)})`
+                                      : 'Reset unavailable'}
+                                    {` · ${formatObservationAge(w.ageMs)}`}
+                                  </Text>
+                                </Flex>
+                              );
+                            })}
+                          </Flex>
+                        )}
                       </button>
                     );
                   })
                 ) : (
                   <Text variant="body-1" color="secondary">
-                    Live provider quota snapshots populate automatically as upstream rate-limit headers or provider quota adapters report windows. Unknown quotas are never fabricated from token counts.
+                    Unavailable — provider quota snapshots populate from upstream rate-limit headers or on-demand provider refreshes in Quotas. Missing allowances are never fabricated.
                   </Text>
                 )}
               </Flex>

@@ -53,10 +53,17 @@ import {
   type StoredConnectionConfig,
 } from './connectionDiscovery';
 
+import {
+  parseHashRoute,
+  routeToHash,
+  type ParsedHashRoute,
+} from '../utils/hashRouting';
+
 export type { AccessMode, DiscoverySource };
 export type ConsoleRoute =
   | 'overview'
   | 'live'
+  | 'quota'
   | 'subscriptions'
   | 'subscription-detail'
   | 'harnesses'
@@ -65,6 +72,7 @@ export type ConsoleRoute =
   | 'tokens'
   | 'models'
   | 'requests'
+  | 'routing'
   | 'providers'
   | 'credentials'
   | 'plugins'
@@ -88,6 +96,7 @@ const ANALYTICS_ONLY_ROUTES: ReadonlySet<ConsoleRoute> = new Set([
 ]);
 
 const MANAGEMENT_ONLY_ROUTES: ReadonlySet<ConsoleRoute> = new Set([
+  'routing',
   'providers',
   'plugins',
   'config',
@@ -356,6 +365,9 @@ export interface ConsoleContextValue {
   openSubscription: (id: string) => void;
   selectedHarnessId: string | null;
   openHarness: (id: string) => void;
+  selectedPluginId: string | null;
+  selectedPluginMenuIndex: number | null;
+  clearSelectedPluginPage: () => void;
 
   theme: ThemeMode;
   setTheme: (t: ThemeMode) => void;
@@ -481,30 +493,116 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     typeof window !== 'undefined' && window.sessionStorage.getItem('cpa_console_authed') === '1';
 
   const initialConnBundle = useMemo(() => discoverInitialConnection(), []);
+  const initialAuthed = qsMode === 'live' || qsMode === 'synthetic' || hasSavedSession;
+  const initialParsedHash = useMemo<ParsedHashRoute | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const fromLocation = parseHashRoute(window.location.hash);
+    if (fromLocation) {
+      if (!initialAuthed) {
+        window.sessionStorage.setItem('cpa_console_pending_hash', fromLocation.rawHash);
+      }
+      return fromLocation;
+    }
+    const pending = window.sessionStorage.getItem('cpa_console_pending_hash');
+    return pending ? parseHashRoute(pending) : null;
+  }, [initialAuthed]);
 
-  const [authenticated, setAuthenticated] = useState<boolean>(
-    qsMode === 'live' || qsMode === 'synthetic' || hasSavedSession
-  );
+  const [authenticated, setAuthenticated] = useState<boolean>(initialAuthed);
   const [accessMode, setAccessModeState] = useState<AccessMode>(initialAccessMode);
   const [route, setRouteState] = useState<ConsoleRoute>(
-    defaultRouteForAccessMode(initialAccessMode)
+    initialParsedHash ? initialParsedHash.route : defaultRouteForAccessMode(initialAccessMode)
   );
-  const [selectedSubscriptionId, setSelectedSubscriptionId] = useState<string | null>(null);
-  const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(null);
+  const [selectedSubscriptionId, setSelectedSubscriptionId] = useState<string | null>(
+    initialParsedHash?.subscriptionId ?? null
+  );
+  const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(
+    initialParsedHash?.harnessId ?? null
+  );
+  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(
+    initialParsedHash?.pluginId ?? null
+  );
+  const [selectedPluginMenuIndex, setSelectedPluginMenuIndex] = useState<number | null>(
+    initialParsedHash?.pluginMenuIndex ?? null
+  );
 
   const [theme, setTheme] = useState<ThemeMode>('dark');
   const [overviewLens, setOverviewLens] = useState<OverviewLens>('operations');
   const [dataMode, setDataModeState] = useState<DataMode>(initialMode);
 
-  const setRoute = useCallback(
-    (next: ConsoleRoute) => {
-      if (!isRouteAllowedForAccessMode(next, accessMode)) {
-        setRouteState(defaultRouteForAccessMode(accessMode));
+  const clearSelectedPluginPage = useCallback(() => {
+    setSelectedPluginId(null);
+    setSelectedPluginMenuIndex(null);
+  }, []);
+
+  const syncWindowHash = useCallback(
+    (
+      nextRoute: ConsoleRoute,
+      params?: {
+        subscriptionId?: string | null;
+        harnessId?: string | null;
+        pluginId?: string | null;
+        pluginMenuIndex?: number | null;
+      },
+      replace = false
+    ) => {
+      if (typeof window === 'undefined') return;
+      const targetHash = routeToHash(nextRoute, params);
+      if (window.location.hash === targetHash) return;
+      if (replace && typeof window.history?.replaceState === 'function') {
+        window.history.replaceState(null, '', targetHash);
+      } else {
+        window.location.hash = targetHash;
+      }
+    },
+    []
+  );
+
+  const applyParsedHash = useCallback(
+    (parsed: ParsedHashRoute, mode: AccessMode, allowDisallowedForNotice: boolean) => {
+      if (parsed.subscriptionId) setSelectedSubscriptionId(parsed.subscriptionId);
+      if (parsed.harnessId) setSelectedHarnessId(parsed.harnessId);
+      if (parsed.pluginId) {
+        setSelectedPluginId(parsed.pluginId);
+        setSelectedPluginMenuIndex(parsed.pluginMenuIndex ?? null);
+      }
+      if (isRouteAllowedForAccessMode(parsed.route, mode) || allowDisallowedForNotice) {
+        setRouteState(parsed.route);
+      } else {
+        setRouteState(defaultRouteForAccessMode(mode));
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onHashChange = () => {
+      const parsed = parseHashRoute(window.location.hash);
+      if (!parsed) return;
+      if (!authenticated) {
+        window.sessionStorage.setItem('cpa_console_pending_hash', parsed.rawHash);
         return;
       }
-      setRouteState(next);
+      applyParsedHash(parsed, accessMode, true);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [authenticated, accessMode, applyParsedHash]);
+
+  const setRoute = useCallback(
+    (next: ConsoleRoute) => {
+      const resolved = isRouteAllowedForAccessMode(next, accessMode)
+        ? next
+        : defaultRouteForAccessMode(accessMode);
+      setRouteState(resolved);
+      if (authenticated) {
+        syncWindowHash(resolved, {
+          subscriptionId: resolved === 'subscription-detail' ? selectedSubscriptionId : null,
+          harnessId: resolved === 'harness-detail' ? selectedHarnessId : null,
+        });
+      }
     },
-    [accessMode]
+    [accessMode, authenticated, syncWindowHash, selectedSubscriptionId, selectedHarnessId]
   );
 
   const setAccessMode = useCallback((m: AccessMode) => {
@@ -912,14 +1010,50 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setLiveHealth(options.initialHealth);
       }
       setAuthenticated(true);
-      setRouteState(defaultRouteForAccessMode(nextAccess));
+      const pending = typeof options === 'object' ? options?.pendingAnalytics : undefined;
+      const pendingRaw =
+        typeof window !== 'undefined'
+          ? parseHashRoute(window.location.hash)?.rawHash ??
+            window.sessionStorage.getItem('cpa_console_pending_hash')
+          : null;
+      const parsedPending = pendingRaw ? parseHashRoute(pendingRaw) : null;
+      if (parsedPending) {
+        if (isRouteAllowedForAccessMode(parsedPending.route, nextAccess)) {
+          applyParsedHash(parsedPending, nextAccess, false);
+          syncWindowHash(
+            parsedPending.route,
+            {
+              subscriptionId: parsedPending.subscriptionId,
+              harnessId: parsedPending.harnessId,
+              pluginId: parsedPending.pluginId,
+              pluginMenuIndex: parsedPending.pluginMenuIndex,
+            },
+            true
+          );
+          if (typeof window !== 'undefined') {
+            window.sessionStorage.removeItem('cpa_console_pending_hash');
+          }
+        } else if (pending && nextAccess === 'management_only') {
+          // Keep pending hash while background analytics discovery finishes
+          setRouteState(defaultRouteForAccessMode(nextAccess));
+        } else {
+          // Honor access-mode check explicitly so App renders permission_denied notice
+          applyParsedHash(parsedPending, nextAccess, true);
+          if (typeof window !== 'undefined') {
+            window.sessionStorage.removeItem('cpa_console_pending_hash');
+          }
+        }
+      } else {
+        const def = defaultRouteForAccessMode(nextAccess);
+        setRouteState(def);
+        syncWindowHash(def, undefined, true);
+      }
       if (typeof window !== 'undefined') {
         window.sessionStorage.setItem('cpa_console_authed', '1');
         window.sessionStorage.setItem('cpa_console_mode', 'live');
         window.sessionStorage.setItem('cpa_console_access_mode', nextAccess);
       }
 
-      const pending = typeof options === 'object' ? options?.pendingAnalytics : undefined;
       if (pending && nextAccess === 'management_only') {
         bgAnalyticsAbortRef.current = pending.controller;
         setAnalyticsDiscoveryPending(true);
@@ -936,6 +1070,20 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
               setLiveHealth(aRes.health);
               setBackgroundAnalyticsError(null);
               setAccessMode('full');
+              if (typeof window !== 'undefined') {
+                const deferred = window.sessionStorage.getItem('cpa_console_pending_hash');
+                const parsedDeferred = deferred ? parseHashRoute(deferred) : null;
+                if (parsedDeferred) {
+                  window.sessionStorage.removeItem('cpa_console_pending_hash');
+                  applyParsedHash(parsedDeferred, 'full', false);
+                  syncWindowHash(parsedDeferred.route, {
+                    subscriptionId: parsedDeferred.subscriptionId,
+                    harnessId: parsedDeferred.harnessId,
+                    pluginId: parsedDeferred.pluginId,
+                    pluginMenuIndex: parsedDeferred.pluginMenuIndex,
+                  }, true);
+                }
+              }
             } else if (aRes.status === 'auth_failed') {
               setBackgroundAnalyticsError(aRes.userMessage);
             }
@@ -1206,13 +1354,33 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setDataMode('synthetic');
     setAccessMode('demo');
     setAuthenticated(true);
-    setRoute('overview');
+    const pendingRaw =
+      typeof window !== 'undefined'
+        ? parseHashRoute(window.location.hash)?.rawHash ??
+          window.sessionStorage.getItem('cpa_console_pending_hash')
+        : null;
+    const parsedPending = pendingRaw ? parseHashRoute(pendingRaw) : null;
+    if (parsedPending) {
+      applyParsedHash(parsedPending, 'demo', false);
+      syncWindowHash(parsedPending.route, {
+        subscriptionId: parsedPending.subscriptionId,
+        harnessId: parsedPending.harnessId,
+        pluginId: parsedPending.pluginId,
+        pluginMenuIndex: parsedPending.pluginMenuIndex,
+      }, true);
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.removeItem('cpa_console_pending_hash');
+      }
+    } else {
+      setRouteState('overview');
+      syncWindowHash('overview', undefined, true);
+    }
     if (typeof window !== 'undefined') {
       window.sessionStorage.setItem('cpa_console_authed', '1');
       window.sessionStorage.setItem('cpa_console_mode', 'synthetic');
       window.sessionStorage.setItem('cpa_console_access_mode', 'demo');
     }
-  }, [setDataMode, setAccessMode]);
+  }, [setDataMode, setAccessMode, applyParsedHash, syncWindowHash]);
 
   const signOut = useCallback(() => {
     sessionEpochRef.current += 1;
@@ -1248,22 +1416,38 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       window.sessionStorage.removeItem('cpa_console_authed');
       window.sessionStorage.removeItem('cpa_console_mode');
       window.sessionStorage.removeItem('cpa_console_access_mode');
+      window.sessionStorage.removeItem('cpa_console_pending_hash');
       window.sessionStorage.removeItem('cpa_mgmt_key');
       window.sessionStorage.removeItem('cpa_analytics_tok');
+      if (window.location.hash && typeof window.history?.replaceState === 'function') {
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+      }
     }
   }, []);
 
   const exitDemo = signOut;
 
-  const openSubscription = useCallback((id: string) => {
-    setSelectedSubscriptionId(id);
-    setRoute('subscription-detail');
-  }, []);
+  const openSubscription = useCallback(
+    (id: string) => {
+      setSelectedSubscriptionId(id);
+      setRouteState('subscription-detail');
+      if (authenticated) {
+        syncWindowHash('subscription-detail', { subscriptionId: id });
+      }
+    },
+    [authenticated, syncWindowHash]
+  );
 
-  const openHarness = useCallback((id: string) => {
-    setSelectedHarnessId(id);
-    setRoute('harness-detail');
-  }, []);
+  const openHarness = useCallback(
+    (id: string) => {
+      setSelectedHarnessId(id);
+      setRouteState('harness-detail');
+      if (authenticated) {
+        syncWindowHash('harness-detail', { harnessId: id });
+      }
+    },
+    [authenticated, syncWindowHash]
+  );
 
   const syntheticCatalog = useMemo(
     () => ({
@@ -1284,6 +1468,9 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     openSubscription,
     selectedHarnessId,
     openHarness,
+    selectedPluginId,
+    selectedPluginMenuIndex,
+    clearSelectedPluginPage,
     theme,
     setTheme,
     overviewLens,
