@@ -334,11 +334,13 @@ type UpstreamAccountDTO struct {
 
 type QuotaSnapshotDTO struct {
 	ID                int64    `json:"id,omitempty"`
+	ProxyInstanceID   string   `json:"proxy_instance_id,omitempty"`
 	UpstreamAccountID string   `json:"upstream_account_id"`
 	SubscriptionID    string   `json:"subscription_id,omitempty"`
 	SubscriptionName  string   `json:"subscription_name,omitempty"`
 	ProviderID        string   `json:"provider_id,omitempty"`
 	AccountLabel      string   `json:"account_label,omitempty"`
+	AccountID         string   `json:"account_id,omitempty"`
 	AuthID            string   `json:"auth_id,omitempty"`
 	AuthIndex         string   `json:"auth_index,omitempty"`
 	ObservedAtMs      int64    `json:"observed_at_ms"`
@@ -3470,6 +3472,16 @@ func (s *Server) handleLinkAccountSubscription(w http.ResponseWriter, r *http.Re
 			return
 		}
 		backfilled, _ = res.RowsAffected()
+
+		// P1.5: Also reconcile previously unattributed quota snapshots from effFrom onward
+		if _, qErr := tx.ExecContext(ctx, s.store.Rebind(`
+			UPDATE quota_snapshots
+			SET subscription_id = ?
+			WHERE upstream_account_id = ? AND subscription_id IS NULL AND observed_at >= ?
+		`), req.SubscriptionID, acctID, effFrom); qErr != nil {
+			internalError(w, "backfill unlinked quota snapshots", qErr)
+			return
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -3872,14 +3884,20 @@ func (s *Server) handleListQuotas(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) insertManualQuotaSnapshot(ctx context.Context, tx *sql.Tx, dto QuotaSnapshotDTO) error {
-	if dto.UpstreamAccountID == "" || dto.WindowKind == "" {
-		return fmt.Errorf("upstream_account_id and window_kind are required")
+type quotaValidationError struct {
+	msg string
+}
+
+func (e *quotaValidationError) Error() string { return e.msg }
+
+func (s *Server) insertManualQuotaSnapshot(ctx context.Context, tx *sql.Tx, dto QuotaSnapshotDTO) (string, error) {
+	if strings.TrimSpace(dto.WindowKind) == "" {
+		return "", &quotaValidationError{"window_kind is required"}
 	}
 	if dto.UtilizationPct != nil {
 		u := *dto.UtilizationPct
 		if math.IsNaN(u) || math.IsInf(u, 0) || u < 0 || u > 100 {
-			return fmt.Errorf("utilization_pct must be a finite number in [0, 100]")
+			return "", &quotaValidationError{"utilization_pct must be a finite number in [0, 100]"}
 		}
 	}
 	if dto.ObservedAtMs == 0 {
@@ -3895,31 +3913,101 @@ func (s *Server) insertManualQuotaSnapshot(ctx context.Context, tx *sql.Tx, dto 
 		dto.UnitLabel = "percent"
 	}
 
-	// Ensure non-secret upstream account exists if caller supplied idle credential metadata.
-	var existsID string
-	if err := tx.QueryRowContext(ctx, s.store.Rebind(`SELECT id FROM upstream_accounts WHERE id = ?`), dto.UpstreamAccountID).Scan(&existsID); errors.Is(err, sql.ErrNoRows) {
-		if dto.ProviderID != "" {
-			prov := strings.ToLower(strings.TrimSpace(dto.ProviderID))
-			s.ensureProxyInstance(ctx, tx, s.cfg.ProxyInstanceID, "management_refresh", dto.ObservedAtMs)
-			s.ensureProvider(ctx, tx, prov, dto.ObservedAtMs)
-			label := strings.TrimSpace(dto.AccountLabel)
-			if label == "" {
-				label = dto.UpstreamAccountID
+	instID := strings.TrimSpace(dto.ProxyInstanceID)
+	if instID == "" {
+		instID = s.cfg.ProxyInstanceID
+	}
+	if instID == "" {
+		instID = "proxy-primary"
+	}
+	prov := strings.ToLower(strings.TrimSpace(dto.ProviderID))
+
+	// Resolve or canonically register the upstream account (reusing resolveOrCreateUpstreamAccount
+	// so instance-aware account_key_hash is ALWAYS populated — fixes P0 NOT NULL failure on idle seats).
+	acctID := strings.TrimSpace(dto.UpstreamAccountID)
+	var existingInst, existingProv string
+	foundExisting := false
+	if acctID != "" {
+		err := tx.QueryRowContext(ctx, s.store.Rebind(`
+			SELECT COALESCE(proxy_instance_id,''), COALESCE(provider_id,'')
+			FROM upstream_accounts WHERE id = ?
+		`), acctID).Scan(&existingInst, &existingProv)
+		if err == nil {
+			foundExisting = true
+			if dto.ProxyInstanceID != "" && existingInst != "" && existingInst != instID {
+				return "", &quotaValidationError{fmt.Sprintf("upstream_account_id %q belongs to proxy_instance_id %q, not %q", acctID, existingInst, instID)}
 			}
-			_, insErr := tx.ExecContext(ctx, s.store.Rebind(`
-				INSERT INTO upstream_accounts(id, proxy_instance_id, provider_id, auth_id, auth_index, account_label, auth_type, status, first_seen_at)
-				VALUES(?, ?, ?, ?, ?, ?, 'oauth', 'active', ?)
-			`), dto.UpstreamAccountID, s.cfg.ProxyInstanceID, prov, dto.AuthID, dto.AuthIndex, label, dto.ObservedAtMs)
-			if insErr != nil {
-				return fmt.Errorf("register idle upstream account: %w", insErr)
+			if prov != "" && existingProv != "" && strings.ToLower(existingProv) != prov {
+				return "", &quotaValidationError{fmt.Sprintf("upstream_account_id %q belongs to provider %q, not %q", acctID, existingProv, prov)}
 			}
+			if prov == "" {
+				prov = strings.ToLower(existingProv)
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("lookup upstream account: %w", err)
 		}
 	}
 
-	resolvedSubID := strings.TrimSpace(dto.SubscriptionID)
-	if resolvedSubID == "" {
-		resolvedSubID = s.resolveSubscriptionForAccountAt(ctx, tx, dto.UpstreamAccountID, dto.ObservedAtMs)
+	if !foundExisting {
+		if prov == "" {
+			return "", &quotaValidationError{"upstream_account_id does not exist and provider_id is required to register an idle account"}
+		}
+		authID := strings.TrimSpace(dto.AuthID)
+		authIndex := strings.TrimSpace(dto.AuthIndex)
+		accountID := strings.TrimSpace(dto.AccountID)
+		if authID == "" && authIndex == "" && accountID == "" {
+			if acctID != "" {
+				authID = acctID
+			} else {
+				return "", &quotaValidationError{"idle account registration requires auth_id, auth_index, or account_id"}
+			}
+		}
+		s.ensureProxyInstance(ctx, tx, instID, "management_refresh", dto.ObservedAtMs)
+		s.ensureProvider(ctx, tx, prov, dto.ObservedAtMs)
+		canonicalID, regErr := s.resolveOrCreateUpstreamAccount(
+			ctx, tx, instID, prov, authID, authIndex, accountID, "oauth", dto.ObservedAtMs,
+		)
+		if regErr != nil {
+			return "", fmt.Errorf("register idle upstream account: %w", regErr)
+		}
+		if canonicalID == "" {
+			return "", &quotaValidationError{"unable to derive canonical upstream account identity"}
+		}
+		acctID = canonicalID
+		if lbl := strings.TrimSpace(dto.AccountLabel); lbl != "" {
+			_, _ = tx.ExecContext(ctx, s.store.Rebind(`
+				UPDATE upstream_accounts SET account_label = ? WHERE id = ?
+			`), lbl, acctID)
+		}
 	}
+
+	// Server-side subscription reconciliation at observation time (P1.1):
+	// Always prefer the effective account_subscription_links row at observed_at.
+	effectiveSubID := s.resolveSubscriptionForAccountAt(ctx, tx, acctID, dto.ObservedAtMs)
+	suppliedSubID := strings.TrimSpace(dto.SubscriptionID)
+	resolvedSubID := effectiveSubID
+
+	if effectiveSubID != "" {
+		if suppliedSubID != "" && suppliedSubID != effectiveSubID {
+			return "", &quotaValidationError{fmt.Sprintf("subscription_id %q conflicts with effective link %q for account %q at observation time", suppliedSubID, effectiveSubID, acctID)}
+		}
+	} else if suppliedSubID != "" {
+		// Only allow caller-supplied subscription_id if the account has NO link history at all
+		// AND the subscription exists for the exact same provider.
+		var linkCount int
+		_ = tx.QueryRowContext(ctx, s.store.Rebind(`SELECT COUNT(*) FROM account_subscription_links WHERE upstream_account_id = ?`), acctID).Scan(&linkCount)
+		if linkCount == 0 {
+			var subProv string
+			if qErr := tx.QueryRowContext(ctx, s.store.Rebind(`SELECT provider_id FROM subscriptions WHERE id = ?`), suppliedSubID).Scan(&subProv); qErr != nil {
+				return "", &quotaValidationError{fmt.Sprintf("subscription_id %q not found", suppliedSubID)}
+			}
+			if prov != "" && strings.ToLower(subProv) != prov {
+				return "", &quotaValidationError{fmt.Sprintf("subscription_id %q provider %q does not match account provider %q", suppliedSubID, subProv, prov)}
+			}
+			resolvedSubID = suppliedSubID
+		}
+	}
+
 	var subNull sql.NullString
 	if resolvedSubID != "" {
 		subNull = sql.NullString{String: resolvedSubID, Valid: true}
@@ -3941,10 +4029,10 @@ func (s *Server) insertManualQuotaSnapshot(ctx context.Context, tx *sql.Tx, dto 
 			provenance, utilization_pct, remaining_units, limit_units, unit_label,
 			resets_at, rate_limited, window_status, plan_type, window_seconds
 		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`), dto.UpstreamAccountID, subNull, dto.ObservedAtMs, dto.WindowKind, dto.ModelScope,
+	`), acctID, subNull, dto.ObservedAtMs, dto.WindowKind, dto.ModelScope,
 		dto.Provenance, dto.UtilizationPct, dto.RemainingUnits, dto.LimitUnits, dto.UnitLabel,
 		dto.ResetsAtMs, rl, statusNull, planNull, dto.WindowSeconds)
-	return err
+	return acctID, err
 }
 
 func (s *Server) handleRecordQuotaSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -3953,19 +4041,17 @@ func (s *Server) handleRecordQuotaSnapshot(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
 		return
 	}
-	if dto.UpstreamAccountID == "" || dto.WindowKind == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "upstream_account_id and window_kind are required"})
-		return
-	}
 	tx, err := s.store.SQL.BeginTx(r.Context(), nil)
 	if err != nil {
 		internalError(w, "begin quota tx", err)
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := s.insertManualQuotaSnapshot(r.Context(), tx, dto); err != nil {
-		if strings.Contains(err.Error(), "must be a finite") || strings.Contains(err.Error(), "required") {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	acctID, err := s.insertManualQuotaSnapshot(r.Context(), tx, dto)
+	if err != nil {
+		var valErr *quotaValidationError
+		if errors.As(err, &valErr) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": valErr.Error()})
 			return
 		}
 		internalError(w, "record quota snapshot", err)
@@ -3975,7 +4061,7 @@ func (s *Server) handleRecordQuotaSnapshot(w http.ResponseWriter, r *http.Reques
 		internalError(w, "commit quota tx", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "upstream_account_id": acctID})
 }
 
 func (s *Server) handleRecordQuotaSnapshotBatch(w http.ResponseWriter, r *http.Request) {
@@ -3987,32 +4073,51 @@ func (s *Server) handleRecordQuotaSnapshotBatch(w http.ResponseWriter, r *http.R
 		return
 	}
 	if len(req.Snapshots) == 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recorded": 0})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recorded": 0, "failed": 0, "errors": []any{}})
 		return
 	}
-	tx, err := s.store.SQL.BeginTx(r.Context(), nil)
-	if err != nil {
-		internalError(w, "begin quota batch tx", err)
-		return
+	// Per-snapshot isolated transactions so one malformed/invalid account NEVER aborts the other seats!
+	type batchErr struct {
+		Index             int    `json:"index"`
+		UpstreamAccountID string `json:"upstream_account_id"`
+		WindowKind        string `json:"window_kind"`
+		Error             string `json:"error"`
 	}
-	defer func() { _ = tx.Rollback() }()
 	recorded := 0
-	for _, dto := range req.Snapshots {
-		if err := s.insertManualQuotaSnapshot(r.Context(), tx, dto); err != nil {
-			if strings.Contains(err.Error(), "must be a finite") || strings.Contains(err.Error(), "required") {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-				return
-			}
-			internalError(w, "record quota batch snapshot", err)
-			return
+	errs := []batchErr{}
+	resolvedIDs := make([]string, len(req.Snapshots))
+
+	for i, dto := range req.Snapshots {
+		tx, err := s.store.SQL.BeginTx(r.Context(), nil)
+		if err != nil {
+			errs = append(errs, batchErr{Index: i, UpstreamAccountID: dto.UpstreamAccountID, WindowKind: dto.WindowKind, Error: err.Error()})
+			continue
 		}
+		acctID, insErr := s.insertManualQuotaSnapshot(r.Context(), tx, dto)
+		if insErr != nil {
+			_ = tx.Rollback()
+			errs = append(errs, batchErr{Index: i, UpstreamAccountID: dto.UpstreamAccountID, WindowKind: dto.WindowKind, Error: insErr.Error()})
+			continue
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			errs = append(errs, batchErr{Index: i, UpstreamAccountID: dto.UpstreamAccountID, WindowKind: dto.WindowKind, Error: cErr.Error()})
+			continue
+		}
+		resolvedIDs[i] = acctID
 		recorded++
 	}
-	if err := tx.Commit(); err != nil {
-		internalError(w, "commit quota batch tx", err)
-		return
+
+	status := http.StatusOK
+	if recorded == 0 && len(errs) > 0 {
+		status = http.StatusBadRequest
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recorded": recorded})
+	writeJSON(w, status, map[string]any{
+		"ok":                   len(errs) == 0,
+		"recorded":             recorded,
+		"failed":               len(errs),
+		"errors":               errs,
+		"resolved_account_ids": resolvedIDs,
+	})
 }
 
 // --- Subscriptions, Pricing, Identities, Alerts, Backup, SSE ---
@@ -4851,7 +4956,7 @@ func (s *Server) loadLatestQuotasBySubscription(ctx context.Context) map[string]
 	// ordered deterministically by event time (observed_at DESC), source_event_id DESC, then id DESC.
 	// Newer malformed/unknown observations never overwrite a valid observation.
 	rows, err := s.store.SQL.QueryContext(ctx, `
-		SELECT q.id, q.upstream_account_id, COALESCE(q.subscription_id,''),
+		SELECT q.id, COALESCE(ua.proxy_instance_id,''), q.upstream_account_id, COALESCE(q.subscription_id,''),
 		       COALESCE(sub.name,''), COALESCE(ua.provider_id,''), COALESCE(ua.account_label,''),
 		       COALESCE(ua.auth_id,''), COALESCE(ua.auth_index,''),
 		       q.observed_at, q.window_kind,
@@ -4883,7 +4988,7 @@ func (s *Server) loadLatestQuotasBySubscription(ctx context.Context) map[string]
 		var rem, lim, rst, winSec, srcEv sql.NullInt64
 		var rl int
 		if err := rows.Scan(
-			&dto.ID, &dto.UpstreamAccountID, &dto.SubscriptionID,
+			&dto.ID, &dto.ProxyInstanceID, &dto.UpstreamAccountID, &dto.SubscriptionID,
 			&dto.SubscriptionName, &dto.ProviderID, &dto.AccountLabel,
 			&dto.AuthID, &dto.AuthIndex,
 			&dto.ObservedAtMs, &dto.WindowKind,

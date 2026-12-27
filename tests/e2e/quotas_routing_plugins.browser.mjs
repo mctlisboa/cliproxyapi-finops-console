@@ -638,10 +638,10 @@ async function main() {
     assert.ok(quotaText.includes('Window reset — awaiting refresh'), 'Expected expired balance suppression');
     assert.equal(state.proxyMutations.length, 0, 'Expected ZERO proxy mutations on #/quota load');
 
-    // Click explicit Refresh Idle & Provider Quotas -> Codex 30d + Antigravity 72% left
+    // Click explicit Refresh All Seats -> Codex 30d + Antigravity 72% left
     await cdp.evalJS(`document.querySelector('[data-testid="quota-refresh-live-btn"]').click()`);
-    const refreshedText = await cdp.waitForText('Monthly left');
-    assert.ok(refreshedText.includes('65% left'), 'Expected Codex 30d monthly 65% left');
+    const refreshedText = await cdp.waitForText('65% left');
+    assert.ok(refreshedText.includes('Monthly left'), 'Expected Monthly left label');
     assert.ok(refreshedText.includes('72% left'), 'Expected Antigravity inverted remainingFraction 72% left');
     assert.ok(state.analyticsQuotaWrites.length >= 3, 'Expected Full access to persist refreshed snapshots to Analytics');
 
@@ -693,7 +693,7 @@ async function main() {
     })()`);
     await cdp.waitForText('Management-only mode');
     await cdp.evalJS(`document.querySelector('[data-testid="quota-refresh-live-btn"]').click()`);
-    await cdp.waitForText('Monthly left');
+    await cdp.waitForText('65% left');
     assert.equal(
       state.analyticsQuotaWrites.length,
       writesBeforeMgmtOnly,

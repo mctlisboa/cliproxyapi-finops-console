@@ -201,9 +201,13 @@ export class AnalyticsClient {
     return this.req('POST', '/api/v1/quotas', snapshot);
   }
 
-  public recordQuotaSnapshotsBatch(
-    snapshots: QuotaSnapshotDTO[]
-  ): Promise<{ ok: boolean; recorded: number }> {
+  public recordQuotaSnapshotsBatch(snapshots: QuotaSnapshotDTO[]): Promise<{
+    ok: boolean;
+    recorded: number;
+    failed?: number;
+    errors?: Array<{ index: number; upstream_account_id: string; window_kind: string; error: string }>;
+    resolved_account_ids?: string[];
+  }> {
     return this.req('POST', '/api/v1/quotas/batch', { snapshots });
   }
 

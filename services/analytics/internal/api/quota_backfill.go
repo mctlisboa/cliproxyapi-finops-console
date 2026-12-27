@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"strings"
 
 	"github.com/cliproxyapi-finops/analytics/internal/engine"
 )
@@ -91,11 +90,15 @@ func (s *Server) insertParsedHeaderQuotas(
 		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	if evNull.Valid {
-		if s.store.Driver == "sqlite" {
-			insertSQL = strings.Replace(insertSQL, "INSERT INTO ", "INSERT OR IGNORE INTO ", 1)
-		} else {
-			insertSQL += " ON CONFLICT (source_event_id, upstream_account_id, window_kind, unit_label, model_scope) WHERE source_event_id IS NOT NULL DO NOTHING"
-		}
+		// Idempotent insert + attribution reconciliation on conflict:
+		// Never duplicates rows on rerun, and updates subscription_id cleanly if
+		// an account was retrospectively assigned to a subscription (P1.5).
+		insertSQL += `
+		ON CONFLICT (source_event_id, upstream_account_id, window_kind, unit_label, model_scope)
+		WHERE source_event_id IS NOT NULL
+		DO UPDATE SET subscription_id = excluded.subscription_id
+		WHERE COALESCE(quota_snapshots.subscription_id, '') != COALESCE(excluded.subscription_id, '')
+		`
 	}
 	insertSQL = s.store.Rebind(insertSQL)
 
@@ -230,14 +233,18 @@ func (s *Server) RunQuotaBackfill(ctx context.Context, fullRescan bool) (QuotaBa
 				continue
 			}
 
-			// Verify effective subscription link at observation time; fall back to
-			// event's recorded subscription_id only when no time-windowed link exists
-			// and never create a fake subscription for unlinked events.
+			// Verify effective subscription link at observation time; only fall back to
+			// event's recorded subscription_id when the account has NO link history at all,
+			// and never create a fake subscription for unlinked events (P1.5).
 			resolvedSubID := s.resolveSubscriptionForAccountAt(ctx, tx, ev.acctID, ev.requestedAt)
 			if resolvedSubID == "" && ev.evSubID != "" {
-				var exists string
-				if qErr := tx.QueryRowContext(ctx, s.store.Rebind(`SELECT id FROM subscriptions WHERE id = ?`), ev.evSubID).Scan(&exists); qErr == nil {
-					resolvedSubID = exists
+				var linkCount int
+				_ = tx.QueryRowContext(ctx, s.store.Rebind(`SELECT COUNT(*) FROM account_subscription_links WHERE upstream_account_id = ?`), ev.acctID).Scan(&linkCount)
+				if linkCount == 0 {
+					var exists string
+					if qErr := tx.QueryRowContext(ctx, s.store.Rebind(`SELECT id FROM subscriptions WHERE id = ?`), ev.evSubID).Scan(&exists); qErr == nil {
+						resolvedSubID = exists
+					}
 				}
 			}
 

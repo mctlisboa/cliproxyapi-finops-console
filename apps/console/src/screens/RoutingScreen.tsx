@@ -48,6 +48,13 @@ export const RoutingScreen: React.FC = () => {
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [partialApplyReport, setPartialApplyReport] = useState<{
+    applied: string[];
+    failedTarget: string;
+    failedError: string;
+    skipped: string[];
+  } | null>(null);
+  const [loadedConfigFingerprint, setLoadedConfigFingerprint] = useState<string | null>(null);
   const [board, setBoard] = useState<RoutingBoard | null>(null);
   const [draftSettings, setDraftSettings] = useState<RoutingSettings | null>(null);
   const [draftPriorities, setDraftPriorities] = useState<Record<string, number>>({});
@@ -135,6 +142,12 @@ export const RoutingScreen: React.FC = () => {
         })),
       ]);
       const nextBoard = buildRoutingBoard(cfg, credsRes.files ?? []);
+      setLoadedConfigFingerprint(
+        JSON.stringify({
+          routing: (cfg as Record<string, unknown>)?.routing ?? null,
+          'api-keys': (cfg as Record<string, unknown>)?.['api-keys'] ?? null,
+        })
+      );
       setBoard(nextBoard);
       setDraftSettings(nextBoard.settings);
       setDraftPriorities({});
@@ -225,54 +238,125 @@ export const RoutingScreen: React.FC = () => {
     setSaving(true);
     setError(null);
     setNotice(null);
-    try {
-      // 1. Write credential priority/weight updates first (matches Management Center v1.29.9)
-      for (const m of board.members) {
-        if (m.location.kind !== 'credential') continue;
-        const fields: Record<string, unknown> = {};
-        if (draftPriorities[m.key] !== undefined && draftPriorities[m.key] !== m.priority) {
-          fields.priority = draftPriorities[m.key];
-        }
-        if (
-          draftWeights[m.key] !== undefined &&
-          draftWeights[m.key] !== (m.weights[0]?.weight ?? null)
-        ) {
-          fields.weight = draftWeights[m.key];
-        }
-        if (Object.keys(fields).length > 0) {
-          await mgmtAdapter.patchCredentialFields(m.location.name, fields);
-        }
-      }
+    setPartialApplyReport(null);
 
-      // 2. Patch routing settings in a single PATCH /config call when changed
-      const routingPatch: Record<string, unknown> = {};
-      if (draftSettings.strategy !== board.settings.strategy) {
-        routingPatch.strategy = draftSettings.strategy;
-      }
-      if (draftSettings.sessionAffinity !== board.settings.sessionAffinity) {
-        routingPatch['session-affinity'] = draftSettings.sessionAffinity;
+    const plannedSteps: Array<{
+      id: string;
+      label: string;
+      run: () => Promise<void>;
+    }> = [];
+
+    for (const m of board.members) {
+      if (m.location.kind !== 'credential') continue;
+      const fields: Record<string, unknown> = {};
+      if (draftPriorities[m.key] !== undefined && draftPriorities[m.key] !== m.priority) {
+        fields.priority = draftPriorities[m.key];
       }
       if (
-        draftSettings.requestRetry !== board.settings.requestRetry ||
-        draftSettings.maxRetryCredentials !== board.settings.maxRetryCredentials
+        draftWeights[m.key] !== undefined &&
+        draftWeights[m.key] !== (m.weights[0]?.weight ?? null)
       ) {
-        routingPatch.retry = {
-          'request-retry': draftSettings.requestRetry,
-          'max-retry-credentials': draftSettings.maxRetryCredentials,
+        fields.weight = draftWeights[m.key];
+      }
+      if (Object.keys(fields).length > 0) {
+        const credName = m.location.name;
+        plannedSteps.push({
+          id: m.key,
+          label: `Credential ${m.name} (${Object.keys(fields).join(', ')})`,
+          run: async () => {
+            await mgmtAdapter.patchCredentialFields(credName, fields);
+          },
+        });
+      }
+    }
+
+    const routingPatch: Record<string, unknown> = {};
+    if (draftSettings.strategy !== board.settings.strategy) {
+      routingPatch.strategy = draftSettings.strategy;
+    }
+    if (draftSettings.sessionAffinity !== board.settings.sessionAffinity) {
+      routingPatch['session-affinity'] = draftSettings.sessionAffinity;
+    }
+    if (
+      draftSettings.requestRetry !== board.settings.requestRetry ||
+      draftSettings.maxRetryCredentials !== board.settings.maxRetryCredentials
+    ) {
+      routingPatch.retry = {
+        'request-retry': draftSettings.requestRetry,
+        'max-retry-credentials': draftSettings.maxRetryCredentials,
+      };
+    }
+    if (Object.keys(routingPatch).length > 0) {
+      plannedSteps.push({
+        id: 'config',
+        label: `Core routing config (${Object.keys(routingPatch).join(', ')})`,
+        run: async () => {
+          await mgmtAdapter.patchConfig({ routing: routingPatch });
+        },
+      });
+    }
+
+    // Pre-save concurrent configuration change detection (snapshot comparison)
+    try {
+      const latestCfg = await mgmtAdapter.getConfig();
+      const latestFp = JSON.stringify({
+        routing: (latestCfg as Record<string, unknown>)?.routing ?? null,
+        'api-keys': (latestCfg as Record<string, unknown>)?.['api-keys'] ?? null,
+      });
+      if (loadedConfigFingerprint && latestFp !== loadedConfigFingerprint) {
+        setReviewOpen(false);
+        setSaving(false);
+        setError(
+          'Concurrent configuration change detected on CLIProxyAPI since this board loaded. No changes were applied — click Reload to fetch the latest configuration before editing.'
+        );
+        return;
+      }
+    } catch (err) {
+      setReviewOpen(false);
+      setSaving(false);
+      setError(
+        `Pre-save configuration check failed (no changes applied): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      return;
+    }
+
+    const applied: string[] = [];
+    let failedStep: { label: string; error: string } | null = null;
+    const skipped: string[] = [];
+
+    for (let i = 0; i < plannedSteps.length; i++) {
+      const step = plannedSteps[i];
+      if (failedStep) {
+        skipped.push(step.label);
+        continue;
+      }
+      try {
+        await step.run();
+        applied.push(step.label);
+      } catch (err) {
+        failedStep = {
+          label: step.label,
+          error: err instanceof Error ? err.message : String(err),
         };
       }
-      if (Object.keys(routingPatch).length > 0) {
-        await mgmtAdapter.patchConfig({ routing: routingPatch });
-      }
-
-      setReviewOpen(false);
-      setNotice(`Applied ${pendingChanges.length} routing change(s) and reloaded live configuration.`);
-      await loadBoard();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to apply routing changes');
-    } finally {
-      setSaving(false);
     }
+
+    setReviewOpen(false);
+    setSaving(false);
+    if (failedStep) {
+      setPartialApplyReport({
+        applied,
+        failedTarget: failedStep.label,
+        failedError: failedStep.error,
+        skipped,
+      });
+    } else {
+      setNotice(`Applied ${applied.length} routing operation(s) and reloaded live configuration.`);
+    }
+    // Always reload board so UI reflects exactly what landed on the server
+    await loadBoard();
   };
 
   const pluginPriorityRows = useMemo(() => {
@@ -346,9 +430,20 @@ export const RoutingScreen: React.FC = () => {
       {error && (
         <Alert
           theme="danger"
-          title="Unable to load routing state"
+          title="Unable to load or save routing state"
           message={error}
-          actions={<Alert.Action onClick={() => void loadBoard()}>Retry</Alert.Action>}
+          actions={<Alert.Action onClick={() => void loadBoard()}>Reload Live Config</Alert.Action>}
+        />
+      )}
+      {partialApplyReport && (
+        <Alert
+          theme="danger"
+          title={`Partial routing save — failed on ${partialApplyReport.failedTarget}`}
+          message={`Error: ${partialApplyReport.failedError}. Applied (${partialApplyReport.applied.length}): ${
+            partialApplyReport.applied.join('; ') || 'none'
+          }. Skipped (${partialApplyReport.skipped.length}): ${
+            partialApplyReport.skipped.join('; ') || 'none'
+          }. Recovery: the board has been reloaded from live CLIProxyAPI state; review what landed before retrying remaining edits.`}
         />
       )}
       {notice && <Alert theme="success" title={notice} />}

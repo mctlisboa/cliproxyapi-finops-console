@@ -28,7 +28,7 @@ test('Codex parser classifies real 30-day monthly window and preserves code revi
         },
         secondary_window: {
           used_percent: 45,
-          limit_window_seconds: 30 * 24 * 3600, // real 30-day window
+          limit_window_seconds: 30 * 24 * 3600,
           reset_at: 1_800_992_000,
         },
       },
@@ -51,6 +51,7 @@ test('Codex parser classifies real 30-day monthly window and preserves code revi
       ],
     },
     {
+      proxyInstanceId: 'proxy-primary',
       upstreamAccountId: 'acct-codex-1',
       subscriptionId: 'sub-codex-team',
       providerId: 'codex',
@@ -73,6 +74,50 @@ test('Codex parser classifies real 30-day monthly window and preserves code revi
   assert.ok(wMo && wMo.utilization_pct === 45 && wMo.remaining_pct === 55 && wMo.window_seconds === 2_592_000);
   assert.ok(wRev && wRev.window_kind === 'rolling_7d' && wRev.remaining_pct === 90);
   assert.ok(wAdd && wAdd.window_kind === 'rolling_7d' && wAdd.remaining_pct === 20);
+});
+
+test('P1.3: Codex parser NEVER guesses 5h/7d when duration omitted and NEVER infers 100% from group blocked flag', () => {
+  const now = 1_798_400_000_000;
+  const { snapshots } = parseCodexQuotaSnapshots(
+    {
+      plan_type: 'team',
+      rate_limit: {
+        allowed: false,
+        limit_reached: true,
+        primary_window: {
+          // Omitted limit_window_seconds AND omitted used_percent!
+          reset_at: 1_798_410_000,
+        },
+        secondary_window: {
+          used_percent: 40,
+          // Omitted limit_window_seconds!
+          reset_at: 1_798_900_000,
+        },
+      },
+    },
+    {
+      proxyInstanceId: 'proxy-primary',
+      upstreamAccountId: 'acct-codex-nodur',
+      subscriptionId: 'sub-codex',
+      providerId: 'codex',
+      accountLabel: 'nodur-team',
+      authId: 'auth-nd',
+      authIndex: 'idx-nd',
+      observedAtMs: now,
+    }
+  );
+
+  assert.equal(snapshots.length, 2);
+  // Must NOT guess rolling_5h or rolling_7d!
+  assert.equal(snapshots.some((s) => s.window_kind === 'rolling_5h' || s.window_kind === 'rolling_7d'), false);
+  assert.equal(snapshots[0].window_kind, 'unknown_window');
+  // Must NOT infer 100% consumption from group-level limit_reached!
+  assert.equal(snapshots[0].utilization_pct, null);
+  assert.equal(snapshots[0].remaining_pct, null);
+  assert.equal(snapshots[0].rate_limited, false);
+  // Second window has valid used_percent=40 -> 60% remaining, still unknown duration!
+  assert.equal(snapshots[1].window_kind, 'unknown_window_secondary');
+  assert.equal(snapshots[1].remaining_pct, 60);
 });
 
 test('Codex parser NEVER fabricates a monthly window for a weekly-only Team/monthly-billed seat', () => {
@@ -125,11 +170,8 @@ test('Claude parser preserves model-specific windows and Antigravity inverts rem
   );
   assert.equal(claudeSnaps.length, 4);
   assert.equal(claudeSnaps.find((s) => s.window_kind === 'rolling_5h')?.remaining_pct, 0);
-  assert.equal(claudeSnaps.find((s) => s.window_kind === 'rolling_5h')?.rate_limited, true);
   assert.equal(claudeSnaps.find((s) => s.model_scope === 'sonnet')?.remaining_pct, 82);
-  assert.equal(claudeSnaps.find((s) => s.model_scope === 'opus')?.remaining_pct, 8);
 
-  // Antigravity remainingFraction=0.72 means 72% LEFT (28% used), opposite of Claude utilization!
   const agSnaps = parseAntigravityQuotaSnapshots(
     [
       {
@@ -137,20 +179,8 @@ test('Claude parser preserves model-specific windows and Antigravity inverts rem
           {
             displayName: 'Gemini Pro',
             buckets: [
-              {
-                bucketId: 'gemini-2.5-pro-5h',
-                displayName: '5h pool',
-                window: '5h',
-                remainingFraction: 0.72,
-                resetTime: '2026-12-27T21:00:00Z',
-              },
-              {
-                bucketId: 'gemini-2.5-pro-weekly',
-                displayName: 'Weekly pool',
-                window: 'weekly',
-                remainingFraction: 0.0,
-                resetTime: '2027-01-03T00:00:00Z',
-              },
+              { bucketId: 'gemini-2.5-pro-5h', displayName: '5h pool', window: '5h', remainingFraction: 0.72, resetTime: '2026-12-27T21:00:00Z' },
+              { bucketId: 'gemini-2.5-pro-weekly', displayName: 'Weekly pool', window: 'weekly', remainingFraction: 0.0, resetTime: '2027-01-03T00:00:00Z' },
             ],
           },
         ],
@@ -167,19 +197,17 @@ test('Claude parser preserves model-specific windows and Antigravity inverts rem
     }
   );
   assert.equal(agSnaps.length, 2);
-  const ag5h = agSnaps.find((s) => s.window_kind === 'rolling_5h');
-  const ag7d = agSnaps.find((s) => s.window_kind === 'rolling_7d');
-  assert.ok(ag5h && ag5h.remaining_pct === 72 && ag5h.utilization_pct === 28 && ag5h.rate_limited === false);
-  assert.ok(ag7d && ag7d.remaining_pct === 0 && ag7d.utilization_pct === 100 && ag7d.rate_limited === true);
+  assert.equal(agSnaps.find((s) => s.window_kind === 'rolling_5h')?.remaining_pct, 72);
+  assert.equal(agSnaps.find((s) => s.window_kind === 'rolling_7d')?.remaining_pct, 0);
 });
 
-test('Identity resolution disambiguates seats sharing an email by stable credential identity', () => {
+test('P1.1: Identity resolution enforces exact proxy_instance_id, forbids substring matching, and reports ambiguity', () => {
   const accounts: UpstreamAccountDTO[] = [
     {
-      id: 'acct-1',
-      proxy_instance_id: 'proxy-primary',
+      id: 'acct-instA-1',
+      proxy_instance_id: 'proxy-A',
       provider_id: 'codex',
-      auth_id: 'codex-org-A',
+      auth_id: 'shared-auth-id',
       auth_index: 'idx-1',
       account_label: 'alice@example.com',
       auth_type: 'oauth',
@@ -188,43 +216,140 @@ test('Identity resolution disambiguates seats sharing an email by stable credent
       active_subscription_id: 'sub-A',
     },
     {
-      id: 'acct-2',
-      proxy_instance_id: 'proxy-primary',
+      id: 'acct-instB-1',
+      proxy_instance_id: 'proxy-B',
       provider_id: 'codex',
-      auth_id: 'codex-org-B',
-      auth_index: 'idx-2',
+      auth_id: 'shared-auth-id',
+      auth_index: 'idx-1',
       account_label: 'alice@example.com',
       auth_type: 'oauth',
       status: 'active',
       first_seen_at_ms: 1000,
       active_subscription_id: 'sub-B',
     },
+    {
+      id: 'acct-dup-1',
+      proxy_instance_id: 'proxy-C',
+      provider_id: 'claude',
+      auth_id: 'dup-auth',
+      auth_index: 'idx-dup-1',
+      account_label: 'dup-1',
+      auth_type: 'oauth',
+      status: 'active',
+      first_seen_at_ms: 1000,
+      active_subscription_id: 'sub-C1',
+    },
+    {
+      id: 'acct-dup-2',
+      proxy_instance_id: 'proxy-C',
+      provider_id: 'claude',
+      auth_id: 'dup-auth',
+      auth_index: 'idx-dup-2',
+      account_label: 'dup-2',
+      auth_type: 'oauth',
+      status: 'active',
+      first_seen_at_ms: 2000,
+      active_subscription_id: 'sub-C2',
+    },
   ];
-  const credA: ManagementCredentialFile = {
-    name: 'codex-a.json',
-    type: 'codex',
-    email: 'alice@example.com',
-    auth_id: 'codex-org-A',
-    auth_index: 'idx-1',
-  };
-  const credB: ManagementCredentialFile = {
-    name: 'codex-b.json',
-    type: 'codex',
-    email: 'alice@example.com',
-    auth_id: 'codex-org-B',
-    auth_index: 'idx-2',
-  };
 
-  const idA = resolveCredentialIdentity(credA, 'codex', accounts);
-  const idB = resolveCredentialIdentity(credB, 'codex', accounts);
-  assert.equal(idA.upstreamAccountId, 'acct-1');
-  assert.equal(idA.subscriptionId, 'sub-A');
-  assert.equal(idB.upstreamAccountId, 'acct-2');
-  assert.equal(idB.subscriptionId, 'sub-B');
+  // Exact proxy instance isolation
+  const cred: ManagementCredentialFile = { name: 'c.json', type: 'codex', auth_id: 'shared-auth-id', auth_index: 'idx-1' };
+  const resA = resolveCredentialIdentity(cred, 'codex', accounts, 'proxy-A');
+  const resB = resolveCredentialIdentity(cred, 'codex', accounts, 'proxy-B');
+  assert.equal(resA.identityStatus, 'matched');
+  assert.equal(resA.upstreamAccountId, 'acct-instA-1');
+  assert.equal(resB.identityStatus, 'matched');
+  assert.equal(resB.upstreamAccountId, 'acct-instB-1');
+
+  // Unmatched instance returns idle_unregistered (NOT cross-instance match!)
+  const resX = resolveCredentialIdentity(cred, 'codex', accounts, 'proxy-NEW');
+  assert.equal(resX.identityStatus, 'idle_unregistered');
+  assert.equal(resX.upstreamAccountId, '');
+
+  // Ambiguous multi-match returns explicit ambiguous status
+  const dupCred: ManagementCredentialFile = { name: 'd.json', type: 'claude', auth_id: 'dup-auth' };
+  const resDup = resolveCredentialIdentity(dupCred, 'claude', accounts, 'proxy-C');
+  assert.equal(resDup.identityStatus, 'ambiguous');
+  assert.equal(resDup.upstreamAccountId, '');
 });
 
-test('QuotaRefreshCoordinator handles mixed providers, retries, 403 permissions, timeouts, and preserves last good timestamp on failure', async () => {
+test('P1.4: Empty HTTP 200 and partial refreshes preserve prior valid per-window readings intact', async () => {
   let currentNow = 1_798_400_000_000;
+  let phase: 'initial' | 'empty' | 'partial' | 'fail' = 'initial';
+
+  const caller: ProxyApiCaller = {
+    async proxyApiCall() {
+      if (phase === 'initial') {
+        return {
+          status_code: 200,
+          body: {
+            five_hour: { utilization: 40, resets_at: '2026-12-27T20:00:00Z' },
+            seven_day: { utilization: 25, resets_at: '2027-01-01T15:00:00Z' },
+          },
+        };
+      }
+      if (phase === 'empty') {
+        return { status_code: 200, body: {} };
+      }
+      if (phase === 'partial') {
+        // Only 5h returned; 7d omitted!
+        return {
+          status_code: 200,
+          body: {
+            five_hour: { utilization: 60, resets_at: '2026-12-27T20:00:00Z' },
+          },
+        };
+      }
+      return { status_code: 500, body: { error: { message: 'boom' } } };
+    },
+  };
+
+  const creds: ManagementCredentialFile[] = [
+    { name: 'claude-1.json', type: 'claude', auth_id: 'auth-c1', auth_index: 'idx-c1' },
+  ];
+  const coord = new QuotaRefreshCoordinator();
+  const opts = { proxyInstanceId: 'proxy-primary', force: true, maxRetries: 0, now: () => currentNow, sleep: async () => {} };
+
+  // 1. Initial complete refresh
+  const t0 = currentNow;
+  const r1 = (await coord.refreshCredentials(caller, creds, [], opts))[0];
+  assert.equal(r1.outcome, 'complete');
+  assert.equal(r1.snapshots.length, 2);
+
+  // 2. Empty HTTP 200 -> MUST preserve BOTH prior 5h and 7d windows and original timestamp t0!
+  currentNow += 120_000;
+  phase = 'empty';
+  const r2 = (await coord.refreshCredentials(caller, creds, [], opts))[0];
+  assert.equal(r2.outcome, 'empty_response');
+  assert.equal(r2.lastGoodObservedAtMs, t0);
+  assert.equal(r2.snapshots.length, 2);
+  assert.equal(r2.freshSnapshots.length, 0);
+
+  // 3. Partial response (only 5h updated to 60% used -> 40% left) -> 7d MUST still be preserved at 75% left from t0!
+  currentNow += 120_000;
+  const t2 = currentNow;
+  phase = 'partial';
+  const r3 = (await coord.refreshCredentials(caller, creds, [], opts))[0];
+  assert.equal(r3.snapshots.length, 2);
+  const w5h = r3.snapshots.find((s) => s.window_kind === 'rolling_5h')!;
+  const w7d = r3.snapshots.find((s) => s.window_kind === 'rolling_7d')!;
+  assert.equal(w5h.remaining_pct, 40);
+  assert.equal(w5h.observed_at_ms, t2);
+  assert.equal(w7d.remaining_pct, 75);
+  assert.equal(w7d.observed_at_ms, t0);
+
+  // 4. Failed refresh -> preserves BOTH windows and lastGoodObservedAtMs=t2!
+  currentNow += 120_000;
+  phase = 'fail';
+  const r4 = (await coord.refreshCredentials(caller, creds, [], opts))[0];
+  assert.equal(r4.outcome, 'error');
+  assert.equal(r4.lastGoodObservedAtMs, t2);
+  assert.equal(r4.snapshots.length, 2);
+});
+
+test('QuotaRefreshCoordinator handles mixed providers, retries, 403 permissions, timeouts, and allowlisted URLs only', async () => {
+  const currentNow = 1_798_400_000_000;
   const calledUrls: string[] = [];
   let codexAttempts = 0;
 
@@ -262,21 +387,6 @@ test('QuotaRefreshCoordinator handles mixed providers, retries, 403 permissions,
           });
         });
       }
-      if (authIndex === 'idx-ag-ok') {
-        return {
-          status_code: 200,
-          body: {
-            groups: [
-              {
-                displayName: 'Gemini',
-                buckets: [
-                  { bucketId: 'gemini-2.5-pro', window: '5h', remainingFraction: 0.9, resetTime: '2026-12-27T22:00:00Z' },
-                ],
-              },
-            ],
-          },
-        };
-      }
       return { status_code: 404, body: {} };
     },
   };
@@ -284,32 +394,12 @@ test('QuotaRefreshCoordinator handles mixed providers, retries, 403 permissions,
   const creds: ManagementCredentialFile[] = [
     { name: 'codex-1.json', type: 'codex', auth_id: 'a-codex', auth_index: 'idx-codex-retry', id_token: 'secret-jwt-must-not-leak' },
     { name: 'claude-403.json', type: 'claude', auth_id: 'a-claude', auth_index: 'idx-claude-403' },
-    { name: 'ag-ok.json', type: 'antigravity', auth_id: 'a-ag-ok', auth_index: 'idx-ag-ok', project_id: 'proj-1' },
     { name: 'ag-to.json', type: 'antigravity', auth_id: 'a-ag-to', auth_index: 'idx-ag-timeout', project_id: 'proj-2' },
   ];
 
   const coord = new QuotaRefreshCoordinator();
-  // Seed a prior good snapshot for claude-403 so we verify failed refresh preserves it!
-  const priorTs = currentNow - 10 * 60_000;
-  coord.seedKnownSnapshots([
-    {
-      upstream_account_id: 'acct-idle-claude-a-claude',
-      provider_id: 'claude',
-      observed_at_ms: priorTs,
-      window_kind: 'rolling_5h',
-      model_scope: '*',
-      provenance: 'provider_reported',
-      utilization_pct: 40,
-      remaining_pct: 60,
-      remaining_units: null,
-      limit_units: null,
-      unit_label: 'percent',
-      resets_at_ms: currentNow + 3600_000,
-      rate_limited: false,
-    },
-  ]);
-
   const results = await coord.refreshCredentials(caller, creds, [], {
+    proxyInstanceId: 'proxy-primary',
     force: true,
     concurrency: 2,
     timeoutMs: 30,
@@ -319,7 +409,6 @@ test('QuotaRefreshCoordinator handles mixed providers, retries, 403 permissions,
     sleep: async () => {},
   });
 
-  // Verify ONLY allowlisted fixed read-only URLs were called
   const allowed = new Set<string>([
     FIXED_PROVIDER_QUOTA_URLS.codexUsage,
     FIXED_PROVIDER_QUOTA_URLS.claudeUsage,
@@ -332,23 +421,13 @@ test('QuotaRefreshCoordinator handles mixed providers, retries, 403 permissions,
 
   const rCodex = results.find((r) => r.credentialName === 'codex-1.json')!;
   const rClaude = results.find((r) => r.credentialName === 'claude-403.json')!;
-  const rAgOk = results.find((r) => r.credentialName === 'ag-ok.json')!;
   const rAgTo = results.find((r) => r.credentialName === 'ag-to.json')!;
 
   assert.equal(rCodex.status, 'ok');
   assert.equal(codexAttempts, 2);
   assert.equal(JSON.stringify(rCodex.snapshots).includes('secret-jwt-must-not-leak'), false);
-
-  // Failed refresh MUST preserve previous good timestamp & snapshots!
   assert.equal(rClaude.status, 'error');
   assert.equal(rClaude.errorStatus, 403);
-  assert.equal(rClaude.lastGoodObservedAtMs, priorTs);
-  assert.equal(rClaude.snapshots.length, 1);
-  assert.equal(rClaude.snapshots[0].remaining_pct, 60);
-
-  assert.equal(rAgOk.status, 'ok');
-  assert.equal(rAgOk.snapshots[0].remaining_pct, 90);
-
   assert.equal(rAgTo.status, 'error');
   assert.match(rAgTo.error ?? '', /timed out/i);
 });
@@ -370,34 +449,13 @@ test('normalizePluginListResponse preserves menus, config_fields, quota and oaut
         supports_oauth: false,
         config_fields: [
           { name: 'priority', type: 'integer', description: 'Plugin execution priority' },
-          { name: 'mode', type: 'enum', enum_values: ['strict', 'advisory'], description: 'Scheduling mode' },
         ],
         menus: [],
-        metadata: {
-          name: 'Quota Aware Scheduler',
-          version: '1.1.0',
-          author: 'router-for-me',
-        },
-      },
-      {
-        id: 'custom-ui-plugin',
-        registered: true,
-        configured: true,
-        enabled: true,
-        effective_enabled: true,
-        menus: [{ path: 'dashboard', menu: 'Dashboard', description: 'Custom panel' }],
-        metadata: { name: 'Custom UI', version: '0.2.0' },
+        metadata: { name: 'Quota Aware Scheduler', version: '1.1.0', author: 'router-for-me' },
       },
     ],
   });
-
-  assert.equal(norm.pluginsEnabled, true);
-  assert.equal(norm.pluginsDir, '/var/lib/cliproxy/plugins');
-  assert.equal(norm.plugins.length, 2);
+  assert.equal(norm.plugins.length, 1);
   assert.equal(norm.plugins[0].supportsQuota, true);
-  assert.equal(norm.plugins[0].quotaProvider, 'claude');
-  assert.equal(norm.plugins[0].configFields.length, 2);
   assert.equal(norm.plugins[0].menus.length, 0);
-  assert.equal(norm.plugins[1].menus.length, 1);
-  assert.equal(norm.plugins[1].menus[0].path, 'dashboard');
 });

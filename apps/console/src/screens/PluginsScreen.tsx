@@ -498,6 +498,26 @@ export const PluginsScreen: React.FC = () => {
 
               <div className="cpa-kv-grid">
                 <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">Registered (Proxy Recognizes)</Text>
+                  <Text variant="body-1">{inspectedPlugin.registered ? 'Yes' : 'No'}</Text>
+                </div>
+                <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">Enabled (Configuration)</Text>
+                  <Text variant="body-1">{inspectedPlugin.enabled ? 'Enabled' : 'Disabled'}</Text>
+                </div>
+                <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">Active (Loaded in Runtime)</Text>
+                  <Text variant="body-1">{inspectedPlugin.effectiveEnabled ? 'Active' : 'Inactive'}</Text>
+                </div>
+                <div className="cpa-kv-item">
+                  <Text variant="caption-2" color="secondary">Handling Requests / Routing Evidence</Text>
+                  <Text variant="body-1" color="secondary">
+                    {inspectedPlugin.id === 'finops-usage-observer' && pluginHealth
+                      ? 'Confirmed by collector health'
+                      : 'Not proven by plugin list or priority alone'}
+                  </Text>
+                </div>
+                <div className="cpa-kv-item">
                   <Text variant="caption-2" color="secondary">Binary Path</Text>
                   <Text variant="body-1" className="cpa-mono">{inspectedPlugin.path || '—'}</Text>
                 </div>

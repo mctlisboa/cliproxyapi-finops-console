@@ -1,7 +1,9 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -353,6 +355,175 @@ func TestQuotaUnifiedHeaders_IngestLiveAndErrorSurfacing(t *testing.T) {
 	}
 }
 
+// TestQuotaIdleAccountPersistenceAndReconciliation verifies:
+// - P0: Newly discovered idle account persists cleanly with canonical non-null account_key_hash
+// - P0: Partial batch isolation (one invalid snapshot does NOT abort valid seats in the same batch)
+// - P1.1: Cross-instance mismatch and conflicting subscription_id are rejected server-side
+// - P1.5: 5-step retrospective assignment reconciliation updates existing quota snapshots with ZERO duplicates
+func TestQuotaIdleAccountPersistenceAndReconciliation(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, "sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer store.Close()
+
+	srv := api.NewServer(config.Config{
+		ProxyInstanceID:    "proxy-primary",
+		HMACSalt:           "test-salt-1234",
+		PricingSyncOffline: true,
+		PricingStaleAfter:  48 * time.Hour,
+	}, store)
+	defer srv.CloseSSE()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	now := time.Now().UnixMilli()
+
+	// --- P0: Newly discovered idle account + partial batch isolation ---
+	u18 := 18.0
+	uInvalid := 150.0 // out of [0, 100] -> must fail this item ONLY, not abort idle seat!
+	var batchResp struct {
+		OK                 bool     `json:"ok"`
+		Recorded           int      `json:"recorded"`
+		Failed             int      `json:"failed"`
+		ResolvedAccountIDs []string `json:"resolved_account_ids"`
+	}
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/quotas/batch", map[string]any{
+		"snapshots": []api.QuotaSnapshotDTO{
+			{
+				ProxyInstanceID:   "proxy-primary",
+				UpstreamAccountID: "", // newly discovered idle seat!
+				ProviderID:        "claude",
+				AuthID:            "auth-idle-claude-99",
+				AuthIndex:         "idx-idle-99",
+				AccountLabel:      "idle-seat@example.com",
+				ObservedAtMs:      now - 10_000,
+				WindowKind:        "rolling_5h",
+				ModelScope:        "*",
+				Provenance:        "provider_reported",
+				UtilizationPct:    &u18,
+				UnitLabel:         "percent",
+			},
+			{
+				ProxyInstanceID:   "proxy-primary",
+				UpstreamAccountID: "",
+				ProviderID:        "claude",
+				AuthID:            "auth-bad-util",
+				ObservedAtMs:      now - 10_000,
+				WindowKind:        "rolling_5h",
+				ModelScope:        "*",
+				Provenance:        "provider_reported",
+				UtilizationPct:    &uInvalid,
+				UnitLabel:         "percent",
+			},
+		},
+	}, &batchResp)
+	if batchResp.Recorded != 1 || batchResp.Failed != 1 {
+		t.Fatalf("expected isolated batch recorded=1 failed=1, got %+v", batchResp)
+	}
+	idleAcctID := batchResp.ResolvedAccountIDs[0]
+	if idleAcctID == "" {
+		t.Fatalf("expected canonical resolved_account_id for idle seat")
+	}
+	var hashVal string
+	if err := store.SQL.QueryRowContext(ctx, `SELECT account_key_hash FROM upstream_accounts WHERE id = ?`, idleAcctID).Scan(&hashVal); err != nil || hashVal == "" {
+		t.Fatalf("expected non-empty account_key_hash on persisted idle account, got %q err=%v", hashVal, err)
+	}
+
+	// --- P1.1: Cross-instance mismatch rejected ---
+	var crossInstResp struct {
+		Recorded int `json:"recorded"`
+		Failed   int `json:"failed"`
+	}
+	crossBody, _ := json.Marshal(map[string]any{
+		"snapshots": []api.QuotaSnapshotDTO{
+			{
+				ProxyInstanceID:   "proxy-OTHER-instance",
+				UpstreamAccountID: idleAcctID,
+				ProviderID:        "claude",
+				ObservedAtMs:      now,
+				WindowKind:        "rolling_5h",
+				ModelScope:        "*",
+				UtilizationPct:    &u18,
+				UnitLabel:         "percent",
+			},
+		},
+	})
+	resp, err := http.Post(ts.URL+"/api/v1/quotas/batch", "application/json", bytes.NewReader(crossBody))
+	if err != nil {
+		t.Fatalf("cross-instance post: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for cross-instance write, got %d", resp.StatusCode)
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&crossInstResp)
+	if crossInstResp.Recorded != 0 || crossInstResp.Failed != 1 {
+		t.Fatalf("expected cross-instance write rejected, got %+v", crossInstResp)
+	}
+
+	// --- P1.5: 5-step retrospective assignment reconciliation ---
+	// 1. Account generates usage BEFORE subscription assignment
+	doJSON(t, http.MethodPut, ts.URL+"/api/v1/subscriptions/sub-retro", api.SubscriptionDTO{
+		ID: "sub-retro", Name: "Retro Claude Max", ProviderID: "claude", PlanName: "Max 20x",
+		BillingMode: "fixed_recurring", Currency: "USD", MonthlyFeeMicros: 200_000_000,
+		BillingFrequency: "monthly", BillingAnchorDay: 1, ActivatedAtMs: now - 30*86400_000,
+		CostProvenance: "configured_recurring", AllocationMethod: "api_equivalent",
+	}, nil)
+	if _, _, _, err := srv.IngestEvents(ctx, "proxy-primary", "native_plugin", []api.IngestUsageEvent{
+		{
+			ProxyInstanceID: "proxy-primary",
+			RequestID:       "req-retro-1",
+			RequestedAtMs:   now - 3600_000,
+			ProviderID:      "claude",
+			AuthID:          "auth-retro-seat",
+			AuthIndex:       "idx-retro",
+			ExecutedModel:   "claude-sonnet-4-6",
+			HTTPStatus:      200,
+			SafeHeaders: map[string]string{
+				"anthropic-ratelimit-unified-7d-utilization": "0.35",
+				"anthropic-ratelimit-unified-7d-status":      "allowed",
+				"anthropic-ratelimit-unified-7d-reset":       "1798822800",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ingest pre-assignment event: %v", err)
+	}
+
+	var retroAcctID string
+	if err := store.SQL.QueryRowContext(ctx, `SELECT id FROM upstream_accounts WHERE auth_id = 'auth-retro-seat'`).Scan(&retroAcctID); err != nil {
+		t.Fatalf("lookup retro acct: %v", err)
+	}
+
+	// 2. Quota backfill runs (snapshot is initially unlinked)
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/admin/quota-backfill", map[string]any{"full_rescan": true}, nil)
+	var subBefore sql.NullString
+	var countBefore int
+	_ = store.SQL.QueryRowContext(ctx, `SELECT subscription_id, COUNT(*) FROM quota_snapshots WHERE upstream_account_id = ?`, retroAcctID).Scan(&subBefore, &countBefore)
+	if subBefore.Valid || countBefore != 1 {
+		t.Fatalf("expected 1 unlinked snapshot before assignment, got sub=%v count=%d", subBefore, countBefore)
+	}
+
+	// 3. Operator retrospectively assigns the account to sub-retro (WITHOUT link backfill first, to also test backfill reconciliation directly!)
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/upstream-accounts/"+retroAcctID+"/subscription-link", map[string]any{
+		"subscription_id":   "sub-retro",
+		"effective_mode":    "first_activity",
+		"backfill_unlinked": false,
+	}, nil)
+
+	// 4. Quota backfill runs again
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/admin/quota-backfill", map[string]any{"full_rescan": true}, nil)
+
+	// 5. Existing observation MUST now be attributed to sub-retro with ZERO duplication!
+	var subAfter sql.NullString
+	var countAfter int
+	_ = store.SQL.QueryRowContext(ctx, `SELECT subscription_id, COUNT(*) FROM quota_snapshots WHERE upstream_account_id = ?`, retroAcctID).Scan(&subAfter, &countAfter)
+	if !subAfter.Valid || subAfter.String != "sub-retro" || countAfter != 1 {
+		t.Fatalf("P1.5 failure: expected 1 snapshot reconciled to sub-retro with 0 duplicates, got sub=%v count=%d", subAfter, countAfter)
+	}
+}
+
 func TestQuotaUnifiedHeaders_PostgresMigrationAndBackfill(t *testing.T) {
 	dsn := os.Getenv("ANALYTICS_TEST_PG_DSN")
 	if dsn == "" {
@@ -431,5 +602,34 @@ func TestQuotaUnifiedHeaders_PostgresMigrationAndBackfill(t *testing.T) {
 	}
 	if cnt != 2 {
 		t.Fatalf("pg backfill expected 2 deduplicated snapshots, got %d", cnt)
+	}
+
+	// P0 on PostgreSQL: Newly discovered idle account via /api/v1/quotas/batch persists cleanly with account_key_hash!
+	u22 := 22.0
+	var idleResp struct {
+		OK                 bool     `json:"ok"`
+		Recorded           int      `json:"recorded"`
+		Failed             int      `json:"failed"`
+		ResolvedAccountIDs []string `json:"resolved_account_ids"`
+	}
+	doJSON(t, http.MethodPost, ts.URL+"/api/v1/quotas/batch", map[string]any{
+		"snapshots": []api.QuotaSnapshotDTO{
+			{
+				ProxyInstanceID: "proxy-pg",
+				ProviderID:      "codex",
+				AuthID:          "auth-pg-idle-codex",
+				AuthIndex:       "idx-pg-idle",
+				AccountLabel:    "idle-codex-pg@example.com",
+				ObservedAtMs:    now,
+				WindowKind:      "rolling_monthly",
+				ModelScope:      "*",
+				Provenance:      "provider_reported",
+				UtilizationPct:  &u22,
+				UnitLabel:       "percent",
+			},
+		},
+	}, &idleResp)
+	if !idleResp.OK || idleResp.Recorded != 1 || idleResp.Failed != 0 || idleResp.ResolvedAccountIDs[0] == "" {
+		t.Fatalf("pg idle account batch failed: %+v", idleResp)
 	}
 }

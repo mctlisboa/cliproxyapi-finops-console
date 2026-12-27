@@ -255,11 +255,13 @@ export interface QuotaBackfillStatus {
 
 export interface QuotaSnapshotDTO {
   id?: number;
+  proxy_instance_id?: string;
   upstream_account_id: string;
   subscription_id?: string;
   subscription_name?: string;
   provider_id?: string;
   account_label?: string;
+  account_id?: string;
   auth_id?: string;
   auth_index?: string;
   observed_at_ms: number;

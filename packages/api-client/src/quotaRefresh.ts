@@ -4,12 +4,14 @@ import type { ManagementApiAdapter } from './managementAdapter.ts';
 /**
  * Provider quota refresh layer for Codex, Claude, and Antigravity.
  *
- * Security & Read-Only Guarantees:
+ * Security & Correctness Guarantees:
  * - Only queries fixed, allowlisted, read-only usage endpoints via Management API proxyApiCall.
  * - Never sends OAuth tokens, id_tokens, or credential secrets to Analytics.
  * - Never calls reset-credit consumption, cooldown reset, or account setting write endpoints.
- * - Resolves accounts by provider + stable credential identity (auth_id, auth_index, account_id,
- *   project_id, or credential filename) — never by email alone.
+ * - Resolves accounts strictly by (proxy_instance_id, provider_id) + exact stable credential
+ *   identifiers (never email alone, never substring matching); detects ambiguous multi-matches.
+ * - Classifies Codex windows strictly by returned duration (never guesses 5h/7d or 100% usage).
+ * - Preserves per-window last valid observations across empty, partial, and failed refreshes.
  */
 
 export const FIXED_PROVIDER_QUOTA_URLS = {
@@ -50,6 +52,15 @@ const MAX_MONTH_SECONDS = 31 * 24 * 60 * 60;
 
 export type SupportedQuotaProvider = 'claude' | 'codex' | 'antigravity';
 
+export type CredentialIdentityStatus = 'matched' | 'idle_unregistered' | 'ambiguous';
+
+export type QuotaRefreshOutcome =
+  | 'complete'
+  | 'partial'
+  | 'empty_response'
+  | 'error'
+  | 'cached';
+
 export interface ManagementCredentialFile {
   name: string;
   id?: string;
@@ -88,12 +99,18 @@ export interface CredentialQuotaRefreshResult {
   credentialKey: string;
   credentialName: string;
   providerId: SupportedQuotaProvider;
+  proxyInstanceId: string;
+  identityStatus: CredentialIdentityStatus;
   upstreamAccountId: string;
   subscriptionId: string;
   accountLabel: string;
   status: 'ok' | 'error' | 'skipped';
+  outcome: QuotaRefreshOutcome;
   planType?: string | null;
+  /** Merged display snapshots (new valid windows + preserved prior valid windows). */
   snapshots: QuotaSnapshotDTO[];
+  /** Newly fetched valid snapshots eligible for backend persistence. */
+  freshSnapshots: QuotaSnapshotDTO[];
   observedAtMs: number | null;
   lastGoodObservedAtMs: number | null;
   fromCache?: boolean;
@@ -102,6 +119,8 @@ export interface CredentialQuotaRefreshResult {
 }
 
 export interface QuotaRefreshOptions {
+  /** Active proxy instance ID for strict multi-instance account isolation (P1.1). */
+  proxyInstanceId?: string;
   /** Force bypass of TTL cache. */
   force?: boolean;
   /** Maximum concurrent provider calls (default: 3). */
@@ -167,12 +186,25 @@ function roundPct(v: number): number {
   return Math.round(clamped * 100) / 100;
 }
 
+function windowDedupKey(s: Pick<QuotaSnapshotDTO, 'window_kind' | 'unit_label' | 'model_scope'>): string {
+  return `${s.window_kind}|${s.unit_label || 'percent'}|${s.model_scope || '*'}`;
+}
+
+function isSnapshotValidReading(s: QuotaSnapshotDTO): boolean {
+  return (
+    (typeof s.utilization_pct === 'number' &&
+      Number.isFinite(s.utilization_pct) &&
+      s.utilization_pct >= 0 &&
+      s.utilization_pct <= 100) ||
+    (typeof s.remaining_units === 'number' && Number.isFinite(s.remaining_units))
+  );
+}
+
 export function parseResetInstantMs(candidates: readonly unknown[], nowMs: number): number | null {
   for (const c of candidates) {
     if (typeof c === 'string') {
       const trimmed = c.trim();
       if (!trimmed) continue;
-      // Try numeric Unix timestamp first if pure numeric
       if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
         const num = Number(trimmed);
         if (Number.isFinite(num) && num > 0) {
@@ -360,28 +392,38 @@ async function resolveAntigravityProjectId(
   }
 }
 
-/**
- * Resolves a management credential file to an existing Analytics upstream account
- * (or builds a deterministic non-secret identity for an idle seat).
- *
- * Matching precedence (never email alone, because multiple seats can share an email):
- *   1. (provider, auth_id / file.id)
- *   2. (provider, auth_index)
- *   3. (provider, account_id / chatgpt_account_id / project_id)
- *   4. (provider, credential file name)
- */
-export function resolveCredentialIdentity(
-  file: ManagementCredentialFile,
-  providerId: SupportedQuotaProvider,
-  upstreamAccounts: readonly UpstreamAccountDTO[]
-): {
+export interface ResolvedCredentialIdentity {
+  identityStatus: CredentialIdentityStatus;
+  ambiguityReason?: string;
+  proxyInstanceId: string;
   credentialKey: string;
+  /** Canonical Analytics upstream_account_id when matched; empty string when idle_unregistered or ambiguous. */
   upstreamAccountId: string;
+  /** Stable client-side grouping key (works even in Management-only mode). */
+  localAccountKey: string;
   subscriptionId: string;
   accountLabel: string;
   authId: string;
   authIndex: string;
-} {
+  accountId: string;
+}
+
+/**
+ * Resolves a management credential file to an existing Analytics upstream account
+ * strictly within the active proxy instance and provider (P1.1).
+ *
+ * Strict matching rules:
+ *   - Filter by exact provider_id AND exact proxy_instance_id (when supplied).
+ *   - ZERO substring matching and ZERO email-only matching.
+ *   - Precedence: exact auth_id -> exact auth_index -> exact provider account_id -> exact filename.
+ *   - If >1 account matches any step, returns `identityStatus: 'ambiguous'` explicitly.
+ */
+export function resolveCredentialIdentity(
+  file: ManagementCredentialFile,
+  providerId: SupportedQuotaProvider,
+  upstreamAccounts: readonly UpstreamAccountDTO[],
+  proxyInstanceId = ''
+): ResolvedCredentialIdentity {
   const authId = asTrimmedString(file.auth_id ?? file.id) ?? '';
   const authIndex = normalizeAuthIndex(file) ?? '';
   const accountId =
@@ -399,46 +441,90 @@ export function resolveCredentialIdentity(
       ? `${email} (${accountId.slice(0, 8)})`
       : email || friendlyBase || authIndex || 'Unknown account');
 
-  const sameProvider = upstreamAccounts.filter(
-    (a) => a.provider_id.toLowerCase() === providerId
-  );
+  const instFilter = proxyInstanceId.trim();
+  const candidates = upstreamAccounts.filter((a) => {
+    if (a.provider_id.toLowerCase() !== providerId) return false;
+    if (instFilter && a.proxy_instance_id !== instFilter) return false;
+    return true;
+  });
 
-  let matched: UpstreamAccountDTO | undefined;
+  const stableDiscriminator = authId || authIndex || accountId || fileName || 'unknown';
+  const credentialKey = `${instFilter || 'default'}:${providerId}:${stableDiscriminator}`;
+
+  const tryExactStep = (
+    stepName: string,
+    predicate: (a: UpstreamAccountDTO) => boolean
+  ): { match?: UpstreamAccountDTO; ambiguous?: string } | null => {
+    const hits = candidates.filter(predicate);
+    if (hits.length === 1) return { match: hits[0] };
+    if (hits.length > 1) {
+      return {
+        ambiguous: `Ambiguous ${providerId} credential match on ${stepName} (${hits.length} upstream accounts: ${hits.map((h) => h.id).join(', ')})`,
+      };
+    }
+    return null;
+  };
+
+  let resolved: { match?: UpstreamAccountDTO; ambiguous?: string } | null = null;
   if (authId) {
-    matched = sameProvider.find((a) => a.auth_id && a.auth_id === authId);
+    resolved = tryExactStep('auth_id', (a) => Boolean(a.auth_id) && a.auth_id === authId);
   }
-  if (!matched && authIndex) {
-    matched = sameProvider.find((a) => a.auth_index && a.auth_index === authIndex);
+  if (!resolved && authIndex) {
+    resolved = tryExactStep('auth_index', (a) => Boolean(a.auth_index) && a.auth_index === authIndex);
   }
-  if (!matched && accountId) {
-    matched = sameProvider.find(
-      (a) =>
-        a.auth_id === accountId ||
-        a.id.includes(accountId) ||
-        a.account_label.includes(accountId)
-    );
+  if (!resolved && accountId) {
+    resolved = tryExactStep('account_id', (a) => Boolean(a.auth_id) && a.auth_id === accountId);
   }
-  if (!matched && fileName) {
-    matched = sameProvider.find(
+  if (!resolved && fileName) {
+    resolved = tryExactStep(
+      'file_name',
       (a) => a.auth_id === fileName || a.account_label === fileName || a.account_label === friendlyBase
     );
   }
 
-  const stableDiscriminator = authId || authIndex || accountId || fileName || 'unknown';
-  const credentialKey = `${providerId}:${stableDiscriminator}`;
-  const safeIdSlug = stableDiscriminator
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48);
+  if (resolved?.ambiguous) {
+    return {
+      identityStatus: 'ambiguous',
+      ambiguityReason: resolved.ambiguous,
+      proxyInstanceId: instFilter,
+      credentialKey,
+      upstreamAccountId: '',
+      localAccountKey: credentialKey,
+      subscriptionId: '',
+      accountLabel,
+      authId: authId || fileName,
+      authIndex,
+      accountId,
+    };
+  }
+
+  if (resolved?.match) {
+    const m = resolved.match;
+    return {
+      identityStatus: 'matched',
+      proxyInstanceId: m.proxy_instance_id || instFilter,
+      credentialKey,
+      upstreamAccountId: m.id,
+      localAccountKey: m.id,
+      subscriptionId: m.active_subscription_id ?? '',
+      accountLabel: m.account_label || accountLabel,
+      authId: m.auth_id || authId || fileName,
+      authIndex: m.auth_index || authIndex,
+      accountId,
+    };
+  }
 
   return {
+    identityStatus: 'idle_unregistered',
+    proxyInstanceId: instFilter,
     credentialKey,
-    upstreamAccountId: matched?.id ?? `acct-idle-${providerId}-${safeIdSlug || 'seat'}`,
-    subscriptionId: matched?.active_subscription_id ?? '',
-    accountLabel: matched?.account_label || accountLabel,
-    authId: matched?.auth_id || authId || fileName,
-    authIndex: matched?.auth_index || authIndex,
+    upstreamAccountId: '',
+    localAccountKey: credentialKey,
+    subscriptionId: '',
+    accountLabel,
+    authId: authId || fileName,
+    authIndex,
+    accountId,
   };
 }
 
@@ -447,20 +533,25 @@ export function resolveCredentialIdentity(
  * ========================================================================== */
 
 interface BaseSnapshotMeta {
+  proxyInstanceId?: string;
   upstreamAccountId: string;
   subscriptionId: string;
   providerId: SupportedQuotaProvider;
   accountLabel: string;
   authId: string;
   authIndex: string;
+  accountId?: string;
   observedAtMs: number;
   planType?: string | null;
 }
 
+/**
+ * Strictly classifies Codex window duration from returned `limit_window_seconds` (P1.3).
+ * Never assumes primary=5h or secondary=7d when duration is omitted!
+ */
 function classifyCodexWindowDuration(
-  seconds: number | null,
-  fallbackKind: 'rolling_5h' | 'rolling_7d' | null
-): { windowKind: string; windowSeconds: number | null } | null {
+  seconds: number | null
+): { windowKind: string; windowSeconds: number | null } {
   if (seconds !== null && seconds > 0) {
     if (seconds === FIVE_HOUR_SECONDS) {
       return { windowKind: 'rolling_5h', windowSeconds: seconds };
@@ -471,24 +562,22 @@ function classifyCodexWindowDuration(
     if (seconds >= MIN_MONTH_SECONDS && seconds <= MAX_MONTH_SECONDS) {
       return { windowKind: 'rolling_monthly', windowSeconds: seconds };
     }
-    // Preserve other explicit durations without misclassifying as monthly
     const hours = Math.round(seconds / 3600);
-    return { windowKind: `rolling_${hours}h`, windowSeconds: seconds };
-  }
-  if (fallbackKind) {
     return {
-      windowKind: fallbackKind,
-      windowSeconds: fallbackKind === 'rolling_5h' ? FIVE_HOUR_SECONDS : SEVEN_DAY_SECONDS,
+      windowKind: hours > 0 ? `rolling_${hours}h` : `rolling_${Math.round(seconds)}s`,
+      windowSeconds: seconds,
     };
   }
-  return null;
+  return { windowKind: 'unknown_window', windowSeconds: null };
 }
 
 /**
  * Pure Codex parser modeled on Management Center v1.29.9 `codex/data.ts`.
  *
  * - Classifies windows strictly by `limit_window_seconds` (18000 -> 5h, 604800 -> 7d,
- *   28..31 days -> monthly).
+ *   28..31 days -> monthly; absent duration -> `unknown_window`).
+ * - NEVER infers 100% consumption from a group-level `limit_reached`/`allowed=false` flag
+ *   when individual window `used_percent` is missing (P1.3).
  * - Preserves independent `code_review_rate_limit` and `additional_rate_limits` pools.
  * - NEVER infers a monthly allowance from `plan_type` (e.g. "team") or invoice/renewal dates.
  */
@@ -509,9 +598,6 @@ export function parseCodexQuotaSnapshots(
     const secondary = isRecord(rateInfo.secondary_window ?? rateInfo.secondaryWindow)
       ? ((rateInfo.secondary_window ?? rateInfo.secondaryWindow) as Record<string, unknown>)
       : null;
-    const limitReached = Boolean(rateInfo.limit_reached ?? rateInfo.limitReached);
-    const allowed = rateInfo.allowed;
-    const isBlocked = limitReached || allowed === false;
 
     const rawList: Array<{ win: Record<string, unknown>; slot: 'primary' | 'secondary' }> = [];
     if (primary) rawList.push({ win: primary, slot: 'primary' });
@@ -520,10 +606,7 @@ export function parseCodexQuotaSnapshots(
     const seenKinds = new Set<string>();
     for (const { win, slot } of rawList) {
       const winSec = asFiniteNumber(win.limit_window_seconds ?? win.limitWindowSeconds);
-      const fallback: 'rolling_5h' | 'rolling_7d' | null =
-        winSec === null ? (slot === 'primary' ? 'rolling_5h' : 'rolling_7d') : null;
-      const classified = classifyCodexWindowDuration(winSec, fallback);
-      if (!classified) continue;
+      const classified = classifyCodexWindowDuration(winSec);
 
       let kind = classified.windowKind;
       if (seenKinds.has(kind)) {
@@ -540,18 +623,16 @@ export function parseCodexQuotaSnapshots(
 
       const usedRaw = asFiniteNumber(win.used_percent ?? win.usedPercent);
       const validUsed =
-        usedRaw !== null && usedRaw >= 0 && usedRaw <= 100
-          ? roundPct(usedRaw)
-          : isBlocked && resetAtMs !== null
-          ? 100
-          : null;
+        usedRaw !== null && usedRaw >= 0 && usedRaw <= 100 ? roundPct(usedRaw) : null;
       const remainingPct = validUsed !== null ? roundPct(100 - validUsed) : null;
 
       snapshots.push({
+        proxy_instance_id: meta.proxyInstanceId || undefined,
         upstream_account_id: meta.upstreamAccountId,
         subscription_id: meta.subscriptionId || undefined,
         provider_id: meta.providerId,
         account_label: meta.accountLabel,
+        account_id: meta.accountId || undefined,
         auth_id: meta.authId,
         auth_index: meta.authIndex,
         observed_at_ms: meta.observedAtMs,
@@ -564,8 +645,9 @@ export function parseCodexQuotaSnapshots(
         limit_units: null,
         unit_label: 'percent',
         resets_at_ms: resetAtMs,
-        rate_limited: (validUsed !== null && validUsed >= 100) || (isBlocked && validUsed === 100),
-        window_status: validUsed !== null && validUsed >= 100 ? 'rejected' : 'allowed',
+        rate_limited: validUsed !== null && validUsed >= 100,
+        window_status:
+          validUsed === null ? 'unknown' : validUsed >= 100 ? 'rejected' : 'allowed',
         plan_type: planType ?? undefined,
         window_seconds: classified.windowSeconds,
       });
@@ -620,10 +702,6 @@ export function resolveClaudePlanFromProfile(profile: unknown): string | null {
   return null;
 }
 
-/**
- * Pure Claude `/api/oauth/usage` parser modeled on Management Center v1.29.9 `claude/data.ts`.
- * Preserves 5h, 7d, and model-specific windows (opus, sonnet, oauth_apps, cowork, fable).
- */
 export function parseClaudeQuotaSnapshots(
   payload: unknown,
   meta: BaseSnapshotMeta
@@ -640,10 +718,12 @@ export function parseClaudeQuotaSnapshots(
     const resetsAtMs = parseResetInstantMs([win.resets_at, win.resetsAt], meta.observedAtMs);
 
     snapshots.push({
+      proxy_instance_id: meta.proxyInstanceId || undefined,
       upstream_account_id: meta.upstreamAccountId,
       subscription_id: meta.subscriptionId || undefined,
       provider_id: meta.providerId,
       account_label: meta.accountLabel,
+      account_id: meta.accountId || undefined,
       auth_id: meta.authId,
       auth_index: meta.authIndex,
       observed_at_ms: meta.observedAtMs,
@@ -657,13 +737,13 @@ export function parseClaudeQuotaSnapshots(
       unit_label: 'percent',
       resets_at_ms: resetsAtMs,
       rate_limited: validUtil !== null && validUtil >= 100,
-      window_status: validUtil !== null && validUtil >= 100 ? 'rejected' : 'allowed',
+      window_status:
+        validUtil === null ? 'unknown' : validUtil >= 100 ? 'rejected' : 'allowed',
       plan_type: meta.planType ?? undefined,
       window_seconds: def.windowSeconds,
     });
   }
 
-  // Model-scoped weekly limits array (e.g., Fable)
   if (Array.isArray(payload.limits)) {
     for (const lim of payload.limits) {
       if (!isRecord(lim)) continue;
@@ -675,10 +755,12 @@ export function parseClaudeQuotaSnapshots(
       if (kind !== 'weekly_scoped' || !displayName || pct === null || pct < 0 || pct > 100) continue;
       const util = roundPct(pct);
       snapshots.push({
+        proxy_instance_id: meta.proxyInstanceId || undefined,
         upstream_account_id: meta.upstreamAccountId,
         subscription_id: meta.subscriptionId || undefined,
         provider_id: meta.providerId,
         account_label: meta.accountLabel,
+        account_id: meta.accountId || undefined,
         auth_id: meta.authId,
         auth_index: meta.authIndex,
         observed_at_ms: meta.observedAtMs,
@@ -702,13 +784,6 @@ export function parseClaudeQuotaSnapshots(
   return snapshots;
 }
 
-/**
- * Pure Antigravity `retrieveUserQuotaSummary` parser modeled on Management Center v1.29.9
- * `antigravity/data.ts` & `utils/quota/builders.ts`.
- *
- * IMPORTANT: Antigravity reports `remainingFraction` in [0, 1] (opposite of Claude utilization).
- * remaining_pct = 100 * remainingFraction; utilization_pct = 100 - remaining_pct.
- */
 export function parseAntigravityQuotaSnapshots(
   payloads: readonly unknown[],
   meta: BaseSnapshotMeta
@@ -765,10 +840,12 @@ export function parseAntigravityQuotaSnapshots(
         );
 
         snapshots.push({
+          proxy_instance_id: meta.proxyInstanceId || undefined,
           upstream_account_id: meta.upstreamAccountId,
           subscription_id: meta.subscriptionId || undefined,
           provider_id: meta.providerId,
           account_label: meta.accountLabel,
+          account_id: meta.accountId || undefined,
           auth_id: meta.authId,
           auth_index: meta.authIndex,
           observed_at_ms: meta.observedAtMs,
@@ -794,11 +871,11 @@ export function parseAntigravityQuotaSnapshots(
 }
 
 /* ============================================================================
- * Bounded Retry + Timeout + TTL Cache + Stale-While-Error Refresh Coordinator
+ * Bounded Retry + Timeout + Per-Window Preservation Cache Coordinator (P1.4)
  * ========================================================================== */
 
 function isRetryableStatus(status?: number): boolean {
-  if (!status) return true; // network/timeout
+  if (!status) return true;
   return status === 408 || status === 429 || status >= 500;
 }
 
@@ -860,32 +937,40 @@ async function callWithTimeoutAndRetry(
   throw lastErr ?? new Error('Quota refresh failed');
 }
 
-interface CacheEntry {
-  observedAtMs: number;
+interface AccountWindowCache {
+  lastSuccessMs: number | null;
   planType?: string | null;
-  snapshots: QuotaSnapshotDTO[];
+  /** Per-window latest valid observations keyed by windowDedupKey(snapshot). */
+  windows: Map<string, QuotaSnapshotDTO>;
 }
 
 export class QuotaRefreshCoordinator {
-  private readonly cache = new Map<string, CacheEntry>();
+  private readonly cache = new Map<string, AccountWindowCache>();
+
+  private getOrCreateCache(key: string): AccountWindowCache {
+    let entry = this.cache.get(key);
+    if (!entry) {
+      entry = { lastSuccessMs: null, planType: null, windows: new Map() };
+      this.cache.set(key, entry);
+    }
+    return entry;
+  }
 
   public seedKnownSnapshots(snapshots: readonly QuotaSnapshotDTO[]): void {
-    const byAcct = new Map<string, QuotaSnapshotDTO[]>();
     for (const s of snapshots) {
-      const list = byAcct.get(s.upstream_account_id) ?? [];
-      list.push(s);
-      byAcct.set(s.upstream_account_id, list);
-    }
-    for (const [acctId, list] of byAcct) {
-      const latestObs = Math.max(...list.map((x) => x.observed_at_ms));
-      const existing = this.cache.get(acctId);
-      if (!existing || latestObs > existing.observedAtMs) {
-        this.cache.set(acctId, {
-          observedAtMs: latestObs,
-          planType: list.find((x) => x.plan_type)?.plan_type ?? null,
-          snapshots: list,
-        });
+      if (!isSnapshotValidReading(s)) continue;
+      const acctKey = s.upstream_account_id;
+      if (!acctKey) continue;
+      const entry = this.getOrCreateCache(acctKey);
+      const wk = windowDedupKey(s);
+      const prev = entry.windows.get(wk);
+      if (!prev || s.observed_at_ms >= prev.observed_at_ms) {
+        entry.windows.set(wk, s);
       }
+      if (entry.lastSuccessMs === null || s.observed_at_ms > entry.lastSuccessMs) {
+        entry.lastSuccessMs = s.observed_at_ms;
+      }
+      if (s.plan_type) entry.planType = s.plan_type;
     }
   }
 
@@ -908,6 +993,7 @@ export class QuotaRefreshCoordinator {
     const baseBackoffMs = options.baseBackoffMs ?? 400;
     const cacheTtlMs = options.cacheTtlMs ?? 60_000;
     const force = options.force === true;
+    const proxyInstanceId = options.proxyInstanceId ?? '';
 
     const eligible = credentials
       .filter((c) => c.disabled !== true)
@@ -924,24 +1010,63 @@ export class QuotaRefreshCoordinator {
       while (cursor < eligible.length) {
         const idx = cursor++;
         const { file, providerId } = eligible[idx];
-        const identity = resolveCredentialIdentity(file, providerId, upstreamAccounts);
-        const cacheKey = identity.upstreamAccountId;
-        const previousGood = this.cache.get(cacheKey);
-        const nowMs = nowFn();
+        const identity = resolveCredentialIdentity(
+          file,
+          providerId,
+          upstreamAccounts,
+          proxyInstanceId
+        );
+        const cacheKey = identity.localAccountKey;
+        const cached = this.cache.get(cacheKey);
+        const priorWindows = cached ? Array.from(cached.windows.values()) : [];
+        const priorLastGoodMs = cached?.lastSuccessMs ?? null;
 
-        if (!force && previousGood && nowMs - previousGood.observedAtMs < cacheTtlMs) {
+        if (identity.identityStatus === 'ambiguous') {
           results[idx] = {
             credentialKey: identity.credentialKey,
             credentialName: file.name,
             providerId,
+            proxyInstanceId: identity.proxyInstanceId,
+            identityStatus: 'ambiguous',
+            upstreamAccountId: '',
+            subscriptionId: '',
+            accountLabel: identity.accountLabel,
+            status: 'error',
+            outcome: 'error',
+            planType: cached?.planType ?? null,
+            snapshots: priorWindows,
+            freshSnapshots: [],
+            observedAtMs: priorLastGoodMs,
+            lastGoodObservedAtMs: priorLastGoodMs,
+            error: identity.ambiguityReason ?? 'Ambiguous upstream account match',
+          };
+          continue;
+        }
+
+        const nowMs = nowFn();
+        if (
+          !force &&
+          cached &&
+          priorWindows.length > 0 &&
+          priorLastGoodMs !== null &&
+          nowMs - priorLastGoodMs < cacheTtlMs
+        ) {
+          results[idx] = {
+            credentialKey: identity.credentialKey,
+            credentialName: file.name,
+            providerId,
+            proxyInstanceId: identity.proxyInstanceId,
+            identityStatus: identity.identityStatus,
             upstreamAccountId: identity.upstreamAccountId,
             subscriptionId: identity.subscriptionId,
             accountLabel: identity.accountLabel,
             status: 'ok',
-            planType: previousGood.planType,
-            snapshots: previousGood.snapshots,
-            observedAtMs: previousGood.observedAtMs,
-            lastGoodObservedAtMs: previousGood.observedAtMs,
+            outcome: 'cached',
+            planType: cached.planType,
+            snapshots: priorWindows,
+            freshSnapshots: [],
+            observedAtMs: priorLastGoodMs,
+            lastGoodObservedAtMs: priorLastGoodMs,
             fromCache: true,
           };
           continue;
@@ -953,13 +1078,18 @@ export class QuotaRefreshCoordinator {
             credentialKey: identity.credentialKey,
             credentialName: file.name,
             providerId,
+            proxyInstanceId: identity.proxyInstanceId,
+            identityStatus: identity.identityStatus,
             upstreamAccountId: identity.upstreamAccountId,
             subscriptionId: identity.subscriptionId,
             accountLabel: identity.accountLabel,
             status: 'error',
-            snapshots: previousGood?.snapshots ?? [],
-            observedAtMs: previousGood?.observedAtMs ?? null,
-            lastGoodObservedAtMs: previousGood?.observedAtMs ?? null,
+            outcome: 'error',
+            planType: cached?.planType ?? null,
+            snapshots: priorWindows,
+            freshSnapshots: [],
+            observedAtMs: priorLastGoodMs,
+            lastGoodObservedAtMs: priorLastGoodMs,
             error: 'Missing credential auth_index; cannot query provider quota',
           };
           continue;
@@ -969,17 +1099,19 @@ export class QuotaRefreshCoordinator {
           const observedAtMs = nowFn();
           const retryOpts = { timeoutMs, maxRetries, baseBackoffMs, sleep: sleepFn };
           const meta: BaseSnapshotMeta = {
+            proxyInstanceId: identity.proxyInstanceId,
             upstreamAccountId: identity.upstreamAccountId,
             subscriptionId: identity.subscriptionId,
             providerId,
             accountLabel: identity.accountLabel,
             authId: identity.authId,
             authIndex,
+            accountId: identity.accountId,
             observedAtMs,
           };
 
-          let snapshots: QuotaSnapshotDTO[] = [];
-          let planType: string | null = null;
+          let rawParsed: QuotaSnapshotDTO[] = [];
+          let planType: string | null = cached?.planType ?? null;
 
           if (providerId === 'codex') {
             const headers: Record<string, string> = { ...CODEX_HEADERS };
@@ -1002,8 +1134,8 @@ export class QuotaRefreshCoordinator {
               throw err;
             }
             const parsed = parseCodexQuotaSnapshots(res.body, meta);
-            snapshots = parsed.snapshots;
-            planType = parsed.planType;
+            rawParsed = parsed.snapshots;
+            planType = parsed.planType ?? planType;
           } else if (providerId === 'claude') {
             const [usageRes, profileSettled] = await Promise.all([
               callWithTimeoutAndRetry(
@@ -1034,10 +1166,14 @@ export class QuotaRefreshCoordinator {
               err.status = usageRes.statusCode;
               throw err;
             }
-            if (profileSettled && profileSettled.statusCode >= 200 && profileSettled.statusCode < 300) {
-              planType = resolveClaudePlanFromProfile(profileSettled.body);
+            if (
+              profileSettled &&
+              profileSettled.statusCode >= 200 &&
+              profileSettled.statusCode < 300
+            ) {
+              planType = resolveClaudePlanFromProfile(profileSettled.body) ?? planType;
             }
-            snapshots = parseClaudeQuotaSnapshots(usageRes.body, { ...meta, planType });
+            rawParsed = parseClaudeQuotaSnapshots(usageRes.body, { ...meta, planType });
           } else {
             const projectId = await resolveAntigravityProjectId(file, caller, options.signal);
             if (!projectId) {
@@ -1046,6 +1182,7 @@ export class QuotaRefreshCoordinator {
             const payloads: unknown[] = [];
             let lastErrText = '';
             let lastStatus: number | undefined;
+            let hadHttpSuccess = false;
             for (const url of FIXED_PROVIDER_QUOTA_URLS.antigravityQuotaUrls) {
               const res = await callWithTimeoutAndRetry(
                 caller,
@@ -1062,12 +1199,10 @@ export class QuotaRefreshCoordinator {
               if (res.statusCode < 200 || res.statusCode >= 300) {
                 lastErrText = getApiCallError(res);
                 lastStatus = res.statusCode;
-                if (res.statusCode === 401 || res.statusCode === 403) {
-                  // Permission error — don't hammer fallback hosts unless daily host fails with 404
-                  break;
-                }
+                if (res.statusCode === 401 || res.statusCode === 403) break;
                 continue;
               }
+              hadHttpSuccess = true;
               if (isRecord(res.body) && Array.isArray(res.body.groups)) {
                 payloads.push(res.body);
                 const hasGemini = res.body.groups.some(
@@ -1077,33 +1212,84 @@ export class QuotaRefreshCoordinator {
                     g.buckets.some(
                       (b) =>
                         isRecord(b) &&
-                        String(b.bucketId ?? b.bucket_id ?? '').toLowerCase().startsWith('gemini-')
+                        String(b.bucketId ?? b.bucket_id ?? '')
+                          .toLowerCase()
+                          .startsWith('gemini-')
                     )
                 );
                 if (hasGemini) break;
               }
             }
-            if (payloads.length === 0) {
+            if (!hadHttpSuccess) {
               const err = new Error(lastErrText || 'No Antigravity quota summary returned') as Error & {
                 status?: number;
               };
               err.status = lastStatus;
               throw err;
             }
-            snapshots = parseAntigravityQuotaSnapshots(payloads, meta);
+            rawParsed = parseAntigravityQuotaSnapshots(payloads, meta);
           }
 
-          this.cache.set(cacheKey, { observedAtMs, planType, snapshots });
+          // P1.4: Distinguish complete vs partial vs empty_response and NEVER erase
+          // previously known valid windows when a response is empty or partial!
+          const validFresh = rawParsed.filter(isSnapshotValidReading);
+          const unknownFresh = rawParsed.filter((s) => !isSnapshotValidReading(s));
+
+          if (validFresh.length === 0) {
+            // HTTP 2xx returned zero usable quota readings -> preserve prior cache intact!
+            results[idx] = {
+              credentialKey: identity.credentialKey,
+              credentialName: file.name,
+              providerId,
+              proxyInstanceId: identity.proxyInstanceId,
+              identityStatus: identity.identityStatus,
+              upstreamAccountId: identity.upstreamAccountId,
+              subscriptionId: identity.subscriptionId,
+              accountLabel: identity.accountLabel,
+              status: 'ok',
+              outcome: 'empty_response',
+              planType,
+              snapshots: priorWindows.length > 0 ? priorWindows : unknownFresh,
+              freshSnapshots: [],
+              observedAtMs: priorLastGoodMs,
+              lastGoodObservedAtMs: priorLastGoodMs,
+              fromCache: false,
+            };
+            continue;
+          }
+
+          const entry = this.getOrCreateCache(cacheKey);
+          entry.lastSuccessMs = observedAtMs;
+          if (planType) entry.planType = planType;
+          for (const snap of validFresh) {
+            entry.windows.set(windowDedupKey(snap), snap);
+          }
+
+          // Merge: every known valid window (updated + preserved prior windows) + any unknown-only windows without prior valid data
+          const mergedDisplay = Array.from(entry.windows.values());
+          for (const u of unknownFresh) {
+            if (!entry.windows.has(windowDedupKey(u))) {
+              mergedDisplay.push(u);
+            }
+          }
+
+          const outcome: QuotaRefreshOutcome =
+            unknownFresh.length > 0 ? 'partial' : 'complete';
+
           results[idx] = {
             credentialKey: identity.credentialKey,
             credentialName: file.name,
             providerId,
+            proxyInstanceId: identity.proxyInstanceId,
+            identityStatus: identity.identityStatus,
             upstreamAccountId: identity.upstreamAccountId,
             subscriptionId: identity.subscriptionId,
             accountLabel: identity.accountLabel,
             status: 'ok',
+            outcome,
             planType,
-            snapshots,
+            snapshots: mergedDisplay,
+            freshSnapshots: validFresh,
             observedAtMs,
             lastGoodObservedAtMs: observedAtMs,
             fromCache: false,
@@ -1111,19 +1297,23 @@ export class QuotaRefreshCoordinator {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const status = (err as { status?: number })?.status;
-          // CRITICAL: Preserve previous good snapshots & their exact timestamp on failure!
+          // Preserve all previous good windows & exact timestamp on failure!
           results[idx] = {
             credentialKey: identity.credentialKey,
             credentialName: file.name,
             providerId,
+            proxyInstanceId: identity.proxyInstanceId,
+            identityStatus: identity.identityStatus,
             upstreamAccountId: identity.upstreamAccountId,
             subscriptionId: identity.subscriptionId,
             accountLabel: identity.accountLabel,
             status: 'error',
-            planType: previousGood?.planType ?? null,
-            snapshots: previousGood?.snapshots ?? [],
-            observedAtMs: previousGood?.observedAtMs ?? null,
-            lastGoodObservedAtMs: previousGood?.observedAtMs ?? null,
+            outcome: 'error',
+            planType: cached?.planType ?? null,
+            snapshots: priorWindows,
+            freshSnapshots: [],
+            observedAtMs: priorLastGoodMs,
+            lastGoodObservedAtMs: priorLastGoodMs,
             error: msg,
             errorStatus: status,
           };

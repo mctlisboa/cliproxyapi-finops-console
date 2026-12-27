@@ -69,6 +69,9 @@ export function formatWindowHeading(windowKind: string): { label: string; shortL
   if (k === 'provider_pool') {
     return { label: 'Model pool left', shortLabel: 'Pool', rank: 5 };
   }
+  if (k === 'unknown_window' || k.startsWith('unknown_window_')) {
+    return { label: 'Window (duration unknown)', shortLabel: 'Unknown window', rank: 8 };
+  }
   const clean = k.replace(/^rolling_|^unified_/, '').replace(/_/g, ' ');
   return { label: clean ? `${clean} left` : 'Quota window', shortLabel: clean || 'Window', rank: 10 };
 }
