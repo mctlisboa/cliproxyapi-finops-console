@@ -23,6 +23,8 @@ export type ProviderFamilyId = (typeof NATIVE_PROVIDER_FAMILIES)[number];
 export interface ProviderModelAlias {
   name: string;
   alias?: string;
+  /** Preserved untouched fields on this model object */
+  raw?: Record<string, unknown>;
 }
 
 export interface ProviderKeyEntry {
@@ -177,7 +179,7 @@ function normalizeModels(raw: unknown): ProviderModelAlias[] {
       const name = asStr(item.name ?? item.id);
       const alias = asStr(item.alias);
       if (name || alias) {
-        out.push({ name: name || alias, ...(alias ? { alias } : {}) });
+        out.push({ name: name || alias, ...(alias ? { alias } : {}), raw: { ...item } });
       }
     }
   }
@@ -293,12 +295,38 @@ export function extractConfiguredProviderGroups(rawConfig: unknown): NormalizedP
   return groups;
 }
 
-/**
- * 04.2: Serializes a NormalizedProviderGroup back into the v8 wire object while
- * preserving untouched unknown fields on both the group and each key entry.
- */
-export function serializeProviderGroupForV8(group: NormalizedProviderGroup): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...group.raw };
+function serializeModelAlias(m: ProviderModelAlias): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...(m.raw ?? {}) };
+  out.name = m.name;
+  if (m.alias?.trim()) {
+    out.alias = m.alias.trim();
+  } else {
+    delete out.alias;
+  }
+  return out;
+}
+
+function serializeKeyEntry(k: ProviderKeyEntry): Record<string, unknown> {
+  const ko: Record<string, unknown> = { ...k.raw, 'api-key': k.apiKey };
+  delete ko.apiKey;
+  delete ko.proxyUrl;
+  if (k.weight !== undefined && k.weight !== null) ko.weight = k.weight;
+  else delete ko.weight;
+  if (k.proxyUrl?.trim()) ko['proxy-url'] = k.proxyUrl.trim();
+  else delete ko['proxy-url'];
+  if (k.disabled) ko.disabled = true;
+  else delete ko.disabled;
+  return ko;
+}
+
+function applyCommonGroupFields(
+  base: Record<string, unknown>,
+  group: NormalizedProviderGroup
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  delete out.baseUrl;
+  delete out.proxyUrl;
+
   if (group.name.trim()) out.name = group.name.trim();
   else delete out.name;
 
@@ -324,25 +352,102 @@ export function serializeProviderGroupForV8(group: NormalizedProviderGroup): Rec
   else delete out['excluded-models'];
 
   if (group.models.length > 0) {
-    out.models = group.models.map((m) => ({
-      name: m.name,
-      ...(m.alias?.trim() ? { alias: m.alias.trim() } : {}),
-    }));
+    out.models = group.models.map(serializeModelAlias);
   } else {
     delete out.models;
   }
 
-  out.keys = group.keys.map((k) => {
-    const ko: Record<string, unknown> = { ...k.raw, 'api-key': k.apiKey };
-    if (k.weight !== undefined && k.weight !== null) ko.weight = k.weight;
-    else delete ko.weight;
-    if (k.proxyUrl?.trim()) ko['proxy-url'] = k.proxyUrl.trim();
-    else delete ko['proxy-url'];
-    if (k.disabled) ko.disabled = true;
-    else delete ko.disabled;
-    return ko;
-  });
+  return out;
+}
 
+/**
+ * 04.2: Serializes a NormalizedProviderGroup back into the v8 wire object while
+ * preserving untouched unknown fields on the group, models, and key entries, and
+ * removing legacy top-level key fields (`api-key`, `api-key-entries`) so obsolete
+ * secrets never survive alongside `keys[]`.
+ */
+export function serializeProviderGroupForV8(group: NormalizedProviderGroup): Record<string, unknown> {
+  const out = applyCommonGroupFields(group.raw, group);
+  delete out['api-key'];
+  delete out.apiKey;
+  delete out['api-key-entries'];
+  out.keys = group.keys.map(serializeKeyEntry);
+  return out;
+}
+
+/**
+ * 04.2: Serializes a NormalizedProviderGroup into the legacy `/v0/management` wire shape.
+ * - `openai-compatibility` uses `api-key-entries[]` (never `keys[]` or top-level `api-key`).
+ * - Native families (`claude`, `codex`, `gemini`, `vertex`) use top-level `api-key`
+ *   (never `keys[]` or `api-key-entries[]`).
+ * Preserves all untouched group and model metadata.
+ */
+export function serializeProviderGroupForV0(group: NormalizedProviderGroup): Record<string, unknown> {
+  const out = applyCommonGroupFields(group.raw, group);
+  delete out.keys;
+  delete out.apiKey;
+
+  if (group.family === 'openai-compatibility') {
+    delete out['api-key'];
+    out['api-key-entries'] = group.keys.map(serializeKeyEntry);
+    return out;
+  }
+
+  delete out['api-key-entries'];
+  const primary = group.keys[0];
+  if (primary) {
+    const keyExtras: Record<string, unknown> = { ...primary.raw };
+    delete keyExtras.apiKey;
+    delete keyExtras.proxyUrl;
+    Object.assign(out, keyExtras);
+    out['api-key'] = primary.apiKey;
+    if (primary.weight !== undefined && primary.weight !== null) out.weight = primary.weight;
+    else if ('weight' in out && primary.weight === null) delete out.weight;
+    if (primary.proxyUrl?.trim()) out['proxy-url'] = primary.proxyUrl.trim();
+    if (primary.disabled) out.disabled = true;
+  } else {
+    delete out['api-key'];
+  }
+  return out;
+}
+
+/**
+ * Version-aware provider group serializer. Dispatches to legacy v0 serialization
+ * when connected to `/v0/management` (or when `apiVersion === 'v0'`) and v8 nested
+ * serialization otherwise.
+ */
+export function serializeProviderGroup(
+  group: NormalizedProviderGroup,
+  apiVersion: 'v8' | 'v0' = 'v8'
+): Record<string, unknown> {
+  if (apiVersion === 'v0') {
+    return serializeProviderGroupForV0(group);
+  }
+  return serializeProviderGroupForV8(group);
+}
+
+/**
+ * Version-aware provider family array serializer. For legacy v0 native families,
+ * if a group carries multiple keys, each key is emitted as a sibling legacy object
+ * so no keys are silently dropped on v0 writes.
+ */
+export function serializeProviderGroupsForWire(
+  groups: readonly NormalizedProviderGroup[],
+  apiVersion: 'v8' | 'v0' = 'v8'
+): Array<Record<string, unknown>> {
+  if (apiVersion === 'v8') {
+    return groups.map(serializeProviderGroupForV8);
+  }
+  const out: Array<Record<string, unknown>> = [];
+  for (const g of groups) {
+    if (g.family === 'openai-compatibility' || g.keys.length <= 1) {
+      out.push(serializeProviderGroupForV0(g));
+    } else {
+      for (const k of g.keys) {
+        out.push(serializeProviderGroupForV0({ ...g, keys: [k] }));
+      }
+    }
+  }
   return out;
 }
 

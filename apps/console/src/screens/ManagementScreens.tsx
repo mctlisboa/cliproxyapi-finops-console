@@ -991,11 +991,20 @@ export const SettingsScreen: React.FC = () => {
     }
   };
 
-  const handleExportPortableJson = () => {
+  const handleExportPortableJson = async () => {
+    let pricingForExport = livePricing;
+    if (exportScope !== 'subscriptions' && hasAnalyticsLive) {
+      try {
+        const full = await analyticsClient.listPricing({ includeSuperseded: true });
+        pricingForExport = full.schedules;
+      } catch {
+        pricingForExport = livePricing;
+      }
+    }
     const bundle = buildPortableRegistryBundle({
       scope: exportScope,
       subscriptions: liveSubscriptions,
-      pricing: livePricing,
+      pricing: pricingForExport,
     });
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -1014,30 +1023,60 @@ export const SettingsScreen: React.FC = () => {
     if (!file) return;
     const text = await file.text();
     const preview = previewPortableRegistryImport(text, liveSubscriptions, livePricing);
-    setImportPreview(preview);
+    if (preview.valid && preview.bundle && hasAnalyticsLive) {
+      try {
+        const serverDryRun = await analyticsClient.importPortableRegistry(preview.bundle, true);
+        if (!serverDryRun.valid) {
+          setImportPreview({
+            ...preview,
+            valid: false,
+            errors: serverDryRun.errors.map(
+              (e) => `${e.kind}[${e.index}]${e.id ? ` (${e.id})` : ''}${e.field ? `.${e.field}` : ''}: ${e.error}`
+            ),
+          });
+        } else {
+          setImportPreview({
+            ...preview,
+            warnings: [...preview.warnings, ...serverDryRun.warnings],
+          });
+        }
+      } catch (err) {
+        setImportPreview({
+          ...preview,
+          valid: false,
+          errors: [err instanceof Error ? err.message : 'Server dry-run validation failed'],
+        });
+      }
+    } else {
+      setImportPreview(preview);
+    }
     if (importInputRef.current) importInputRef.current.value = '';
   };
 
   const handleApplyPortableImport = async () => {
-    if (!importPreview || !importPreview.valid || !hasAnalyticsLive) return;
+    if (!importPreview || !importPreview.valid || !importPreview.bundle || !hasAnalyticsLive) return;
     setImportBusy(true);
     try {
-      for (const s of [...importPreview.subscriptionsToAdd, ...importPreview.subscriptionsToUpdate]) {
-        await analyticsClient.upsertSubscription(s);
-      }
-      for (const p of [...importPreview.pricingToAdd, ...importPreview.pricingToUpdate]) {
-        await analyticsClient.upsertPricing(p);
+      // Transactional atomic backend import — zero partial commits on failure!
+      const res = await analyticsClient.importPortableRegistry(importPreview.bundle, false);
+      if (!res.ok) {
+        setStatusBanner({
+          theme: 'danger',
+          title: `Transactional import rolled back (${res.errors.length} error(s) — zero records modified)`,
+          message: res.errors.map((e) => `${e.kind} ${e.id ?? e.index}: ${e.error}`).join(' · '),
+        });
+        return;
       }
       await refreshLive();
       setStatusBanner({
         theme: 'success',
-        title: `Imported ${importPreview.subscriptionsToAdd.length + importPreview.subscriptionsToUpdate.length} subscription(s) and ${importPreview.pricingToAdd.length + importPreview.pricingToUpdate.length} pricing schedule(s) idempotently.`,
+        title: `Transactional import committed: +${res.subscriptions_added} / ~${res.subscriptions_updated} subscriptions, +${res.pricing_added} new / ${res.pricing_unchanged} unchanged pricing schedules.`,
       });
       setImportPreview(null);
     } catch (err) {
       setStatusBanner({
         theme: 'danger',
-        title: `Portable import failed: ${err instanceof Error ? err.message : String(err)}`,
+        title: `Transactional import failed (rolled back): ${err instanceof Error ? err.message : String(err)}`,
       });
     } finally {
       setImportBusy(false);
@@ -1271,7 +1310,7 @@ export const SettingsScreen: React.FC = () => {
                   { value: 'pricing', content: 'Pricing schedules only' },
                 ]}
               />
-              <Button view="outlined" size="s" disabled={!hasAnalyticsLive} onClick={handleExportPortableJson}>
+              <Button view="outlined" size="s" disabled={!hasAnalyticsLive} onClick={() => void handleExportPortableJson()}>
                 <Icon data={ArrowDownToLine} size={14} />
                 Export JSON
               </Button>
@@ -1279,6 +1318,7 @@ export const SettingsScreen: React.FC = () => {
                 ref={importInputRef}
                 type="file"
                 accept=".json,application/json"
+                data-testid="portable-import-input"
                 style={{ display: 'none' }}
                 onChange={(e) => void handleSelectPortableFile(e.target.files?.[0] ?? null)}
               />
@@ -1305,7 +1345,7 @@ export const SettingsScreen: React.FC = () => {
                 )}
                 <Flex gap="spacing-2">
                   {importPreview.valid && (
-                    <Button view="action" size="s" loading={importBusy} onClick={() => void handleApplyPortableImport()}>
+                    <Button view="action" size="s" loading={importBusy} onClick={() => void handleApplyPortableImport()} data-testid="apply-portable-import-btn">
                       Apply Validated Import
                     </Button>
                   )}

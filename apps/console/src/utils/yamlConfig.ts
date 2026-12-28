@@ -261,19 +261,44 @@ function redactNode(node: unknown, parentKey?: string, insideHeaders = false): v
 }
 
 /**
+ * Joins parsed YAML documents without duplicating `---` separators.
+ * `yaml.parseAllDocuments()` already sets `doc.directives.docStart = true` on
+ * subsequent documents, so `doc.toString()` includes its own `---\n` header.
+ * Naively calling `.join('---\n')` would emit `---\n---\n` and inject phantom
+ * `null` documents.
+ */
+function stringifyYamlDocuments(docs: readonly Document.Parsed[]): string {
+  let out = '';
+  for (let i = 0; i < docs.length; i++) {
+    const rendered = docs[i].toString();
+    if (i === 0) {
+      out = rendered;
+      continue;
+    }
+    const hasDocStart =
+      docs[i].directives?.docStart === true ||
+      /^(?:\s*#[^\n]*\n)*\s*(?:---(?:\s|$)|%(?:YAML|TAG)\b)/.test(rendered);
+    if (out.length > 0 && !out.endsWith('\n')) {
+      out += '\n';
+    }
+    out += hasDocStart ? rendered : `---\n${rendered}`;
+  }
+  return out;
+}
+
+/**
  * 17.1: Produces a share-safe sanitized YAML export by redacting nested keys,
  * client access keys, provider headers, proxy URL credentials, and plugin secrets
  * while preserving comments and multi-document structure.
  */
 export function redactYamlSecrets(yamlText: string): string {
   const docs = parseAllDocuments(yamlText, { prettyErrors: true });
-  const rendered = docs.map((doc) => {
+  for (const doc of docs) {
     if (doc.contents) {
       redactNode(doc.contents);
     }
-    return doc.toString();
-  });
-  return rendered.join('---\n');
+  }
+  return stringifyYamlDocuments(docs);
 }
 
 /**
@@ -307,5 +332,5 @@ export function patchYamlDocumentPreservingComments(
       primary.setIn(u.path, u.value);
     }
   }
-  return docs.map((d) => d.toString()).join('---\n');
+  return stringifyYamlDocuments(docs);
 }

@@ -214,3 +214,71 @@ export function compareSemver(aRaw: string | null | undefined, bRaw: string | nu
   if (a.pre && !b.pre) return -1;
   return a.pre === b.pre ? 0 : a.pre < b.pre ? -1 : 1;
 }
+
+export interface MergeLogsOptions {
+  /** Previous `after` cursor sent to the server (0 if initial fetch). */
+  previousCursor?: number;
+  /** `latest-timestamp` returned by the server on this poll. */
+  nextCursor?: number;
+  /** Maximum lines retained in the ring buffer. */
+  maxLines?: number;
+}
+
+/**
+ * 15.1 + P2 #8: Boundary-aware incremental log merger.
+ * Never deduplicates with an orderless `Set(prev.slice(-25))`, which would
+ * silently drop legitimate repeated identical log lines.
+ *
+ * - When `previousCursor > 0` and `nextCursor > previousCursor`, the server's
+ *   `after` cursor strictly advanced, so every incoming line is appended verbatim.
+ * - Otherwise (unchanged cursor or server omits timestamps), trims only the
+ *   longest contiguous suffix-of-`prev` === prefix-of-`incoming` overlap so
+ *   re-delivered tails are not duplicated while repeated new lines survive.
+ */
+export function mergeIncrementalLogLines(
+  prev: readonly string[],
+  incoming: readonly string[],
+  options: MergeLogsOptions = {}
+): string[] {
+  const maxLines = options.maxLines ?? 2000;
+  if (incoming.length === 0) {
+    return prev.length > maxLines ? prev.slice(-maxLines) : [...prev];
+  }
+  if (prev.length === 0) {
+    return incoming.slice(-maxLines);
+  }
+
+  const prevCursor = options.previousCursor ?? 0;
+  const nextCursor = options.nextCursor;
+  if (
+    prevCursor > 0 &&
+    typeof nextCursor === 'number' &&
+    Number.isFinite(nextCursor) &&
+    nextCursor > prevCursor
+  ) {
+    return [...prev, ...incoming].slice(-maxLines);
+  }
+
+  // Find longest contiguous suffix of `prev` matching prefix of `incoming`
+  const maxOverlap = Math.min(prev.length, incoming.length);
+  let overlap = 0;
+  for (let k = maxOverlap; k >= 1; k--) {
+    let matches = true;
+    const prevStart = prev.length - k;
+    for (let i = 0; i < k; i++) {
+      if (prev[prevStart + i] !== incoming[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      overlap = k;
+      break;
+    }
+  }
+
+  if (overlap === incoming.length) {
+    return prev.length > maxLines ? prev.slice(-maxLines) : [...prev];
+  }
+  return [...prev, ...incoming.slice(overlap)].slice(-maxLines);
+}

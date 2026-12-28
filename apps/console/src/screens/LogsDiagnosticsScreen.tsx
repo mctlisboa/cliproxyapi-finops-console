@@ -22,6 +22,7 @@ import {
 } from '@gravity-ui/icons';
 import { ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
 import { useConsole } from '../state/consoleStore';
+import { mergeIncrementalLogLines } from '../utils/parityHelpers';
 
 const MAX_BUFFER_LINES = 2000;
 
@@ -94,27 +95,32 @@ export const LogsDiagnosticsScreen: React.FC = () => {
       setTailLoading(true);
       setTailError(null);
       try {
-        const res = await mgmtAdapter.getLogs(reset ? undefined : cursorRef.current || undefined);
+        const prevCursor = reset ? 0 : cursorRef.current;
+        const res = await mgmtAdapter.getLogs(prevCursor > 0 ? prevCursor : undefined);
         if (res.disabled === true) {
           setLoggingDisabled(true);
           return;
         }
         setLoggingDisabled(false);
         const incoming = Array.isArray(res.lines) ? res.lines : [];
-        const latestTs = res['latest-timestamp'] ?? res.latest_timestamp;
-        if (typeof latestTs === 'number' && Number.isFinite(latestTs) && latestTs > 0) {
-          setAfterCursor(latestTs);
+        const latestTsRaw = res['latest-timestamp'] ?? res.latest_timestamp;
+        const nextCursor =
+          typeof latestTsRaw === 'number' && Number.isFinite(latestTsRaw) && latestTsRaw > 0
+            ? latestTsRaw
+            : undefined;
+        if (nextCursor !== undefined) {
+          setAfterCursor(nextCursor);
         }
         if (reset) {
           setLines(incoming.slice(-MAX_BUFFER_LINES));
         } else if (incoming.length > 0) {
-          setLines((prev) => {
-            // Deduplicate overlapping boundary lines cleanly
-            const tailSet = new Set(prev.slice(-25));
-            const uniqueNew = incoming.filter((l) => !tailSet.has(l));
-            if (uniqueNew.length === 0) return prev;
-            return [...prev, ...uniqueNew].slice(-MAX_BUFFER_LINES);
-          });
+          setLines((prev) =>
+            mergeIncrementalLogLines(prev, incoming, {
+              previousCursor: prevCursor,
+              nextCursor,
+              maxLines: MAX_BUFFER_LINES,
+            })
+          );
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to fetch proxy logs';

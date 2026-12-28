@@ -3,6 +3,8 @@ import type {
   AnalyticsHealthResponse,
   BillingPeriodDTO,
   ClientIdentityDTO,
+  PortableImportResponseDTO,
+  PortableRegistryBundleDTO,
   PricingScheduleDTO,
   PricingSyncRunDTO,
   PricingSyncStatusResponse,
@@ -296,6 +298,16 @@ export class AnalyticsClient {
     persistence_note?: string;
   }> {
     return this.req('POST', '/api/v1/backup');
+  }
+
+  public importPortableRegistry(
+    bundle: PortableRegistryBundleDTO,
+    dryRun = false
+  ): Promise<PortableImportResponseDTO> {
+    return this.req('POST', '/api/v1/portability/import', {
+      dry_run: dryRun,
+      bundle,
+    });
   }
 
   public listRequests(

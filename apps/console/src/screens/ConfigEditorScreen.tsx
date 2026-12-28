@@ -72,10 +72,12 @@ export const ConfigEditorScreen: React.FC = () => {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [dirtyReloadConfirmOpen, setDirtyReloadConfirmOpen] = useState(false);
   const [sensitiveExportConfirmOpen, setSensitiveExportConfirmOpen] = useState(false);
+  const [deletePathConfirmOpen, setDeletePathConfirmOpen] = useState(false);
 
   const [validationErr, setValidationErr] = useState<string | null>(null);
   const [conflictErr, setConflictErr] = useState<string | null>(null);
   const [conflictServerYaml, setConflictServerYaml] = useState<string | null>(null);
+  const [pathRevisionDrift, setPathRevisionDrift] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ theme: 'info' | 'success' | 'danger' | 'warning'; text: string } | null>(null);
 
   // Generic `/config/*path` workbench state (14.3)
@@ -90,6 +92,7 @@ export const ConfigEditorScreen: React.FC = () => {
     setLoading(true);
     setConflictErr(null);
     setConflictServerYaml(null);
+    setPathRevisionDrift(null);
     setValidationErr(null);
     try {
       const meta = await mgmtAdapter.getConfigYamlWithMeta();
@@ -205,9 +208,44 @@ export const ConfigEditorScreen: React.FC = () => {
     setSaving(true);
     setConflictErr(null);
     try {
+      let effectiveEtag = observedEtag;
+      let protectionLabel = 'If-Match conditional write';
+
+      // P1 #7: When the server omitted ETag on GET /config.yaml, run an explicit
+      // pre-save revision check before writing so concurrent edits are never silently overwritten.
+      if (!effectiveEtag) {
+        protectionLabel = 'pre-save revision check';
+        let latestMeta: Awaited<ReturnType<typeof mgmtAdapter.getConfigYamlWithMeta>>;
+        try {
+          latestMeta = await mgmtAdapter.getConfigYamlWithMeta();
+        } catch (checkErr) {
+          setConflictErr(
+            `Pre-save revision check failed (ETag unavailable; save blocked and draft preserved): ${
+              checkErr instanceof Error ? checkErr.message : String(checkErr)
+            }`
+          );
+          return;
+        }
+        if (latestMeta.yaml !== originalYaml) {
+          setConflictServerYaml(latestMeta.yaml);
+          if (latestMeta.etag) {
+            setObservedEtag(latestMeta.etag);
+          }
+          setConflictErr(
+            'Concurrent change detected (pre-save revision check): config.yaml changed on CLIProxyAPI after you loaded it. Your draft has been preserved below — review the diff against the latest server revision before retrying or reloading.'
+          );
+          return;
+        }
+        if (latestMeta.etag) {
+          effectiveEtag = latestMeta.etag;
+          setObservedEtag(latestMeta.etag);
+          protectionLabel = 'If-Match conditional write';
+        }
+      }
+
       setLastBackupYaml(originalYaml);
       await mgmtAdapter.putConfigYaml(yamlText, {
-        ifMatch: observedEtag,
+        ifMatch: effectiveEtag,
         hasBom,
         lineEnding,
       });
@@ -218,10 +256,12 @@ export const ConfigEditorScreen: React.FC = () => {
       setObservedEtag(committed.etag);
       setHasBom(committed.hasBom);
       setLineEnding(committed.lineEnding);
+      setConflictServerYaml(null);
+      setPathRevisionDrift(null);
       setConfirmOpen(false);
       setNotice({
         theme: 'success',
-        text: `Saved config.yaml with conditional write protection and reloaded committed revision${committed.etag ? ` (ETag: ${committed.etag})` : ''}.`,
+        text: `Saved config.yaml (${protectionLabel}) and reloaded committed revision${committed.etag ? ` (ETag: ${committed.etag})` : ''}.`,
       });
     } catch (e) {
       if (e instanceof ManagementApiError && e.status === 412) {
@@ -309,7 +349,23 @@ export const ConfigEditorScreen: React.FC = () => {
     if (importFileRef.current) importFileRef.current.value = '';
   };
 
-  // 14.3: Generic `/config/*path` operations
+  // 14.3 + P1 #6: Generic `/config/*path` operations — never wipe an unsaved YAML draft
+  // and always require explicit confirmation before DELETE.
+  const syncAfterPathMutation = async (op: 'PUT' | 'PATCH' | 'DELETE', cleanPath: string) => {
+    if (!isDirty) {
+      await loadYAML();
+      return;
+    }
+    const fresh = await mgmtAdapter.getConfigYamlWithMeta().catch(() => null);
+    if (fresh) {
+      setConflictServerYaml(fresh.yaml);
+      setObservedEtag(fresh.etag);
+    }
+    setPathRevisionDrift(
+      `${op} /config/${cleanPath} updated the server configuration while you have unsaved edits in your YAML draft. Your local draft has been preserved.`
+    );
+  };
+
   const handlePathOp = async (op: 'GET' | 'PUT' | 'PATCH' | 'DELETE') => {
     const cleanPath = configPathInput.trim().replace(/^\/+/, '');
     if (!cleanPath) return;
@@ -323,7 +379,7 @@ export const ConfigEditorScreen: React.FC = () => {
       } else if (op === 'DELETE') {
         await mgmtAdapter.deleteConfigPath(cleanPath, { ifMatch: observedEtag ?? undefined });
         setConfigPathResult(`DELETE /config/${cleanPath} succeeded.`);
-        await loadYAML();
+        await syncAfterPathMutation('DELETE', cleanPath);
       } else {
         const parsed = JSON.parse(configPathValue);
         if (op === 'PUT') {
@@ -332,7 +388,7 @@ export const ConfigEditorScreen: React.FC = () => {
           await mgmtAdapter.patchConfigPath(cleanPath, parsed, { ifMatch: observedEtag ?? undefined });
         }
         setConfigPathResult(`${op} /config/${cleanPath} succeeded.`);
-        await loadYAML();
+        await syncAfterPathMutation(op, cleanPath);
       }
     } catch (err) {
       setConfigPathResult(`Error: ${err instanceof Error ? err.message : String(err)}`);
@@ -428,6 +484,19 @@ export const ConfigEditorScreen: React.FC = () => {
       )}
 
       {notice && <Alert theme={notice.theme} title={notice.text} />}
+      {pathRevisionDrift && (
+        <Alert
+          theme="warning"
+          title="Server configuration changed via Config Path — unsaved YAML draft preserved"
+          message={pathRevisionDrift}
+          actions={
+            <>
+              <Alert.Action onClick={() => setPathRevisionDrift(null)}>Keep Unsaved Draft</Alert.Action>
+              <Alert.Action onClick={() => void loadYAML()}>Discard Draft &amp; Reload Server YAML</Alert.Action>
+            </>
+          }
+        />
+      )}
       {validationErr && <Alert theme="danger" title="YAML Validation Error" message={validationErr} />}
       {loaded && !yamlValidation.valid && yamlValidation.error && (
         <Alert
@@ -621,7 +690,14 @@ export const ConfigEditorScreen: React.FC = () => {
             <Button view="outlined" size="s" loading={configPathBusy} onClick={() => void handlePathOp('PATCH')}>
               PATCH Value
             </Button>
-            <Button view="outlined-danger" size="s" loading={configPathBusy} onClick={() => void handlePathOp('DELETE')}>
+            <Button
+              view="outlined-danger"
+              size="s"
+              disabled={!configPathInput.trim()}
+              loading={configPathBusy}
+              onClick={() => setDeletePathConfirmOpen(true)}
+              data-testid="delete-config-path-btn"
+            >
               <Icon data={TrashBin} size={14} />
               DELETE Path
             </Button>
@@ -638,14 +714,40 @@ export const ConfigEditorScreen: React.FC = () => {
             {conflictErr && (
               <Alert
                 theme="danger"
-                title="Conditional Write Blocked — Draft Preserved"
+                title="Write Blocked — Draft Preserved"
                 message={conflictErr}
                 icon={<Icon data={TriangleExclamation} size={16} />}
+                actions={
+                  conflictServerYaml !== null ? (
+                    <>
+                      <Alert.Action
+                        onClick={() => {
+                          setOriginalYaml(conflictServerYaml);
+                          setConflictServerYaml(null);
+                          setConflictErr(null);
+                        }}
+                      >
+                        Use Latest Server Baseline
+                      </Alert.Action>
+                      <Alert.Action
+                        onClick={() => {
+                          setConfirmOpen(false);
+                          void loadYAML();
+                        }}
+                      >
+                        Discard Draft &amp; Reload
+                      </Alert.Action>
+                    </>
+                  ) : undefined
+                }
               />
             )}
             <Text variant="body-1">
-              Review the {changedDiffLines.length} aligned diff line(s) below before conditional write (
-              <span className="cpa-mono">{observedEtag ? `If-Match: ${observedEtag}` : 'unconditional'}</span>):
+              Review the {changedDiffLines.length} aligned diff line(s) below before saving (
+              <span className="cpa-mono">
+                {observedEtag ? `If-Match: ${observedEtag}` : 'pre-save revision check (ETag unavailable)'}
+              </span>
+              ):
             </Text>
             <pre
               className="cpa-code-editor"
@@ -683,6 +785,35 @@ export const ConfigEditorScreen: React.FC = () => {
           }}
           textButtonCancel="Keep Editing"
           textButtonApply="Discard & Reload"
+        />
+      </Dialog>
+
+      {/* Confirm DELETE /config/*path (P1 #6) */}
+      <Dialog open={deletePathConfirmOpen} onOpenChange={setDeletePathConfirmOpen}>
+        <Dialog.Header caption="Confirm Delete Config Path" />
+        <Dialog.Body>
+          <Flex direction="column" gap="spacing-2">
+            <Text variant="body-1">
+              Delete <span className="cpa-mono">/config/{configPathInput.trim().replace(/^\/+/, '')}</span> from the live CLIProxyAPI configuration? Cancelling performs zero writes.
+            </Text>
+            {isDirty && (
+              <Alert
+                theme="warning"
+                title="Unsaved YAML draft will be preserved"
+                message="You have unsaved edits in the YAML editor. Deleting this path will not wipe your local draft."
+              />
+            )}
+          </Flex>
+        </Dialog.Body>
+        <Dialog.Footer
+          onClickButtonCancel={() => setDeletePathConfirmOpen(false)}
+          onClickButtonApply={() => {
+            setDeletePathConfirmOpen(false);
+            void handlePathOp('DELETE');
+          }}
+          propsButtonApply={{ view: 'outlined-danger', loading: configPathBusy }}
+          textButtonCancel="Cancel"
+          textButtonApply="Confirm Delete Path"
         />
       </Dialog>
 

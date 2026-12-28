@@ -108,6 +108,30 @@ async function run() {
   const state = {
     codexMode: 'error',
     oauthStarts: [],
+    config: {
+      port: 8317,
+      access: { 'api-keys': ['sk-client-alpha-1111'] },
+      routing: { strategy: 'round-robin', 'session-affinity': false },
+      'api-keys': {
+        claude: [
+          { name: 'Claude Main', 'api-key': 'legacy-should-strip', keys: [{ 'api-key': 'sk-ant-1' }] },
+        ],
+      },
+      oauth: {
+        'excluded-models': { claude: ['claude-3-haiku-*'] },
+        'model-alias': { claude: [{ name: 'claude-sonnet-4-6', alias: 'sonnet', fork: true }] },
+      },
+    },
+    yaml: 'port: 8317\ndebug: false\nrouting:\n  strategy: round-robin\n',
+    yamlPutCount: 0,
+    deletePathCount: 0,
+    providerPutPayloads: [],
+    routingPatches: [],
+    oauthExcludedPuts: [],
+    pluginEnabled: true,
+    pluginMutations: [],
+    logPollCount: 0,
+    portableImportCalls: [],
   };
 
   const accounts = Array.from({ length: 14 }, (_, i) => ({
@@ -123,7 +147,14 @@ async function run() {
     active_subscription_id: `sub-${i + 1}`,
   }));
 
-  const server = http.createServer((req, res) => {
+  const readBody = (req) =>
+    new Promise((resolve) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    });
+
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', '*');
@@ -141,7 +172,7 @@ async function run() {
     }
 
     // Management API v8
-    if (url.pathname === '/v8/management/config') {
+    if (url.pathname === '/v8/management/config' && req.method === 'GET') {
       res.writeHead(200, {
         'Content-Type': 'application/json',
         'X-CPA-VERSION': 'v8.1.38',
@@ -149,20 +180,65 @@ async function run() {
         'X-CPA-SUPPORT-PLUGIN': '1',
         ETag: '"v1"',
       });
-      res.end(
-        JSON.stringify({
-          port: 8317,
-          access: { 'api-keys': ['sk-client-alpha-1111'] },
-          routing: { strategy: 'round-robin', 'session-affinity': false },
-          'api-keys': {
-            claude: [{ name: 'Claude Main', keys: [{ 'api-key': 'sk-ant-1' }] }],
-          },
-          oauth: {
-            'excluded-models': { claude: ['claude-3-haiku-*'] },
-            'model-alias': { claude: [{ name: 'claude-sonnet-4-6', alias: 'sonnet', fork: true }] },
-          },
-        })
-      );
+      res.end(JSON.stringify(state.config));
+      return;
+    }
+    if (url.pathname === '/v8/management/config' && req.method === 'PATCH') {
+      const raw = await readBody(req);
+      const patch = JSON.parse(raw || '{}');
+      state.routingPatches.push(patch);
+      if (patch.routing) {
+        state.config.routing = { ...state.config.routing, ...patch.routing };
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"v2"' });
+      res.end(JSON.stringify(state.config));
+      return;
+    }
+    if (url.pathname === '/v8/management/config.yaml' && req.method === 'GET') {
+      // Intentionally omit ETag header to exercise P1 #7 pre-save revision check!
+      res.writeHead(200, { 'Content-Type': 'text/yaml; charset=utf-8' });
+      res.end(state.yaml);
+      return;
+    }
+    if (url.pathname === '/v8/management/config.yaml' && req.method === 'PUT') {
+      state.yamlPutCount++;
+      state.yaml = await readBody(req);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (url.pathname.startsWith('/v8/management/config/api-keys/') && req.method === 'PUT') {
+      const family = decodeURIComponent(url.pathname.split('/').pop() || '');
+      const groups = JSON.parse((await readBody(req)) || '[]');
+      state.providerPutPayloads.push({ family, groups });
+      state.config['api-keys'][family] = groups;
+      res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"v3"' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (url.pathname === '/v8/management/config/oauth/excluded-models' && req.method === 'PUT') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      state.oauthExcludedPuts.push(body);
+      state.config.oauth['excluded-models'] = body;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (url.pathname.startsWith('/v8/management/config/plugins/configs/') && req.method === 'PUT') {
+      const raw = await readBody(req);
+      state.pluginMutations.push({ method: req.method, pathname: url.pathname, raw });
+      if (url.pathname.endsWith('/enabled')) {
+        state.pluginEnabled = JSON.parse(raw) === true;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"v4"' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (url.pathname.startsWith('/v8/management/config/') && req.method === 'DELETE') {
+      state.deletePathCount++;
+      state.yaml = 'port: 8318\ndebug: false\n';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
     if (url.pathname === '/v8/management/credentials') {
@@ -201,14 +277,54 @@ async function run() {
         return;
       }
     }
-    if (url.pathname === '/v8/management/plugins') {
+    if (url.pathname === '/v8/management/plugins' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ plugins_enabled: true, plugins_dir: 'plugins', plugins: [] }));
+      res.end(
+        JSON.stringify({
+          plugins_enabled: true,
+          plugins_dir: 'plugins',
+          plugins: [
+            {
+              id: 'quota-aware',
+              enabled: state.pluginEnabled,
+              effective_enabled: state.pluginEnabled,
+              registered: true,
+              metadata: { id: 'quota-aware', name: 'Quota Aware', version: '1.2.0', description: 'Quota routing' },
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (url.pathname.startsWith('/v8/management/plugins/') && req.method !== 'GET') {
+      const raw = await readBody(req);
+      state.pluginMutations.push({ method: req.method, pathname: url.pathname, raw });
+      try {
+        const parsed = JSON.parse(raw || '{}');
+        if (typeof parsed.enabled === 'boolean') state.pluginEnabled = parsed.enabled;
+      } catch {
+        // ignore non-json
+      }
+      if (url.pathname.includes('disable')) state.pluginEnabled = false;
+      if (url.pathname.includes('enable')) state.pluginEnabled = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
     if (url.pathname === '/v8/management/plugins/store') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ sources: [{ id: 'official', name: 'Official', status: 'ok' }], plugins: [{ id: 'quota-aware', name: 'Quota Aware', version: '1.2.0', versions: ['1.2.0'], source: 'official' }] }));
+      return;
+    }
+    if (url.pathname === '/v8/management/observability/logs' && req.method === 'GET') {
+      state.logPollCount++;
+      if (state.logPollCount === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ lines: ['POST /v1/messages 200'], 'latest-timestamp': 100 }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ lines: ['POST /v1/messages 200', 'POST /v1/messages 200'], 'latest-timestamp': 101 }));
       return;
     }
     if (url.pathname === '/v8/management/server/server-id') {
@@ -228,6 +344,27 @@ async function run() {
     }
 
     // Analytics API
+    if (url.pathname === '/api/v1/portability/import' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      state.portableImportCalls.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          dry_run: Boolean(body.dry_run),
+          valid: true,
+          rolled_back: false,
+          subscriptions_added: (body.bundle?.subscriptions || []).length,
+          subscriptions_updated: 0,
+          subscriptions_unchanged: 0,
+          pricing_added: (body.bundle?.pricing_schedules || []).length,
+          pricing_unchanged: 0,
+          errors: [],
+          warnings: [],
+        })
+      );
+      return;
+    }
     if (url.pathname === '/api/v1/status') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok', version: '1.0.0', db_driver: 'sqlite', db_size_bytes: 1024, total_events: 0, last_ingested_at_ms: null, collection_completeness_pct: 100, financial_reporting_status: 'complete', collectors: [] }));
@@ -379,14 +516,209 @@ async function run() {
     await cdp.waitForText('proxy-1');
     await cdp.waitForText('Up to date (v8.1.38)');
 
-    // 4. 01.2: Because "Keep session in this tab" was UNCHECKED, reloading MUST prompt for the management key!
+    // 4. End-to-end Provider Administration mutation (P1 #4: strips legacy api-key on v8 save!)
+    await cdp.evalJS(`window.location.hash = '#/ai-providers'`);
+    await cdp.waitForText('Claude Main');
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Disable');
+      if (btn) btn.click();
+    })()`);
+    await cdp.waitForText('Disabled provider group "Claude Main"');
+    assert.equal(state.providerPutPayloads.length, 1, 'Expected PUT /config/api-keys/claude');
+    assert.equal('api-key' in state.providerPutPayloads[0].groups[0], false, 'v8 PUT must strip legacy top-level api-key');
+    assert.equal(state.providerPutPayloads[0].groups[0].disabled, true);
+
+    // 5. End-to-end Routing strategy mutation
+    await cdp.evalJS(`window.location.hash = '#/routing'`);
+    await cdp.waitForText('Core Routing Strategy');
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Round Robin'));
+      if (btn) btn.click();
+    })()`);
+    await sleep(150);
+    await cdp.evalJS(`(() => {
+      const opt = Array.from(document.querySelectorAll('[role="option"], div')).find(el => el.textContent.trim() === 'Weighted Round Robin');
+      if (opt) opt.click();
+    })()`);
+    await sleep(150);
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Review & Save'));
+      if (btn) btn.click();
+    })()`);
+    await sleep(150);
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Apply Changes') || b.textContent.includes('Confirm'));
+      if (btn) btn.click();
+    })()`);
+    await cdp.waitForText('Applied 1 routing operation');
+    assert.equal(state.routingPatches[0]?.routing?.strategy, 'weighted-round-robin');
+
+    // 5b. End-to-end OAuth Excluded Models mutation
+    await cdp.evalJS(`window.location.hash = '#/auth-files/oauth-excluded'`);
+    await cdp.waitForText('OAuth Excluded Models (Global Policy)');
+    await cdp.evalJS(`(() => {
+      const inp = document.querySelector('input[placeholder*="claude-3-haiku"]');
+      if (inp) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'claude-3-opus-*');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    })()`);
+    await sleep(150);
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Add Rule'));
+      if (btn && !btn.disabled) btn.click();
+    })()`);
+    await sleep(150);
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Preview & Save'));
+      if (btn && !btn.disabled) btn.click();
+    })()`);
+    await cdp.waitForText('Confirm OAuth Excluded Models Save');
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Save Exclusions'));
+      if (btn) btn.click();
+    })()`);
+    await cdp.waitForText('Saved global OAuth excluded models');
+    assert.equal(state.oauthExcludedPuts.length, 1, 'Expected PUT /config/oauth/excluded-models');
+    assert.ok((state.oauthExcludedPuts[0].claude || []).includes('claude-3-opus-*'));
+
+    // 5c. End-to-end Plugin Disable mutation
+    await cdp.evalJS(`window.location.hash = '#/plugins'`);
+    await cdp.waitForText('Quota Aware');
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Disable');
+      if (btn) btn.click();
+    })()`);
+    await cdp.waitForText('Disable Plugin');
+    await cdp.evalJS(`(() => {
+      const dialog = document.querySelector('[role="dialog"]');
+      const btn = dialog && Array.from(dialog.querySelectorAll('button')).find(b => b.textContent.includes('Disable'));
+      if (btn) btn.click();
+    })()`);
+    await cdp.waitForText('Disabled plugin "quota-aware"');
+    assert.equal(state.pluginMutations.length, 1, 'Expected PUT /config/plugins/configs/quota-aware/enabled');
+    assert.equal(state.pluginEnabled, false, 'Expected plugin disabled state on mock server');
+
+    // 6. End-to-end Config Editor: missing-ETag concurrent conflict protection (P1 #7) + dirty draft preservation & DELETE confirmation (P1 #6)
+    await cdp.evalJS(`window.location.hash = '#/config'`);
+    await cdp.waitForText('CLIProxyAPI Configuration');
+    await sleep(250);
+    // Edit draft locally
+    await cdp.evalJS(`(() => {
+      const ta = document.querySelector('textarea.cpa-code-editor');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, 'port: 9001\\ndebug: false\\nrouting:\\n  strategy: round-robin\\n');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await sleep(150);
+    // Simulate concurrent server change while ETag is absent
+    state.yaml = 'port: 8318\ndebug: false\nrouting:\n  strategy: round-robin\n';
+    await cdp.evalJS(`document.querySelector('[data-testid="review-save-yaml-btn"]').click()`);
+    await cdp.waitForText('pre-save revision check (ETag unavailable)');
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Confirm & Save YAML'));
+      if (btn) btn.click();
+    })()`);
+    await cdp.waitForText('Concurrent change detected (pre-save revision check)');
+    assert.equal(state.yamlPutCount, 0, 'P1 #7: Missing-ETag concurrent change MUST block PUT /config.yaml');
+    // Close save dialog and verify draft is STILL intact
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Cancel');
+      if (btn) btn.click();
+    })()`);
+    await sleep(150);
+    // Switch to Config Paths tab while draft is dirty, click DELETE Path -> MUST ask for confirmation first!
+    await cdp.evalJS(`(() => {
+      const opt = Array.from(document.querySelectorAll('label, button')).find(el => el.textContent.includes('Config Paths'));
+      if (opt) opt.click();
+    })()`);
+    await sleep(150);
+    await cdp.evalJS(`document.querySelector('[data-testid="delete-config-path-btn"]').click()`);
+    await cdp.waitForText('Confirm Delete Config Path');
+    assert.equal(state.deletePathCount, 0, 'P1 #6: DELETE Path must not fire before confirmation');
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Confirm Delete Path'));
+      if (btn) btn.click();
+    })()`);
+    await cdp.waitForText('unsaved YAML draft preserved');
+    assert.equal(state.deletePathCount, 1);
+    // Switch back to source and confirm port: 9001 draft survived!
+    await cdp.evalJS(`(() => {
+      const opt = Array.from(document.querySelectorAll('label, button')).find(el => el.textContent.includes('Searchable Source'));
+      if (opt) opt.click();
+    })()`);
+    await sleep(150);
+    const preservedDraft = await cdp.evalJS(`document.querySelector('textarea.cpa-code-editor')?.value || ''`);
+    assert.ok(preservedDraft.includes('port: 9001'), `P1 #6: Expected unsaved draft port: 9001 preserved, got: ${preservedDraft}`);
+
+    // 7. End-to-end Logs repeated identical lines preserved (P2 #8)
+    await cdp.evalJS(`window.location.hash = '#/logs'`);
+    await cdp.waitForText('POST /v1/messages 200');
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Poll Now'));
+      if (btn) btn.click();
+    })()`);
+    await sleep(300);
+    const logLinesCount = await cdp.evalJS(`(document.querySelector('pre.cpa-code-editor')?.textContent || '').split('\\n').filter(l => l.includes('POST /v1/messages 200')).length`);
+    assert.equal(logLinesCount, 3, `P2 #8: Expected all 3 repeated identical log lines preserved, got ${logLinesCount}`);
+
+    // 8. End-to-end Portable Registry validation (rejects ZZZ / -500, applies valid bundle with cache_read_supported: false)
+    await cdp.evalJS(`window.location.hash = '#/settings'`);
+    await cdp.waitForText('Portable Subscriptions & Pricing Registries');
+    // Upload invalid JSON first
+    await cdp.evalJS(`(() => {
+      const input = document.querySelector('[data-testid="portable-import-input"]');
+      const dt = new DataTransfer();
+      dt.items.add(new File([JSON.stringify({
+        schema_version: 1,
+        pricing_schedules: [{ id: 'p-bad', provider_id: 'claude', model_id: 'm1', currency: 'ZZZ', input_micros_per_1m: 1, output_micros_per_1m: 1, cache_read_micros_per_1m: -500, effective_from_ms: 1700000000000 }]
+      })], 'bad.json', { type: 'application/json' }));
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await cdp.waitForText('Import validation failed');
+    assert.equal(state.portableImportCalls.length, 0, 'Invalid client bundle must not trigger backend import');
+
+    // Upload valid JSON with cache_read_supported: false -> server dry-run -> transactional apply!
+    await cdp.evalJS(`(() => {
+      const input = document.querySelector('[data-testid="portable-import-input"]');
+      const dt = new DataTransfer();
+      dt.items.add(new File([JSON.stringify({
+        schema_version: 1,
+        pricing_schedules: [{
+          id: 'p-strict',
+          provider_id: 'claude',
+          model_id: 'claude-sonnet-4-6',
+          currency: 'USD',
+          input_micros_per_1m: 3000000,
+          output_micros_per_1m: 15000000,
+          cache_read_micros_per_1m: 0,
+          cache_read_supported: false,
+          cache_write_1h_supported: false,
+          unsupported_dimensions: ['cache_read', 'cache_write_1h'],
+          effective_from_ms: 1700000000000
+        }]
+      })], 'good.json', { type: 'application/json' }));
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await cdp.waitForText('Dry-Run Import Preview Validated');
+    await cdp.evalJS(`document.querySelector('[data-testid="apply-portable-import-btn"]').click()`);
+    await cdp.waitForText('Transactional import committed');
+    assert.equal(state.portableImportCalls.length, 2, 'Expected dry-run + transactional execute call');
+    assert.equal(state.portableImportCalls[0].dry_run, true);
+    assert.equal(state.portableImportCalls[1].dry_run, false);
+    assert.equal(state.portableImportCalls[1].bundle.pricing_schedules[0].cache_read_supported, false);
+
+    // 9. 01.2: Because "Keep session in this tab" was UNCHECKED, reloading MUST prompt for the management key!
     await cdp.evalJS('window.location.reload()');
     await cdp.waitForText('Sign in to CLIProxyAPI');
     const storedKey = await cdp.evalJS(`window.sessionStorage.getItem('cpa_mgmt_key')`);
     assert.equal(storedKey, null, '01.2: Management key must NOT be stored in sessionStorage when opt-in is unchecked');
 
     assert.equal(cdp.pageErrors.length, 0, `Unexpected browser page errors: ${cdp.pageErrors.join('; ')}`);
-    console.log('✅ PARITY AUDIT BROWSER E2E PASSED (01.2, 03.1, 06.1, 07.1, 08.1, 08.4, 08.5, 08.6, 11.1, 12.4, 16.1 — 0 page errors)');
+    console.log('✅ PARITY AUDIT BROWSER E2E PASSED (all 17 workflows + PR #2 P0/P1/P2 E2E regressions — 0 page errors)');
   } finally {
     cdp.close();
     chrome.kill('SIGKILL');

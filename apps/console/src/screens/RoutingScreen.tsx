@@ -35,7 +35,7 @@ import {
   type RoutingSettings,
   type RoutingStrategy,
 } from '../utils/routingBoard';
-import { extractConfiguredProviderGroups, serializeProviderGroupForV8, type ProviderFamilyId } from '../utils/providerConfig';
+import { extractConfiguredProviderGroups, serializeProviderGroupsForWire, type ProviderFamilyId } from '../utils/providerConfig';
 
 function formatCooldownRemaining(ms: number): string {
   const sec = Math.ceil(ms / 1000);
@@ -432,7 +432,7 @@ export const RoutingScreen: React.FC = () => {
           run: async () => {
             await mgmtAdapter.putApiKeysFamily(
               fam,
-              famGroups.map(serializeProviderGroupForV8),
+              serializeProviderGroupsForWire(famGroups, isLegacyV0 ? 'v0' : 'v8'),
               { ifMatch: configEtag ?? undefined }
             );
           },

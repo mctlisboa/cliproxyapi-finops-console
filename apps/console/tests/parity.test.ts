@@ -10,8 +10,11 @@ import {
   redactYamlSecrets,
   validateYamlDocumentStream,
 } from '../src/utils/yamlConfig.ts';
+import { parseAllDocuments } from 'yaml';
 import {
   extractConfiguredProviderGroups,
+  serializeProviderGroup,
+  serializeProviderGroupForV0,
   serializeProviderGroupForV8,
   validateProviderGroup,
 } from '../src/utils/providerConfig.ts';
@@ -22,6 +25,7 @@ import {
 import {
   compareSemver,
   createInitialOAuthAttemptState,
+  mergeIncrementalLogLines,
   reduceOAuthStartBegin,
   reduceOAuthStartError,
   reduceOAuthStartSuccess,
@@ -329,4 +333,265 @@ test('16.1 & 17.2: semver comparison & portable registry export/import dry-run v
   );
   assert.equal(badCurrency.valid, false);
   assert.ok(badCurrency.errors.some((e) => e.includes('currency')));
+});
+
+test('PR #2 P0.1 & P0.2: portable export/import preserves pricing semantics & unsupported cache flags and rejects invalid currencies/negative rates', () => {
+  const originalSchedule = {
+    id: 'price-claude-sonnet-v2',
+    provider_id: 'claude',
+    model_id: 'claude-sonnet-4-6',
+    source_provider_id: 'anthropic',
+    source_model_id: 'claude-sonnet-4-6',
+    match_reason: 'exact_id',
+    unit: 'usd_per_1m_tokens',
+    service_tier: 'standard' as const,
+    context_tier_min_tokens: 0,
+    currency: 'USD',
+    input_micros_per_1m: 3_000_000,
+    output_micros_per_1m: 15_000_000,
+    cache_read_micros_per_1m: 0,
+    cache_write_5m_micros_per_1m: 3_750_000,
+    cache_write_1h_micros_per_1m: 0,
+    reasoning_micros_per_1m: null,
+    effective_from_ms: 1_700_000_000_000,
+    effective_to_ms: null,
+    pricing_source: 'models_dev' as const,
+    version: 2,
+    observed_at_ms: 1_700_000_000_000,
+    validated_at_ms: 1_700_000_100_000,
+    is_legacy_baseline: false,
+    cache_read_supported: false,
+    cache_write_5m_supported: true,
+    cache_write_1h_supported: false,
+    reasoning_rate_mode: 'included_in_output' as const,
+    unsupported_dimensions: ['cache_read', 'cache_write_1h'],
+    status: 'active',
+    notes: 'Historical negotiated rate',
+  };
+
+  // Export -> Import -> Export equivalence
+  const exported1 = buildPortableRegistryBundle({
+    scope: 'pricing',
+    subscriptions: [],
+    pricing: [originalSchedule],
+  });
+  const preview1 = previewPortableRegistryImport(JSON.stringify(exported1), [], []);
+  assert.equal(preview1.valid, true, `Expected valid preview, got errors: ${preview1.errors.join('; ')}`);
+  assert.equal(preview1.pricingToAdd.length, 1);
+  const imported = preview1.pricingToAdd[0];
+  assert.equal(imported.cache_read_supported, false);
+  assert.equal(imported.cache_write_5m_supported, true);
+  assert.equal(imported.cache_write_1h_supported, false);
+  assert.equal(imported.reasoning_rate_mode, 'included_in_output');
+  assert.deepEqual(imported.unsupported_dimensions, ['cache_read', 'cache_write_1h']);
+  assert.equal(imported.observed_at_ms, 1_700_000_000_000);
+  assert.equal(imported.validated_at_ms, 1_700_000_100_000);
+  assert.equal(imported.match_reason, 'exact_id');
+
+  const exported2 = buildPortableRegistryBundle({
+    scope: 'pricing',
+    subscriptions: [],
+    pricing: preview1.pricingToAdd,
+  });
+  assert.deepEqual(exported2.pricing_schedules, exported1.pricing_schedules);
+
+  // P0.2: Reject arbitrary 3-letter currency "ZZZ" and negative cache_read rate -500
+  const invalidPricing = previewPortableRegistryImport(
+    JSON.stringify({
+      schema_version: 1,
+      pricing_schedules: [
+        {
+          ...originalSchedule,
+          currency: 'ZZZ',
+          cache_read_micros_per_1m: -500,
+        },
+      ],
+    }),
+    [],
+    []
+  );
+  assert.equal(invalidPricing.valid, false);
+  assert.ok(invalidPricing.errors.some((e) => e.includes('ZZZ')));
+  assert.ok(invalidPricing.errors.some((e) => e.includes('cache_read_micros_per_1m')));
+
+  // Reject invalid billing anchor & reversed effective interval
+  const invalidSubAndInterval = previewPortableRegistryImport(
+    JSON.stringify({
+      schema_version: 1,
+      subscriptions: [
+        {
+          id: 'sub-bad',
+          name: 'Bad Sub',
+          provider_id: 'claude',
+          plan_name: 'Pro',
+          billing_mode: 'fixed_recurring',
+          currency: 'AOA',
+          monthly_fee_micros: -100,
+          overage_micros: 0,
+          billing_frequency: 'monthly',
+          billing_anchor_day: 32,
+          cost_provenance: 'configured_recurring',
+          allocation_method: 'api_equivalent',
+        },
+      ],
+      pricing_schedules: [
+        {
+          ...originalSchedule,
+          effective_from_ms: 2_000_000,
+          effective_to_ms: 1_000_000,
+        },
+      ],
+    }),
+    [],
+    []
+  );
+  assert.equal(invalidSubAndInterval.valid, false);
+  assert.ok(invalidSubAndInterval.errors.some((e) => e.includes('monthly_fee_micros')));
+  assert.ok(invalidSubAndInterval.errors.some((e) => e.includes('billing_anchor_day')));
+  assert.ok(invalidSubAndInterval.errors.some((e) => e.includes('effective_to_ms')));
+
+  // Accept valid AOA currency
+  const validAoa = previewPortableRegistryImport(
+    JSON.stringify({
+      schema_version: 1,
+      subscriptions: [
+        {
+          id: 'sub-aoa',
+          name: 'Angola Team Seat',
+          provider_id: 'claude',
+          plan_name: 'Max',
+          billing_mode: 'fixed_recurring',
+          currency: 'AOA',
+          monthly_fee_micros: 50_000_000_000,
+          overage_micros: 0,
+          billing_frequency: 'monthly',
+          billing_anchor_day: 15,
+          cost_provenance: 'configured_recurring',
+          allocation_method: 'api_equivalent',
+        },
+      ],
+    }),
+    [],
+    []
+  );
+  assert.equal(validAoa.valid, true, `Expected AOA to be accepted, got: ${validAoa.errors.join('; ')}`);
+});
+
+test('PR #2 P1.4: legacy v0 provider serialization strips obsolete api-key, emits v0 format on v0, and preserves model metadata', () => {
+  const legacyConfig = {
+    'claude-api-key': [
+      {
+        name: 'Legacy Claude',
+        'api-key': 'example-old',
+        'base-url': 'https://api.anthropic.com',
+        custom_group_field: 'keep-group',
+        models: [
+          { name: 'claude-sonnet-4-6', alias: 'sonnet', max_tokens: 8192, vendor_flag: true },
+        ],
+      },
+    ],
+    'openai-compatibility': [
+      {
+        name: 'or-legacy',
+        'base-url': 'https://openrouter.ai/api/v1',
+        'api-key-entries': [{ 'api-key': 'or-old-key', 'proxy-url': 'http://127.0.0.1:7890' }],
+      },
+    ],
+  };
+
+  const groups = extractConfiguredProviderGroups(legacyConfig);
+  const claude = groups.find((g) => g.family === 'claude')!;
+  assert.equal(claude.sourceFormat, 'v0_legacy');
+  const editedClaude = {
+    ...claude,
+    keys: [{ ...claude.keys[0], apiKey: 'example-new' }],
+  };
+
+  // Legacy v0 wire format: top-level api-key updated, NO keys[], NO old key, model metadata preserved!
+  const v0Out = serializeProviderGroup(editedClaude, 'v0');
+  assert.equal(v0Out['api-key'], 'example-new');
+  assert.equal('keys' in v0Out, false, 'v0 native family must not emit v8 keys[]');
+  assert.equal('api-key-entries' in v0Out, false);
+  assert.equal(v0Out.custom_group_field, 'keep-group');
+  const v0Model = (v0Out.models as Array<Record<string, unknown>>)[0];
+  assert.equal(v0Model.name, 'claude-sonnet-4-6');
+  assert.equal(v0Model.max_tokens, 8192);
+  assert.equal(v0Model.vendor_flag, true);
+
+  // v8 wire format: emits keys[] with new key and REMOVES legacy top-level api-key!
+  const v8Out = serializeProviderGroupForV8(editedClaude);
+  assert.equal('api-key' in v8Out, false, 'v8 output must NOT retain obsolete legacy api-key');
+  assert.equal('api-key-entries' in v8Out, false);
+  assert.equal((v8Out.keys as Array<Record<string, unknown>>)[0]['api-key'], 'example-new');
+  assert.equal((v8Out.models as Array<Record<string, unknown>>)[0].max_tokens, 8192);
+
+  // Legacy v0 openai-compatibility emits api-key-entries[], never keys[]
+  const compat = groups.find((g) => g.family === 'openai-compatibility')!;
+  const compatV0 = serializeProviderGroupForV0({
+    ...compat,
+    keys: [{ ...compat.keys[0], apiKey: 'or-new-key' }],
+  });
+  assert.equal('keys' in compatV0, false);
+  assert.equal('api-key' in compatV0, false);
+  assert.equal((compatV0['api-key-entries'] as Array<Record<string, unknown>>)[0]['api-key'], 'or-new-key');
+});
+
+test('PR #2 P1.5: multi-document YAML patching and redaction preserve exact document count without phantom null documents', () => {
+  const twoDocs = 'debug: false\napi-key: sk-secret-1\n---\nport: 8317\n';
+  const patched = patchYamlDocumentPreservingComments(twoDocs, [{ path: ['debug'], value: true }]);
+  const patchedDocs = parseAllDocuments(patched);
+  assert.equal(patchedDocs.length, 2, `Expected exactly 2 documents after patch, got ${patchedDocs.length}:\n${patched}`);
+  assert.equal(patchedDocs[0].toJS().debug, true);
+  assert.deepEqual(patchedDocs[1].toJS(), { port: 8317 });
+  assert.equal(patched.includes('---\n---'), false, 'Must not emit doubled --- separators');
+
+  const redacted = redactYamlSecrets(twoDocs);
+  const redactedDocs = parseAllDocuments(redacted);
+  assert.equal(redactedDocs.length, 2, `Expected exactly 2 documents after redaction, got ${redactedDocs.length}:\n${redacted}`);
+  assert.equal(redactedDocs[0].toJS()['api-key'], '[REDACTED]');
+  assert.deepEqual(redactedDocs[1].toJS(), { port: 8317 });
+
+  const threeDocs = 'a: 1\n---\nb: 2\n---\nc: 3\n';
+  const patchedThree = patchYamlDocumentPreservingComments(threeDocs, [{ path: ['a'], value: 10 }]);
+  assert.equal(parseAllDocuments(patchedThree).length, 3);
+  assert.deepEqual(
+    parseAllDocuments(patchedThree).map((d) => d.toJS()),
+    [{ a: 10 }, { b: 2 }, { c: 3 }]
+  );
+});
+
+test('PR #2 P2.8: mergeIncrementalLogLines preserves repeated identical log lines while avoiding duplicate boundary tails', () => {
+  // Advancing cursor: repeated identical lines MUST all be kept!
+  const afterAdvance = mergeIncrementalLogLines(
+    ['POST /v1/messages 200'],
+    ['POST /v1/messages 200', 'POST /v1/messages 200'],
+    { previousCursor: 100, nextCursor: 101 }
+  );
+  assert.deepEqual(afterAdvance, [
+    'POST /v1/messages 200',
+    'POST /v1/messages 200',
+    'POST /v1/messages 200',
+  ]);
+
+  // Unchanged cursor returning identical tail: no duplication
+  const unchangedSame = mergeIncrementalLogLines(
+    ['L1', 'L2'],
+    ['L1', 'L2'],
+    { previousCursor: 100, nextCursor: 100 }
+  );
+  assert.deepEqual(unchangedSame, ['L1', 'L2']);
+
+  // No cursor (overlapping tail + new repeated lines): overlap trimmed, repeated new lines preserved!
+  const overlapWithRepeats = mergeIncrementalLogLines(
+    ['L1', 'L2', 'L3'],
+    ['L2', 'L3', 'POST /v1/messages 200', 'POST /v1/messages 200'],
+    {}
+  );
+  assert.deepEqual(overlapWithRepeats, [
+    'L1',
+    'L2',
+    'L3',
+    'POST /v1/messages 200',
+    'POST /v1/messages 200',
+  ]);
 });

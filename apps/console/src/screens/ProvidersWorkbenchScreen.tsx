@@ -30,7 +30,7 @@ import {
   NEUTRAL_QUICK_START_PRESETS,
   extractConfiguredProviderGroups,
   knownTokenSemanticsForFamily,
-  serializeProviderGroupForV8,
+  serializeProviderGroupsForWire,
   validateProviderGroup,
   type NormalizedProviderGroup,
   type ProviderFamilyId,
@@ -58,7 +58,16 @@ function formatHeadersText(headers: Record<string, string>): string {
     .join('\n');
 }
 
-function parseModelsText(text: string): ProviderModelAlias[] {
+function parseModelsText(
+  text: string,
+  existingModels: readonly ProviderModelAlias[] = []
+): ProviderModelAlias[] {
+  const existingByName = new Map<string, ProviderModelAlias>();
+  for (const em of existingModels) {
+    if (em.raw && !existingByName.has(em.name)) {
+      existingByName.set(em.name, em);
+    }
+  }
   const out: ProviderModelAlias[] = [];
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -67,9 +76,20 @@ function parseModelsText(text: string): ProviderModelAlias[] {
     if (arrowIdx > 0) {
       const name = trimmed.slice(0, arrowIdx).trim();
       const alias = trimmed.slice(arrowIdx + 2).trim();
-      if (name) out.push({ name, ...(alias ? { alias } : {}) });
+      const prev = existingByName.get(name);
+      if (name) {
+        out.push({
+          name,
+          ...(alias ? { alias } : {}),
+          ...(prev?.raw ? { raw: { ...prev.raw } } : {}),
+        });
+      }
     } else {
-      out.push({ name: trimmed });
+      const prev = existingByName.get(trimmed);
+      out.push({
+        name: trimmed,
+        ...(prev?.raw ? { raw: { ...prev.raw } } : {}),
+      });
     }
   }
   return out;
@@ -229,7 +249,7 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
       group: {
         ...group,
         keys: group.keys.map((k) => ({ ...k, raw: { ...k.raw } })),
-        models: group.models.map((m) => ({ ...m })),
+        models: group.models.map((m) => ({ ...m, ...(m.raw ? { raw: { ...m.raw } } : {}) })),
         excludedModels: [...group.excludedModels],
         headers: { ...group.headers },
         raw: { ...group.raw },
@@ -256,7 +276,7 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
         excludedModels: [],
         models: [],
         keys: [{ apiKey: '', weight: null, raw: {} }],
-        sourceFormat: 'v8_nested',
+        sourceFormat: mgmtCaps?.apiVersion === 'v0' ? 'v0_legacy' : 'v8_nested',
         raw: {},
       },
       'create'
@@ -280,7 +300,7 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
         excludedModels: [],
         models: preset.defaultModels.map((m) => ({ ...m })),
         keys: [{ apiKey: '', weight: 1, raw: {} }],
-        sourceFormat: 'v8_nested',
+        sourceFormat: mgmtCaps?.apiVersion === 'v0' ? 'v0_legacy' : 'v8_nested',
         raw: {},
       },
       'create'
@@ -317,7 +337,8 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
     setEditorError(null);
     try {
       // Pre-save conflict check via ETag / If-Match (04.2 + 14.1)
-      const wireList = nextFamilyGroups.map(serializeProviderGroupForV8);
+      const wireApiVersion = mgmtCaps?.apiVersion === 'v0' ? 'v0' : 'v8';
+      const wireList = serializeProviderGroupsForWire(nextFamilyGroups, wireApiVersion);
       await mgmtAdapter.putApiKeysFamily(family, wireList, {
         ifMatch: configEtag ?? undefined,
       });
@@ -339,7 +360,7 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
     const finalized: NormalizedProviderGroup = {
       ...editingGroup.group,
       headers: parseHeadersText(editingGroup.headersText),
-      models: parseModelsText(editingGroup.modelsText),
+      models: parseModelsText(editingGroup.modelsText, editingGroup.group.models),
       excludedModels: editingGroup.excludedText
         .split(',')
         .map((s) => s.trim())

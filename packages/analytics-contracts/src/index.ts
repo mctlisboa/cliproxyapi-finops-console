@@ -536,6 +536,37 @@ export interface PluginListEntry {
   metadata: PluginMetadata | null;
 }
 
+export interface PortableRegistryBundleDTO {
+  schema_version: 1;
+  exported_at?: string;
+  scope?: 'subscriptions' | 'pricing' | 'both';
+  excluded_metadata?: string[];
+  subscriptions?: SubscriptionDTO[];
+  pricing_schedules?: PricingScheduleDTO[];
+}
+
+export interface PortableImportRecordError {
+  kind: 'bundle' | 'subscription' | 'pricing';
+  index: number;
+  id?: string;
+  field?: string;
+  error: string;
+}
+
+export interface PortableImportResponseDTO {
+  ok: boolean;
+  dry_run: boolean;
+  valid: boolean;
+  rolled_back: boolean;
+  subscriptions_added: number;
+  subscriptions_updated: number;
+  subscriptions_unchanged: number;
+  pricing_added: number;
+  pricing_unchanged: number;
+  errors: PortableImportRecordError[];
+  warnings: string[];
+}
+
 export interface PluginListResponse {
   pluginsEnabled: boolean;
   pluginsDir: string;

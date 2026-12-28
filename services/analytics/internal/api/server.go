@@ -172,6 +172,7 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/v1/alerts", s.handleListAlerts)
 	s.mux.HandleFunc("POST /api/v1/backup", s.handleBackup)
+	s.mux.HandleFunc("POST /api/v1/portability/import", s.handlePortableImport)
 	s.mux.HandleFunc("POST /api/v1/stream/ticket", s.handleIssueSSETicket)
 	s.mux.HandleFunc("GET /api/v1/stream/live", s.handleLiveSSE)
 }
@@ -365,27 +366,37 @@ type QuotaSnapshotDTO struct {
 }
 
 type PricingScheduleDTO struct {
-	ID                      string `json:"id"`
-	ProviderID              string `json:"provider_id"`
-	ModelID                 string `json:"model_id"`
-	ServiceTier             string `json:"service_tier"`
-	ContextTierMinTokens    int64  `json:"context_tier_min_tokens"`
-	Currency                string `json:"currency"`
-	InputMicrosPer1M        int64  `json:"input_micros_per_1m"`
-	OutputMicrosPer1M       int64  `json:"output_micros_per_1m"`
-	CacheReadMicrosPer1M    int64  `json:"cache_read_micros_per_1m"`
-	CacheWrite5mMicrosPer1M int64  `json:"cache_write_5m_micros_per_1m"`
-	CacheWrite1hMicrosPer1M int64  `json:"cache_write_1h_micros_per_1m"`
-	ReasoningMicrosPer1M    *int64 `json:"reasoning_micros_per_1m"`
-	EffectiveFromMs         int64  `json:"effective_from_ms"`
-	EffectiveToMs           *int64 `json:"effective_to_ms"`
-	PricingSource           string `json:"pricing_source"`
-	Version                 int    `json:"version,omitempty"`
-	CacheReadSupported      *bool  `json:"cache_read_supported,omitempty"`
-	CacheWrite5mSupported   *bool  `json:"cache_write_5m_supported,omitempty"`
-	CacheWrite1hSupported   *bool  `json:"cache_write_1h_supported,omitempty"`
-	ReasoningRateMode       string `json:"reasoning_rate_mode,omitempty"`
-	Notes                   string `json:"notes"`
+	ID                      string   `json:"id"`
+	ProviderID              string   `json:"provider_id"`
+	ModelID                 string   `json:"model_id"`
+	SourceProviderID        string   `json:"source_provider_id,omitempty"`
+	SourceModelID           string   `json:"source_model_id,omitempty"`
+	MatchReason             string   `json:"match_reason,omitempty"`
+	Unit                    string   `json:"unit,omitempty"`
+	ServiceTier             string   `json:"service_tier"`
+	ContextTierMinTokens    int64    `json:"context_tier_min_tokens"`
+	Currency                string   `json:"currency"`
+	InputMicrosPer1M        int64    `json:"input_micros_per_1m"`
+	OutputMicrosPer1M       int64    `json:"output_micros_per_1m"`
+	CacheReadMicrosPer1M    int64    `json:"cache_read_micros_per_1m"`
+	CacheWrite5mMicrosPer1M int64    `json:"cache_write_5m_micros_per_1m"`
+	CacheWrite1hMicrosPer1M int64    `json:"cache_write_1h_micros_per_1m"`
+	ReasoningMicrosPer1M    *int64   `json:"reasoning_micros_per_1m"`
+	EffectiveFromMs         int64    `json:"effective_from_ms"`
+	EffectiveToMs           *int64   `json:"effective_to_ms"`
+	PricingSource           string   `json:"pricing_source"`
+	Version                 int      `json:"version,omitempty"`
+	ObservedAtMs            *int64   `json:"observed_at_ms,omitempty"`
+	ValidatedAtMs           *int64   `json:"validated_at_ms,omitempty"`
+	IsLegacyBaseline        bool     `json:"is_legacy_baseline,omitempty"`
+	CacheReadSupported      *bool    `json:"cache_read_supported,omitempty"`
+	CacheWrite5mSupported   *bool    `json:"cache_write_5m_supported,omitempty"`
+	CacheWrite1hSupported   *bool    `json:"cache_write_1h_supported,omitempty"`
+	ReasoningRateMode       string   `json:"reasoning_rate_mode,omitempty"`
+	UnsupportedDimensions   []string `json:"unsupported_dimensions,omitempty"`
+	Status                  string   `json:"status,omitempty"`
+	FreshnessStatus         string   `json:"freshness_status,omitempty"`
+	Notes                   string   `json:"notes"`
 }
 
 type ClientIdentityDTO struct {
@@ -4394,51 +4405,37 @@ func (s *Server) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
 	if id != "" {
 		dto.ID = id
 	}
-	if dto.ID == "" || dto.ProviderID == "" || dto.ModelID == "" || dto.InputMicrosPer1M < 0 || dto.OutputMicrosPer1M < 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id, provider_id, model_id, and non-negative rates are required"})
+	if valErrs := validatePricingScheduleFields(0, &dto, false); len(valErrs) > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":  valErrs[0].Error,
+			"errors": valErrs,
+		})
 		return
-	}
-	if dto.EffectiveToMs != nil && dto.EffectiveFromMs > 0 && *dto.EffectiveToMs <= dto.EffectiveFromMs {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "effective_to_ms must be greater than effective_from_ms"})
-		return
-	}
-	if dto.ServiceTier == "" {
-		dto.ServiceTier = "standard"
-	}
-	if dto.Currency == "" {
-		dto.Currency = "USD"
-	}
-	if dto.PricingSource == "" {
-		dto.PricingSource = "custom_override"
 	}
 	now := s.nowMs()
 	if dto.EffectiveFromMs == 0 {
 		dto.EffectiveFromMs = now
 	}
-	matchReason := "manual_override"
-	if dto.PricingSource != "custom_override" {
-		matchReason = "exact_canonical"
-	}
-	crSup := 1
-	if dto.CacheReadSupported != nil && !*dto.CacheReadSupported {
-		crSup = 0
-	}
-	cw5Sup := 1
-	if dto.CacheWrite5mSupported != nil && !*dto.CacheWrite5mSupported {
-		cw5Sup = 0
-	}
-	cw1Sup := 1
-	if dto.CacheWrite1hSupported != nil && !*dto.CacheWrite1hSupported {
-		cw1Sup = 0
-	}
-	reasMode := dto.ReasoningRateMode
-	if reasMode == "" {
-		if dto.ReasoningMicrosPer1M != nil {
-			reasMode = "separate"
-		} else {
-			reasMode = "included_in_output"
+	matchReason := strings.TrimSpace(dto.MatchReason)
+	if matchReason == "" {
+		matchReason = "manual_override"
+		if dto.PricingSource != "custom_override" {
+			matchReason = "exact_canonical"
 		}
 	}
+	srcProv := strings.TrimSpace(dto.SourceProviderID)
+	if srcProv == "" {
+		srcProv = dto.ProviderID
+	}
+	srcModel := strings.TrimSpace(dto.SourceModelID)
+	if srcModel == "" {
+		srcModel = dto.ModelID
+	}
+	unit := strings.TrimSpace(dto.Unit)
+	if unit == "" {
+		unit = "usd_per_1m_tokens"
+	}
+	crSup, cw5Sup, cw1Sup, reasMode, unsupJSON := resolvePricingSemantics(dto)
 
 	ctx := r.Context()
 	tx, txErr := s.store.SQL.BeginTx(ctx, nil)
@@ -4516,6 +4513,19 @@ func (s *Server) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
 	}
 	dto.Version = nextVer
 
+	obsAt := now
+	if dto.ObservedAtMs != nil {
+		obsAt = *dto.ObservedAtMs
+	}
+	valAt := now
+	if dto.ValidatedAtMs != nil {
+		valAt = *dto.ValidatedAtMs
+	}
+	isLeg := 0
+	if dto.IsLegacyBaseline {
+		isLeg = 1
+	}
+
 	_, err := tx.ExecContext(ctx, s.store.Rebind(`
 		INSERT INTO pricing_schedules(
 			id, provider_id, model_id, source_provider_id, source_model_id, match_reason, unit,
@@ -4526,13 +4536,13 @@ func (s *Server) handleUpsertPricing(w http.ResponseWriter, r *http.Request) {
 			is_legacy_baseline, cache_read_supported, cache_write_5m_supported, cache_write_1h_supported, reasoning_rate_mode,
 			unsupported_dimensions_json, status, notes
 		)
-		VALUES(?, ?, ?, ?, ?, ?, 'usd_per_1m_tokens', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '[]', 'active', ?)
-	`), dto.ID, dto.ProviderID, dto.ModelID, dto.ProviderID, dto.ModelID, matchReason,
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+	`), dto.ID, dto.ProviderID, dto.ModelID, srcProv, srcModel, matchReason, unit,
 		dto.ServiceTier, dto.ContextTierMinTokens, dto.Currency,
 		dto.InputMicrosPer1M, dto.OutputMicrosPer1M, dto.CacheReadMicrosPer1M,
 		dto.CacheWrite5mMicrosPer1M, dto.CacheWrite1hMicrosPer1M, dto.ReasoningMicrosPer1M,
-		dto.EffectiveFromMs, dto.EffectiveToMs, dto.PricingSource, nextVer, now, now,
-		crSup, cw5Sup, cw1Sup, reasMode, dto.Notes)
+		dto.EffectiveFromMs, dto.EffectiveToMs, dto.PricingSource, nextVer, obsAt, valAt,
+		isLeg, crSup, cw5Sup, cw1Sup, reasMode, unsupJSON, dto.Notes)
 	if err != nil {
 		internalError(w, "insert immutable pricing version", err)
 		return
