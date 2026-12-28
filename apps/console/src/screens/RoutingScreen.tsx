@@ -259,8 +259,9 @@ export const RoutingScreen: React.FC = () => {
         const advertisedRoute = targetPlugin.managementRoutes?.find(
           (r) => r.method === 'GET' && r.path.replace(/^\/+/, '').includes('subscription-routing')
         );
+        // The core can advertise a v0 management path. The adapter adds the API prefix.
         const subpath = advertisedRoute
-          ? advertisedRoute.path.replace(/^\/+/, '')
+          ? advertisedRoute.path.replace(/^\/+/, '').replace(/^v0\/management\//, '')
           : 'subscription-routing';
 
         const fetchWithGen = async (gen?: string) => {
