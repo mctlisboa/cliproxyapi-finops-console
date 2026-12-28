@@ -1057,10 +1057,10 @@ export const PluginsScreen: React.FC = () => {
       </Dialog>
 
       {/* Store Install / Version Pin Confirmation (12.4) */}
-      <Dialog open={Boolean(installTarget)} onOpenChange={(o) => !o && setInstallTarget(null)}>
+      <Dialog open={Boolean(installTarget)} maxWidth="s" onOpenChange={(o) => !o && setInstallTarget(null)}>
         <Dialog.Header caption={`Install Plugin — ${installTarget?.entry.name ?? ''}`} />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-2" style={{ minWidth: 360 }}>
+          <Flex direction="column" gap="spacing-2" className="cpa-dialog-body-stack">
             <Text variant="body-1">
               Source: <span className="cpa-mono">{installTarget?.entry.source}</span>
             </Text>

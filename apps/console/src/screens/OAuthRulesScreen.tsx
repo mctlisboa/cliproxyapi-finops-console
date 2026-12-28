@@ -348,10 +348,10 @@ export const OAuthExcludedModelsScreen: React.FC = () => {
         />
       </div>
 
-      <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+      <Dialog open={confirmOpen} maxWidth="s" onOpenChange={setConfirmOpen}>
         <Dialog.Header caption="Confirm OAuth Excluded Models Save" />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-2" style={{ minWidth: 420 }}>
+          <Flex direction="column" gap="spacing-2" className="cpa-dialog-body-stack">
             <Text variant="body-1">
               Review the exact OAuth exclusion map to write to CLIProxyAPI (unrelated providers preserved):
             </Text>
@@ -634,10 +634,10 @@ export const OAuthModelAliasScreen: React.FC = () => {
         />
       </div>
 
-      <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+      <Dialog open={confirmOpen} maxWidth="s" onOpenChange={setConfirmOpen}>
         <Dialog.Header caption="Confirm OAuth Model Aliases Save" />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-2" style={{ minWidth: 420 }}>
+          <Flex direction="column" gap="spacing-2" className="cpa-dialog-body-stack">
             <Text variant="body-1">
               Review the channel alias map before saving (unrelated channels are preserved):
             </Text>

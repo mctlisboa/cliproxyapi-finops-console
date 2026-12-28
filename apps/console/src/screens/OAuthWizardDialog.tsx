@@ -530,16 +530,31 @@ export const OAuthWizardBody: React.FC<OAuthWizardBodyProps> = ({
   const activeLaunchUrl = attempt.authUrl || attempt.verificationUri;
 
   return (
-    <Flex direction="column" gap="spacing-3">
-      <SegmentedRadioGroup
-        size="m"
-        value={method}
-        onUpdate={(v) => setMethod(v as OnboardingMethod)}
-      >
-        <SegmentedRadioGroup.Option value="oauth">Browser / Device OAuth</SegmentedRadioGroup.Option>
-        <SegmentedRadioGroup.Option value="vertex_import">Vertex JSON Import</SegmentedRadioGroup.Option>
-        <SegmentedRadioGroup.Option value="siwc">SIWC Bind</SegmentedRadioGroup.Option>
-      </SegmentedRadioGroup>
+    <Flex direction="column" gap="spacing-3" style={{ minWidth: 0 }}>
+      <div className="cpa-seg-desktop">
+        <SegmentedRadioGroup
+          size="m"
+          value={method}
+          onUpdate={(v) => setMethod(v as OnboardingMethod)}
+        >
+          <SegmentedRadioGroup.Option value="oauth">Browser / Device OAuth</SegmentedRadioGroup.Option>
+          <SegmentedRadioGroup.Option value="vertex_import">Vertex JSON Import</SegmentedRadioGroup.Option>
+          <SegmentedRadioGroup.Option value="siwc">SIWC Bind</SegmentedRadioGroup.Option>
+        </SegmentedRadioGroup>
+      </div>
+      <div className="cpa-seg-mobile">
+        <Select
+          size="m"
+          width="max"
+          value={[method]}
+          onUpdate={(v) => setMethod((v[0] ?? 'oauth') as OnboardingMethod)}
+          options={[
+            { value: 'oauth', content: 'Browser / Device OAuth' },
+            { value: 'vertex_import', content: 'Vertex JSON Import' },
+            { value: 'siwc', content: 'SIWC Bind' },
+          ]}
+        />
+      </div>
 
       {method === 'oauth' && (
         <Flex direction="column" gap="spacing-3">
@@ -827,10 +842,10 @@ export const OAuthWizardDialog: React.FC<OAuthWizardDialogProps> = ({
   onOpenChange,
   ...bodyProps
 }) => (
-  <Dialog open={open} onOpenChange={onOpenChange}>
+  <Dialog open={open} maxWidth="m" onOpenChange={onOpenChange}>
     <Dialog.Header caption="Add Upstream Provider Credential (OAuth / Import / SIWC)" />
     <Dialog.Body>
-      <div style={{ minWidth: 340, maxWidth: 620 }}>
+      <div className="cpa-dialog-body-stack">
         {open && <OAuthWizardBody {...bodyProps} onClose={() => onOpenChange(false)} />}
       </div>
     </Dialog.Body>

@@ -286,3 +286,66 @@ test('09.3 & 09.4: Antigravity refresh never implicitly downloads raw credential
   assert.equal(res[0].outcome, 'missing_project_id');
   assert.equal(res[0].status, 'error');
 });
+
+test('plugin routes: listPluginsNormalized extracts runtime_generation and getPluginRoute sends X-CPA-Plugin-Generation', async () => {
+  let capturedGeneration: string | null = null;
+  let capturedPath = '';
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    if (url.endsWith('/v8/management/config')) {
+      return new Response(JSON.stringify({ port: 8317 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'X-CPA-VERSION': '8.1.38', 'X-CPA-SUPPORT-PLUGIN': '1' },
+      });
+    }
+    if (url.endsWith('/v8/management/plugins')) {
+      return new Response(
+        JSON.stringify({
+          plugins_enabled: true,
+          plugins_dir: 'plugins',
+          plugins: [
+            {
+              id: 'quota-aware',
+              registered: true,
+              enabled: true,
+              effective_enabled: true,
+              runtime_generation: 77,
+              runtime_priority: 5,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/v8/management/plugin-routes/quota-aware/subscription-routing')) {
+      capturedPath = url;
+      capturedGeneration = headers.get('x-cpa-plugin-generation');
+      return new Response(JSON.stringify({ accounts: [{ account: 'c1', weight: 4.73 }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const adapter = new ManagementApiAdapter({
+    baseUrl: 'https://proxy.example',
+    managementKey: 'secret-key',
+    fetchImpl: fakeFetch,
+  });
+
+  const list = await adapter.listPluginsNormalized();
+  assert.equal(list.plugins[0].runtimeGeneration, '77');
+  assert.equal(list.plugins[0].runtimePriority, 5);
+
+  const routing = await adapter.getPluginRoute<{ accounts: Array<{ account: string; weight: number }> }>(
+    'quota-aware',
+    'subscription-routing',
+    { generation: list.plugins[0].runtimeGeneration }
+  );
+  assert.equal(capturedGeneration, '77');
+  assert.ok(capturedPath.endsWith('/v8/management/plugin-routes/quota-aware/subscription-routing'));
+  assert.equal(routing.accounts[0].weight, 4.73);
+});

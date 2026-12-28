@@ -30,6 +30,7 @@ import {
 } from '@gravity-ui/icons';
 import type { AccountLinkPreviewResponse, ClientIdentityDTO } from '@cliproxy-finops/analytics-contracts';
 import { ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
+import { ProviderLogo } from '../components/ProviderLogo';
 import { formatCompactNumber, formatMicrosUsd } from '@cliproxy-finops/pricing';
 import { useConsole } from '../state/consoleStore';
 import { extractCooldowns, maskSecretKey } from '../utils/routingBoard';
@@ -901,16 +902,19 @@ export const CredentialsWorkbenchScreen: React.FC = () => {
                   id: 'label',
                   name: 'Credential',
                   cell: (r) => (
-                    <Flex direction="column">
-                      <Flex alignItems="center" gap="spacing-1" wrap="wrap">
-                        <Text variant="body-1">{r.label}</Text>
-                        <Label size="xs" theme="info">{r.providerId}</Label>
-                        {r.runtimeOnly && <Label size="xs" theme="normal">Runtime-only</Label>}
+                    <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+                      <ProviderLogo provider={r.providerId} size={20} />
+                      <Flex direction="column" style={{ minWidth: 0 }}>
+                        <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+                          <Text variant="body-1">{r.label}</Text>
+                          <Label size="xs" theme="info">{r.providerId}</Label>
+                          {r.runtimeOnly && <Label size="xs" theme="normal">Runtime-only</Label>}
+                        </Flex>
+                        <Text variant="caption-2" color="secondary" className="cpa-mono" ellipsis>
+                          {r.name}
+                          {r.authIndex ? ` · idx:${r.authIndex}` : ''}
+                        </Text>
                       </Flex>
-                      <Text variant="caption-2" color="secondary" className="cpa-mono">
-                        {r.name}
-                        {r.authIndex ? ` · idx:${r.authIndex}` : ''}
-                      </Text>
                     </Flex>
                   ),
                 },
@@ -1016,7 +1020,16 @@ export const CredentialsWorkbenchScreen: React.FC = () => {
             data={liveUpstreamAccounts}
             emptyMessage="No upstream accounts observed yet. Ingest telemetry events with AuthID/AuthIndex to register accounts automatically."
             columns={[
-              { id: 'label', name: 'Account Label', accessorKey: 'account_label' },
+              {
+                id: 'label',
+                name: 'Account Label',
+                cell: (r) => (
+                  <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+                    <ProviderLogo provider={r.provider_id} size={18} />
+                    <Text variant="body-1" ellipsis>{r.account_label}</Text>
+                  </Flex>
+                ),
+              },
               { id: 'prov', name: 'Provider', accessorKey: 'provider_id' },
               { id: 'auth', name: 'Auth ID', cell: (r) => <span className="cpa-mono">{r.auth_id || r.auth_index || r.id}</span> },
               {
@@ -1304,10 +1317,10 @@ export const CredentialsWorkbenchScreen: React.FC = () => {
       )}
 
       {/* Account-to-Subscription Link Dialog */}
-      <Dialog open={Boolean(linkModalAcct)} onOpenChange={(open) => !open && setLinkModalAcct(null)}>
+      <Dialog open={Boolean(linkModalAcct)} maxWidth="s" onOpenChange={(open) => !open && setLinkModalAcct(null)}>
         <Dialog.Header caption={`Assign Account to Subscription — ${linkModalAcct?.label ?? ''}`} />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-3" style={{ minWidth: 400 }}>
+          <Flex direction="column" gap="spacing-3" className="cpa-dialog-body-stack">
             {linkError && <Alert theme="danger" title={linkError} />}
             {linkPreview?.overlap_conflict && (
               <Alert theme="danger" title="Historical Assignment Overlap" message={linkPreview.overlap_conflict} />
@@ -1360,10 +1373,10 @@ export const CredentialsWorkbenchScreen: React.FC = () => {
       </Dialog>
 
       {/* Bind / Edit Client Key HMAC Attribution Dialog (11.2 + 11.3: NO fabricated defaults!) */}
-      <Dialog open={bindDialogOpen} onOpenChange={(open) => !open && setBindDialogOpen(false)}>
+      <Dialog open={bindDialogOpen} maxWidth="s" onOpenChange={(open) => !open && setBindDialogOpen(false)}>
         <Dialog.Header caption={editingIdentity ? `Edit Attribution — ${editingIdentity.key_label}` : 'Bind Client API Key Attribution (HMAC)'} />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-2" style={{ minWidth: 380 }}>
+          <Flex direction="column" gap="spacing-2" className="cpa-dialog-body-stack">
             {bindError && <Alert theme="danger" title={bindError} />}
             <Alert
               theme="info"

@@ -41,10 +41,10 @@ const WindowMeterRow: React.FC<{ w: NormalizedQuotaWindow; nowMs: number; compac
   const countdown = formatCountdown(q.resets_at_ms, nowMs);
 
   return (
-    <Flex direction="column" gap="spacing-1" data-testid={`quota-window-${q.window_kind}-${q.model_scope}`}>
-      <Flex justifyContent="space-between" alignItems="center" wrap="wrap" gap="spacing-1">
-        <Flex alignItems="center" gap="spacing-1" wrap="wrap">
-          <Text variant={compact ? 'body-1' : 'subheader-1'}>{w.windowLabel}</Text>
+    <Flex direction="column" gap="spacing-1" style={{ minWidth: 0, width: '100%' }} data-testid={`quota-window-${q.window_kind}-${q.model_scope}`}>
+      <Flex justifyContent="space-between" alignItems="center" wrap="wrap" gap="spacing-1" style={{ minWidth: 0 }}>
+        <Flex alignItems="center" gap="spacing-1" wrap="wrap" style={{ minWidth: 0 }}>
+          <Text variant={compact ? 'body-1' : 'subheader-1'} className="cpa-wrap-anywhere">{w.windowLabel}</Text>
           {w.modelScopeLabel && (
             <Label size="xs" theme="info">
               {w.modelScopeLabel}
@@ -56,7 +56,7 @@ const WindowMeterRow: React.FC<{ w: NormalizedQuotaWindow; nowMs: number; compac
             </Label>
           )}
         </Flex>
-        <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+        <Flex alignItems="center" gap="spacing-1" wrap="wrap" style={{ minWidth: 0 }}>
           {w.isExpired ? (
             <Label size="xs" theme="normal">
               Expired
@@ -95,7 +95,7 @@ const WindowMeterRow: React.FC<{ w: NormalizedQuotaWindow; nowMs: number; compac
         </div>
       )}
 
-      <Text variant="caption-2" color="secondary">
+      <Text variant="caption-2" color="secondary" className="cpa-wrap-anywhere">
         {q.remaining_units != null && q.limit_units != null
           ? `${formatCompactNumber(q.remaining_units)} / ${formatCompactNumber(q.limit_units)} ${q.unit_label || 'units'} left · `
           : ''}

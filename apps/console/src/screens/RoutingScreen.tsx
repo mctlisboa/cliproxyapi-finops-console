@@ -35,7 +35,20 @@ import {
   type RoutingSettings,
   type RoutingStrategy,
 } from '../utils/routingBoard';
+import {
+  formatSchedulerWeight,
+  parseSubscriptionRoutingSnapshot,
+  type AutoRoutingAccountRow,
+  type AutoRoutingQuotaCell,
+  type AutoRoutingSnapshot,
+} from '../utils/autoRouting';
+import { formatCountdown, formatObservationAge } from '../utils/quotaDisplay';
+import { ProviderLogo } from '../components/ProviderLogo';
+import { ManagementApiError } from '@cliproxy-finops/api-client';
 import { extractConfiguredProviderGroups, serializeProviderGroupsForWire, type ProviderFamilyId } from '../utils/providerConfig';
+
+const QUOTA_AWARE_PLUGIN_ID = 'quota-aware';
+const AUTO_ROUTING_REFRESH_MS = 30_000;
 
 function formatCooldownRemaining(ms: number): string {
   const sec = Math.ceil(ms / 1000);
@@ -43,6 +56,59 @@ function formatCooldownRemaining(ms: number): string {
   const min = Math.ceil(sec / 60);
   if (min < 60) return `${min}m`;
   return `${Math.floor(min / 60)}h ${min % 60}m`;
+}
+
+function autoScoreTheme(
+  kind: AutoRoutingAccountRow['scoreKind']
+): 'success' | 'info' | 'warning' | 'danger' | 'normal' {
+  switch (kind) {
+    case 'computed':
+      return 'success';
+    case 'neutral_fallback':
+      return 'normal';
+    case 'custom_priority':
+      return 'info';
+    case 'cooldown':
+      return 'warning';
+    case 'unavailable':
+      return 'danger';
+  }
+}
+
+function renderAutoQuotaCell(cell: AutoRoutingQuotaCell | null, nowMs: number): React.ReactNode {
+  if (!cell) {
+    return <Text variant="caption-2" color="secondary">—</Text>;
+  }
+  const pct = cell.remainingPct != null ? Math.round(cell.remainingPct) : null;
+  const theme = cell.expired
+    ? 'normal'
+    : cell.stale
+    ? 'warning'
+    : pct !== null && pct <= 15
+    ? 'danger'
+    : pct !== null && pct <= 35
+    ? 'warning'
+    : 'success';
+  return (
+    <Flex direction="column" gap="spacing-half">
+      <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+        {pct !== null ? (
+          <Label size="xs" theme={theme} className="cpa-mono">
+            {pct}%{cell.expired ? ' (exp)' : cell.stale ? ' (stale)' : ''}
+          </Label>
+        ) : (
+          <Text variant="caption-2" color="secondary">
+            {cell.expired ? 'Expired' : '—'}
+          </Text>
+        )}
+      </Flex>
+      {cell.resetsAtMs != null && (
+        <Text variant="caption-2" color="secondary" className="cpa-mono">
+          {cell.expired ? 'Reset' : `↺ ${formatCountdown(cell.resetsAtMs, nowMs)}`}
+        </Text>
+      )}
+    </Flex>
+  );
 }
 
 async function runBounded<T, R>(
@@ -85,6 +151,10 @@ export const RoutingScreen: React.FC = () => {
   const [draftWeights, setDraftWeights] = useState<Record<string, number | null>>({});
   const [plugins, setPlugins] = useState<PluginListEntry[]>([]);
   const [pluginConfigs, setPluginConfigs] = useState<Record<string, Record<string, unknown>>>({});
+  const [autoRouting, setAutoRouting] = useState<AutoRoutingSnapshot | null>(null);
+  const [autoRoutingLoading, setAutoRoutingLoading] = useState(false);
+  const [autoRoutingError, setAutoRoutingError] = useState<string | null>(null);
+  const [autoRoutingLastFetchedMs, setAutoRoutingLastFetchedMs] = useState<number | null>(null);
   const [modelPreviewQuery, setModelPreviewQuery] = useState('');
   const [reviewOpen, setReviewOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -96,11 +166,124 @@ export const RoutingScreen: React.FC = () => {
   const [confirmResetCooldownOpen, setConfirmResetCooldownOpen] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
 
-  // Tick every 5s so expired cooldowns release automatically without reload (10.1)
+  // Tick every 5s so expired cooldowns and countdowns update smoothly (10.1)
   useEffect(() => {
     const t = setInterval(() => setNowMs(Date.now()), 5_000);
     return () => clearInterval(t);
   }, []);
+
+  const quotaAwarePlugin = useMemo(
+    () => plugins.find((p) => p.id === QUOTA_AWARE_PLUGIN_ID) ?? null,
+    [plugins]
+  );
+
+  const loadAutoRouting = useCallback(
+    async (explicitPlugin?: PluginListEntry | null) => {
+      if (dataMode !== 'live') {
+        const now = Date.now();
+        setAutoRouting(
+          parseSubscriptionRoutingSnapshot(
+            {
+              generated_at_ms: now,
+              stale_after_minutes: 30,
+              accounts: [
+                {
+                  account: 'claude-max-01.json',
+                  provider: 'claude',
+                  status: 'computed',
+                  is_computed: true,
+                  weight: 4.73,
+                  priority: 0,
+                  short_window: { remaining_pct: 90, resets_at_ms: now + 20 * 60_000 },
+                  weekly_window: { remaining_pct: 68, resets_at_ms: now + 3 * 86400_000 },
+                  last_observed_at_ms: now - 45_000,
+                },
+                {
+                  account: 'claude-max-02.json',
+                  provider: 'claude',
+                  status: 'computed',
+                  is_computed: true,
+                  weight: 0.7,
+                  priority: 0,
+                  short_window: { remaining_pct: 35, resets_at_ms: now + 267 * 60_000 },
+                  weekly_window: { remaining_pct: 42, resets_at_ms: now + 4 * 86400_000 },
+                  last_observed_at_ms: now - 60_000,
+                },
+                {
+                  account: 'codex-team-01.json',
+                  provider: 'codex',
+                  status: 'neutral_fallback',
+                  is_fallback: true,
+                  weight: 1.0,
+                  priority: 0,
+                  last_observed_at_ms: now - 40 * 60_000,
+                  reason: 'Observation older than 30m — neutral fallback weight 1.00',
+                },
+              ],
+            },
+            now
+          )
+        );
+        setAutoRoutingLastFetchedMs(now);
+        setAutoRoutingError(null);
+        setAutoRoutingLoading(false);
+        return;
+      }
+
+      if (!mgmtCaps) {
+        setAutoRouting(null);
+        setAutoRoutingError(null);
+        return;
+      }
+
+      const targetPlugin = explicitPlugin !== undefined ? explicitPlugin : quotaAwarePlugin;
+      if (!targetPlugin || !targetPlugin.registered || !targetPlugin.effectiveEnabled) {
+        setAutoRouting(null);
+        setAutoRoutingError(null);
+        return;
+      }
+
+      setAutoRoutingLoading(true);
+      try {
+        const fetchWithGen = async (gen?: string) => {
+          const raw = await mgmtAdapter.getPluginRoute<unknown>(
+            QUOTA_AWARE_PLUGIN_ID,
+            'subscription-routing',
+            { generation: gen }
+          );
+          const ts = Date.now();
+          setAutoRouting(parseSubscriptionRoutingSnapshot(raw, ts));
+          setAutoRoutingLastFetchedMs(ts);
+          setAutoRoutingError(null);
+        };
+
+        try {
+          await fetchWithGen(targetPlugin.runtimeGeneration);
+        } catch (err) {
+          // If plugin generation rotated after reload (409/412), re-read /plugins once and retry
+          if (err instanceof ManagementApiError && (err.status === 409 || err.status === 412)) {
+            const refreshed = await mgmtAdapter.listPluginsNormalized();
+            setPlugins(refreshed.plugins);
+            const nextPlugin = refreshed.plugins.find((p) => p.id === QUOTA_AWARE_PLUGIN_ID);
+            if (nextPlugin?.registered && nextPlugin.effectiveEnabled) {
+              await fetchWithGen(nextPlugin.runtimeGeneration);
+              return;
+            }
+          }
+          throw err;
+        }
+      } catch (err) {
+        setAutoRoutingError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to fetch automatic subscription routing snapshot from quota-aware plugin'
+        );
+      } finally {
+        setAutoRoutingLoading(false);
+      }
+    },
+    [dataMode, mgmtCaps, mgmtAdapter, quotaAwarePlugin]
+  );
 
   const loadBoard = useCallback(async () => {
     if (dataMode !== 'live') {
@@ -190,9 +373,13 @@ export const RoutingScreen: React.FC = () => {
       if (pluginsOutcome.ok) {
         setPlugins(pluginsOutcome.res.plugins);
         setPluginLoadError(null);
+        const qa = pluginsOutcome.res.plugins.find((p) => p.id === QUOTA_AWARE_PLUGIN_ID) ?? null;
+        void loadAutoRouting(qa);
       } else {
         setPlugins([]);
         setPluginLoadError(pluginsOutcome.error);
+        setAutoRouting(null);
+        setAutoRoutingError(null);
       }
 
       // Build immediately so board renders fast, then enrich with bounded-concurrency catalogs (10.2)
@@ -260,9 +447,42 @@ export const RoutingScreen: React.FC = () => {
     setDraftSettings(null);
     setDraftPriorities({});
     setDraftWeights({});
+    setAutoRouting(null);
+    setAutoRoutingError(null);
+    setAutoRoutingLastFetchedMs(null);
     setNotice(null);
     void loadBoard();
   }, [loadBoard, connectionVersion]);
+
+  // Load demo auto-routing snapshot in synthetic mode
+  useEffect(() => {
+    if (dataMode !== 'live') {
+      void loadAutoRouting(null);
+    }
+  }, [dataMode, loadAutoRouting]);
+
+  // Refresh automatic subscription routing every 30s strictly while tab is visible
+  useEffect(() => {
+    if (dataMode !== 'live') return;
+    if (!quotaAwarePlugin?.registered || !quotaAwarePlugin.effectiveEnabled) return;
+
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      void loadAutoRouting(quotaAwarePlugin);
+    };
+
+    const intervalId = window.setInterval(tick, AUTO_ROUTING_REFRESH_MS);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void loadAutoRouting(quotaAwarePlugin);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [dataMode, quotaAwarePlugin, loadAutoRouting]);
 
   const effectiveMembers: RoutingMember[] = useMemo(() => {
     if (!board) return [];
@@ -682,6 +902,177 @@ export const RoutingScreen: React.FC = () => {
         <StateNotice kind="loading" title="Loading routing configuration..." description="Fetching /config, /credentials, and /plugins without modifying proxy state." />
       ) : board && draftSettings ? (
         <>
+          {/* Read-only Automatic Subscription Routing (quota-aware plugin snapshot) ABOVE core editor */}
+          <div className="cpa-panel" data-testid="automatic-subscription-routing-panel">
+            <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+              <Flex direction="column" gap="spacing-half" style={{ minWidth: 0 }}>
+                <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+                  <Icon data={Puzzle} size={16} />
+                  <Text variant="subheader-2">Automatic Subscription Routing</Text>
+                  <Label size="xs" theme="info">Read-only · Live Scheduler</Label>
+                  {dataMode === 'live' && quotaAwarePlugin?.effectiveEnabled && (
+                    <Label size="xs" theme="success">
+                      {quotaAwarePlugin.metadata?.name || 'quota-aware'}
+                      {quotaAwarePlugin.metadata?.version ? ` v${quotaAwarePlugin.metadata.version}` : ''}
+                    </Label>
+                  )}
+                  {dataMode !== 'live' && (
+                    <Label size="xs" theme="warning">Demo Preview</Label>
+                  )}
+                </Flex>
+                <Text variant="caption-2" color="secondary">
+                  Live per-account weights computed by the quota-aware scheduler from recent quota windows (&le;30m). Refreshes every 30s while visible. Leave core routing weights below blank — live scores are never copied into saved settings.
+                </Text>
+              </Flex>
+              <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+                {autoRoutingLastFetchedMs && (
+                  <Text variant="caption-2" color="secondary" className="cpa-mono">
+                    Updated {formatObservationAge(Math.max(0, nowMs - autoRoutingLastFetchedMs))}
+                  </Text>
+                )}
+                {(dataMode !== 'live' || (quotaAwarePlugin?.registered && quotaAwarePlugin.effectiveEnabled)) && (
+                  <Button
+                    view="outlined"
+                    size="xs"
+                    loading={autoRoutingLoading}
+                    onClick={() => void loadAutoRouting(quotaAwarePlugin)}
+                    data-testid="refresh-auto-routing-btn"
+                  >
+                    <Icon data={ArrowsRotateLeft} size={12} />
+                    Refresh Scores
+                  </Button>
+                )}
+              </Flex>
+            </Flex>
+
+            {autoRoutingError && (
+              <Alert
+                theme="warning"
+                title="Automatic subscription routing snapshot unavailable"
+                message={autoRoutingError}
+              />
+            )}
+
+            {dataMode === 'live' && (!quotaAwarePlugin || !quotaAwarePlugin.registered || !quotaAwarePlugin.effectiveEnabled) ? (
+              <Alert
+                theme="info"
+                title="Quota-aware automatic scheduler is not active"
+                message={
+                  quotaAwarePlugin
+                    ? `Plugin "${quotaAwarePlugin.id}" is installed but currently disabled or unregistered. Enable it in Plugins & Store to activate dynamic quota-weighted routing.`
+                    : 'No active quota-aware plugin detected in GET /v8/management/plugins. Core routing settings below control account selection.'
+                }
+              />
+            ) : (
+              <ConsoleTable
+                data={autoRouting?.rows ?? []}
+                loading={autoRoutingLoading && !autoRouting}
+                minWidth={780}
+                emptyMessage="No accounts reported yet by the quota-aware subscription routing snapshot."
+                columns={[
+                  {
+                    id: 'account',
+                    name: 'Account',
+                    cell: (r) => (
+                      <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+                        <ProviderLogo provider={r.provider} size={20} />
+                        <Flex direction="column" style={{ minWidth: 0 }}>
+                          <Text variant="body-1" ellipsis>{r.account}</Text>
+                          <Text variant="caption-2" color="secondary" className="cpa-mono" ellipsis>
+                            {r.provider}
+                            {r.accountDetail ? ` · ${r.accountDetail}` : ''}
+                          </Text>
+                        </Flex>
+                      </Flex>
+                    ),
+                  },
+                  {
+                    id: 'status',
+                    name: 'Scheduler Status',
+                    cell: (r) => (
+                      <Flex direction="column" gap="spacing-half">
+                        <Label size="xs" theme={autoScoreTheme(r.scoreKind)}>
+                          {r.statusLabel}
+                        </Label>
+                        {r.reason && (
+                          <Text variant="caption-2" color="secondary">{r.reason}</Text>
+                        )}
+                      </Flex>
+                    ),
+                  },
+                  {
+                    id: 'short',
+                    name: 'Short Quota',
+                    cell: (r) => renderAutoQuotaCell(r.shortQuota, nowMs),
+                  },
+                  {
+                    id: 'weekly',
+                    name: 'Weekly Quota',
+                    cell: (r) => renderAutoQuotaCell(r.weeklyQuota, nowMs),
+                  },
+                  {
+                    id: 'observed',
+                    name: 'Last Observation',
+                    cell: (r) =>
+                      r.lastObservedAtMs != null ? (
+                        <Flex direction="column" gap="spacing-half">
+                          <Text
+                            variant="caption-2"
+                            color={r.observationStale ? 'warning' : 'secondary'}
+                            className="cpa-mono"
+                            title={new Date(r.lastObservedAtMs).toLocaleString()}
+                          >
+                            {formatObservationAge(Math.max(0, nowMs - r.lastObservedAtMs))}
+                          </Text>
+                          {r.observationStale && (
+                            <Label size="xs" theme="warning">Stale (&gt;30m)</Label>
+                          )}
+                        </Flex>
+                      ) : (
+                        <Text variant="caption-2" color="secondary">None</Text>
+                      ),
+                  },
+                  {
+                    id: 'weight',
+                    name: 'Live Weight',
+                    cell: (r) => (
+                      <Flex direction="column" gap="spacing-half">
+                        <Text variant="body-2" className="cpa-mono">
+                          {r.scoreKind === 'custom_priority' || r.scoreKind === 'unavailable'
+                            ? '—'
+                            : formatSchedulerWeight(r.weight)}
+                        </Text>
+                        <Text variant="caption-2" color="secondary">
+                          {r.scoreKind === 'computed'
+                            ? 'Computed'
+                            : r.scoreKind === 'neutral_fallback'
+                            ? 'Neutral fallback'
+                            : r.scoreKind === 'custom_priority'
+                            ? 'Core priority'
+                            : r.scoreKind === 'cooldown'
+                            ? 'Cooling down'
+                            : 'Unavailable'}
+                        </Text>
+                      </Flex>
+                    ),
+                  },
+                  {
+                    id: 'cooldown',
+                    name: 'Cooldown',
+                    cell: (r) =>
+                      r.cooldownRemainingMs != null && r.cooldownRemainingMs > 0 ? (
+                        <Label size="xs" theme="warning" className="cpa-mono">
+                          {formatCooldownRemaining(r.cooldownRemainingMs)}
+                        </Label>
+                      ) : (
+                        <Text variant="caption-2" color="secondary">—</Text>
+                      ),
+                  },
+                ]}
+              />
+            )}
+          </div>
+
           <div className="cpa-grid-even">
             <div className="cpa-panel" data-testid="core-routing-policy-panel">
               <Flex alignItems="center" justifyContent="space-between" gap="spacing-2">
@@ -778,15 +1169,16 @@ export const RoutingScreen: React.FC = () => {
               )}
               <ConsoleTable
                 data={pluginPriorityRows}
+                minWidth={320}
                 emptyMessage="No native plugins configured on this CLIProxyAPI instance."
                 columns={[
                   {
                     id: 'plugin',
                     name: 'Plugin',
                     cell: (r) => (
-                      <Flex direction="column">
-                        <Text variant="body-1">{r.name}</Text>
-                        <Text variant="caption-2" color="secondary" className="cpa-mono">
+                      <Flex direction="column" style={{ minWidth: 0 }}>
+                        <Text variant="body-1" ellipsis>{r.name}</Text>
+                        <Text variant="caption-2" color="secondary" className="cpa-mono" ellipsis>
                           {r.id} · v{r.version}
                         </Text>
                       </Flex>
@@ -794,22 +1186,22 @@ export const RoutingScreen: React.FC = () => {
                   },
                   {
                     id: 'prio',
-                    name: 'Config Priority',
+                    name: 'Priority',
                     cell: (r) => (
-                      <Label size="xs" theme={r.configuredPriority != null ? 'info' : 'normal'}>
+                      <Label size="xs" theme={r.configuredPriority != null ? 'info' : 'normal'} className="cpa-mono">
                         {r.configuredPriority != null ? `Priority ${r.configuredPriority}` : 'Default'}
                       </Label>
                     ),
                   },
                   {
                     id: 'state',
-                    name: 'Effective State',
+                    name: 'State',
                     cell: (r) => (
                       <Label
                         size="xs"
                         theme={r.effectiveEnabled ? 'success' : r.registered ? 'warning' : 'normal'}
                       >
-                        {r.effectiveEnabled ? 'Active' : r.registered ? 'Disabled' : 'Configured only'}
+                        {r.effectiveEnabled ? 'Active' : r.registered ? 'Disabled' : 'Config only'}
                       </Label>
                     ),
                   },
@@ -821,13 +1213,13 @@ export const RoutingScreen: React.FC = () => {
           <div className="cpa-panel">
             <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
               <Flex direction="column" gap="spacing-half">
-                <Text variant="subheader-2">Priority Tiers, Weights &amp; Core Route Preview</Text>
+                <Text variant="subheader-2">Optional Core Priority Tiers &amp; Saved Weights</Text>
                 <Text variant="caption-2" color="secondary">
-                  Higher priority numbers serve first (Serving tier vs Standby tier).{' '}
+                  Higher priority numbers serve first (Serving tier vs Standby tier). Leave weights blank when automatic quota routing is active.{' '}
                   {catalogLoading ? 'Loading credential & channel model catalogs…' : 'Enter a model ID to verify eligibility, prefixes, zero-weight exclusion, and active cooldowns.'}
                 </Text>
               </Flex>
-              <div style={{ minWidth: 260 }}>
+              <div style={{ minWidth: 220, flex: '1 1 240px', maxWidth: 340 }}>
                 <TextInput
                   size="s"
                   placeholder="Preview route for model (e.g. claude-sonnet-4-6)…"
@@ -882,12 +1274,15 @@ export const RoutingScreen: React.FC = () => {
                   id: 'member',
                   name: 'Member',
                   cell: (r) => (
-                    <Flex direction="column">
-                      <Text variant="body-1">{r.member.name}</Text>
-                      <Text variant="caption-2" color="secondary" className="cpa-mono">
-                        {r.member.family} · {r.member.kind}
-                        {r.member.detail ? ` · ${r.member.detail}` : ''}
-                      </Text>
+                    <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+                      <ProviderLogo provider={r.member.family} size={18} />
+                      <Flex direction="column" style={{ minWidth: 0 }}>
+                        <Text variant="body-1" ellipsis>{r.member.name}</Text>
+                        <Text variant="caption-2" color="secondary" className="cpa-mono" ellipsis>
+                          {r.member.family} · {r.member.kind}
+                          {r.member.detail ? ` · ${r.member.detail}` : ''}
+                        </Text>
+                      </Flex>
                     </Flex>
                   ),
                 },
@@ -958,7 +1353,7 @@ export const RoutingScreen: React.FC = () => {
           <Dialog open={reviewOpen} onOpenChange={setReviewOpen}>
             <Dialog.Header caption="Confirm Routing Changes" />
             <Dialog.Body>
-              <Flex direction="column" gap="spacing-2" style={{ minWidth: 360 }}>
+              <Flex direction="column" gap="spacing-2" className="cpa-dialog-body-stack">
                 <Text variant="body-1">
                   The following changes will be applied to CLIProxyAPI and verified on reload:
                 </Text>

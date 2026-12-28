@@ -524,6 +524,11 @@ export interface PluginListEntry {
   registered: boolean;
   enabled: boolean;
   effectiveEnabled: boolean;
+  runtimeGeneration?: string;
+  artifactSha256?: string;
+  runtimePriority?: number;
+  fused?: boolean;
+  managementRoutes?: string[];
   supportsOAuth: boolean;
   oauthProvider?: string;
   oauthProviders?: string[];
