@@ -4,6 +4,7 @@ import type {
   PluginConfigField,
   PluginListEntry,
   PluginListResponse,
+  PluginManagementRoute,
   PluginMenu,
   PluginMetadata,
   PluginOAuthProviderEntry,
@@ -255,6 +256,29 @@ function normalizePluginMenus(value: unknown): PluginMenu[] {
   return out;
 }
 
+function normalizePluginManagementRoutes(value: unknown): PluginManagementRoute[] {
+  if (!Array.isArray(value)) return [];
+  const out: PluginManagementRoute[] = [];
+  for (const item of value) {
+    if (isRecord(item)) {
+      const path = asStr(item.path).trim();
+      if (!path) continue;
+      const method = (asStr(item.method).trim() || 'GET').toUpperCase();
+      out.push({ method, path });
+    } else if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split(/\s+/);
+      if (parts.length >= 2) {
+        out.push({ method: parts[0].toUpperCase(), path: parts.slice(1).join(' ') });
+      } else {
+        out.push({ method: 'GET', path: trimmed });
+      }
+    }
+  }
+  return out;
+}
+
 function normalizePluginMetadata(value: unknown): PluginMetadata | null {
   if (!isRecord(value)) return null;
   const name = asStr(value.name).trim();
@@ -307,6 +331,20 @@ export function normalizePluginListResponse(raw: unknown): PluginListResponse {
       }
     }
     const quotaProvider = asStr(item.quota_provider).trim().toLowerCase() || undefined;
+    const rawGen = item.runtime_generation ?? item.generation ?? source.runtime_generation ?? source.generation;
+    const runtimeGeneration =
+      typeof rawGen === 'number' && Number.isFinite(rawGen) && rawGen > 0
+        ? String(Math.trunc(rawGen))
+        : typeof rawGen === 'string' && rawGen.trim()
+        ? rawGen.trim()
+        : undefined;
+    const artifactSha256 = asStr(item.artifact_sha256).trim() || undefined;
+    const runtimePriority =
+      typeof item.runtime_priority === 'number' && Number.isFinite(item.runtime_priority)
+        ? item.runtime_priority
+        : undefined;
+    const fused = typeof item.fused === 'boolean' ? item.fused : undefined;
+    const managementRoutes = normalizePluginManagementRoutes(item.management_routes);
     plugins.push({
       id,
       path: asStr(item.path).trim(),
@@ -314,6 +352,11 @@ export function normalizePluginListResponse(raw: unknown): PluginListResponse {
       registered: item.registered === true,
       enabled: item.enabled !== false,
       effectiveEnabled: item.effective_enabled === true,
+      ...(runtimeGeneration ? { runtimeGeneration } : {}),
+      ...(artifactSha256 ? { artifactSha256 } : {}),
+      ...(runtimePriority !== undefined ? { runtimePriority } : {}),
+      ...(fused !== undefined ? { fused } : {}),
+      ...(managementRoutes && managementRoutes.length > 0 ? { managementRoutes } : {}),
       supportsOAuth: item.supports_oauth === true,
       ...(oauthProvider ? { oauthProvider } : {}),
       ...(oauthProviders.length > 0 ? { oauthProviders } : {}),
@@ -1382,6 +1425,39 @@ export class ManagementApiAdapter {
       throw new ManagementApiError(txt || `HTTP ${legacyRes.status}`, legacyRes.status, legacyPath);
     }
     return (await legacyRes.json()) as Record<string, unknown>;
+  }
+
+  public async getPluginRoute<T = Record<string, unknown>>(
+    pluginId: string,
+    subpath: string,
+    options?: { generation?: string; signal?: AbortSignal }
+  ): Promise<T> {
+    const ver = await this.ensureVersion();
+    const enc = encodeURIComponent(pluginId.trim());
+    const cleanSub = subpath.replace(/^\/+/, '');
+    const extraHeaders: Record<string, string> = {};
+    if (options?.generation?.trim()) {
+      extraHeaders['X-CPA-Plugin-Generation'] = options.generation.trim();
+    }
+
+    const path =
+      ver === 'v8'
+        ? `/v8/management/plugin-routes/${enc}/${cleanSub}`
+        : `/v0/management/${cleanSub}`;
+    const res = await this.rawRequest(
+      'GET',
+      path,
+      undefined,
+      'application/json',
+      options?.signal,
+      extraHeaders
+    );
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new ManagementApiError(txt || `HTTP ${res.status}`, res.status, path);
+    }
+    const text = await res.text();
+    return (text.trim() ? JSON.parse(text) : {}) as T;
   }
 
   // Observability & Logs

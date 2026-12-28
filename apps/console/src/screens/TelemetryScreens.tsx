@@ -29,6 +29,7 @@ import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPerce
 import { generateLiveTickEvent } from '@cliproxy-finops/synthetic-data';
 import { useConsole } from '../state/consoleStore';
 import { QuotaWindowsPanel } from '../components/QuotaWindowsPanel';
+import { ProviderLogo } from '../components/ProviderLogo';
 import { formatRemainingLabel, normalizeQuotaWindow, sortNormalizedWindows } from '../utils/quotaDisplay';
 
 export const LiveActivityScreen: React.FC = () => {
@@ -350,7 +351,7 @@ export const SubscriptionsScreen: React.FC = () => {
             Multiple seats per provider · Independent per-subscription cost allocation &amp; break-even tracking
           </Text>
         </Flex>
-        <Flex alignItems="center" gap="spacing-2">
+        <Flex alignItems="center" gap="spacing-2" wrap="wrap">
           <SegmentedRadioGroup
             size="m"
             value={viewMode}
@@ -378,9 +379,13 @@ export const SubscriptionsScreen: React.FC = () => {
         <div className="cpa-grid-3">
           {items.map((sub) => (
             <div key={sub.id} className="cpa-sub-card" onClick={() => openSubscription(sub.id)}>
-              <Flex justifyContent="space-between" alignItems="center" gap="spacing-1">
-                <Text variant="subheader-2" ellipsis>{sub.name}</Text>
+              <Flex justifyContent="space-between" alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+                <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0, flex: 1 }}>
+                  <ProviderLogo provider={sub.providerId} size={20} />
+                  <Text variant="subheader-2" ellipsis>{sub.name}</Text>
+                </Flex>
                 <Label
+                  className="cpa-no-shrink"
                   theme={
                     sub.currencyMismatch
                       ? 'normal'
@@ -401,7 +406,7 @@ export const SubscriptionsScreen: React.FC = () => {
                     : `${sub.breakEvenRatio.toFixed(2)}x ROI`}
                 </Label>
               </Flex>
-              <Text variant="caption-2" color="secondary">{sub.planName} · {sub.providerId}</Text>
+              <Text variant="caption-2" color="secondary" ellipsis>{sub.planName} · {sub.providerId}</Text>
               <div className="cpa-kv-grid">
                 <div className="cpa-kv-item">
                   <Text variant="caption-2" color="secondary">Actual</Text>
@@ -411,7 +416,7 @@ export const SubscriptionsScreen: React.FC = () => {
                   <Text variant="caption-2" color="secondary">API-Equiv</Text>
                   <Text variant="body-2" className="cpa-mono">{formatMicrosCurrency(sub.apiEquivMicros, sub.apiEquivCurrency === 'MIXED' ? 'USD' : sub.apiEquivCurrency)}</Text>
                 </div>
-                <div className="cpa-kv-item">
+                <div className="cpa-kv-item cpa-kv-item-full">
                   <Text variant="caption-2" color="secondary">Net Savings</Text>
                   {sub.currencyMismatch || sub.savingsMicros == null ? (
                     <Text variant="body-2" color="secondary">FX separated</Text>
@@ -421,31 +426,33 @@ export const SubscriptionsScreen: React.FC = () => {
                     </Text>
                   )}
                 </div>
-                <div className="cpa-kv-item">
+                <div className="cpa-kv-item cpa-kv-item-full">
                   <Text variant="caption-2" color="secondary">Remaining Quota</Text>
                   {sub.quotaWindows.length === 0 ? (
                     <Text variant="body-2" color="secondary">Unavailable</Text>
                   ) : (
-                    <Flex alignItems="center" gap="spacing-1" wrap="wrap">
-                      {sub.quotaWindows.slice(0, 3).map((w) => (
-                        <Label
-                          key={w.key}
-                          size="xs"
-                          theme={
-                            w.isExpired
-                              ? 'normal'
-                              : w.isStale
-                              ? 'warning'
-                              : w.isRejected || (w.remainingPct != null && w.remainingPct <= 15)
-                              ? 'danger'
-                              : 'success'
-                          }
-                        >
-                          {w.shortLabel}
-                          {w.modelScopeLabel ? `·${w.modelScopeLabel}` : ''}: {formatRemainingLabel(w)}
-                        </Label>
-                      ))}
-                    </Flex>
+                    <div className="cpa-quota-chip-list">
+                      {sub.quotaWindows.slice(0, 3).map((w) => {
+                        const chipTone = w.isExpired
+                          ? 'cpa-quota-chip-normal'
+                          : w.isStale
+                          ? 'cpa-quota-chip-warn'
+                          : w.isRejected || (w.remainingPct != null && w.remainingPct <= 15)
+                          ? 'cpa-quota-chip-danger'
+                          : 'cpa-quota-chip-ok';
+                        return (
+                          <span key={w.key} className={`cpa-quota-chip ${chipTone}`}>
+                            <span className="cpa-quota-chip-name">
+                              {w.shortLabel}
+                              {w.modelScopeLabel ? ` · ${w.modelScopeLabel}` : ''}
+                            </span>
+                            <span className="cpa-quota-chip-pct cpa-mono">
+                              {formatRemainingLabel(w)}
+                            </span>
+                          </span>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               </div>
@@ -459,7 +466,16 @@ export const SubscriptionsScreen: React.FC = () => {
             onRowClick={(r) => openSubscription(r.id)}
             emptyMessage="No subscriptions registered."
             columns={[
-              { id: 'name', name: 'Subscription', accessorKey: 'name' },
+              {
+                id: 'name',
+                name: 'Subscription',
+                cell: (r) => (
+                  <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+                    <ProviderLogo provider={r.providerId} size={18} />
+                    <Text variant="body-1" ellipsis>{r.name}</Text>
+                  </Flex>
+                ),
+              },
               { id: 'plan', name: 'Plan', accessorKey: 'planName' },
               { id: 'reqs', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
               { id: 'toks', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.totalTokens)}</span> },
@@ -496,10 +512,10 @@ export const SubscriptionsScreen: React.FC = () => {
         </div>
       )}
 
-      <Dialog open={dialogOpen} onOpenChange={(open) => !open && setDialogOpen(false)}>
+      <Dialog open={dialogOpen} maxWidth="s" onOpenChange={(open) => !open && setDialogOpen(false)}>
         <Dialog.Header caption="Register AI Subscription" />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-3" style={{ minWidth: 340 }}>
+          <Flex direction="column" gap="spacing-3" className="cpa-dialog-body-stack">
             {formError && <Alert theme="danger" title={formError} />}
             <TextInput label="Name" placeholder="e.g. Claude Max #3 — Platform" value={subName} onUpdate={setSubName} />
             <Select
@@ -732,12 +748,15 @@ export const SubscriptionDetailScreen: React.FC = () => {
       if (hiddenLiveSub) {
         return (
           <Flex direction="column" gap="spacing-3">
-            <Flex alignItems="center" gap="spacing-2">
+            <Flex alignItems="center" gap="spacing-2" wrap="wrap">
               <Button view="flat" size="m" onClick={() => setRoute('subscriptions')}>
                 <Icon data={ChevronLeft} size={16} />
                 Subscriptions
               </Button>
-              <Text variant="header-2">{hiddenLiveSub.name}</Text>
+              <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+                <ProviderLogo provider={hiddenLiveSub.provider_id} size={20} />
+                <Text variant="header-2" className="cpa-wrap-anywhere">{hiddenLiveSub.name}</Text>
+              </Flex>
               <Label theme="warning" size="s">Hidden by Filters</Label>
             </Flex>
             <StateNotice
@@ -772,19 +791,26 @@ export const SubscriptionDetailScreen: React.FC = () => {
     const liveQuotas = liveSub.quota_snapshots ?? [];
     return (
       <Flex direction="column" gap="spacing-3">
-        <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
-          <Flex alignItems="center" gap="spacing-2">
-            <Button view="flat" size="m" onClick={() => setRoute('subscriptions')}>
-              <Icon data={ChevronLeft} size={16} />
-              Subscriptions
-            </Button>
-            <Text variant="header-2">{liveSub.name}</Text>
-            <Label theme={liveSub.underutilized ? 'warning' : 'success'} size="s">{liveSub.plan_name}</Label>
-            <Label theme={liveSub.allocation_status === 'finalised' ? 'success' : 'info'} size="s">
-              {(liveSub.allocation_status ?? 'provisional').toUpperCase()}
-            </Label>
+        <Flex alignItems="flex-start" justifyContent="space-between" wrap="wrap" gap="spacing-2">
+          <Flex direction="column" gap="spacing-1" style={{ minWidth: 0, flex: '1 1 240px' }}>
+            <Flex alignItems="center" gap="spacing-2" wrap="wrap" style={{ minWidth: 0 }}>
+              <Button view="flat" size="s" onClick={() => setRoute('subscriptions')}>
+                <Icon data={ChevronLeft} size={16} />
+                Subscriptions
+              </Button>
+              <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+                <ProviderLogo provider={liveSub.provider_id} size={20} />
+                <Text variant="header-2" className="cpa-wrap-anywhere">{liveSub.name}</Text>
+              </Flex>
+            </Flex>
+            <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+              <Label theme={liveSub.underutilized ? 'warning' : 'success'} size="s">{liveSub.plan_name}</Label>
+              <Label theme={liveSub.allocation_status === 'finalised' ? 'success' : 'info'} size="s">
+                {(liveSub.allocation_status ?? 'provisional').toUpperCase()}
+              </Label>
+            </Flex>
           </Flex>
-          <Flex gap="spacing-2">
+          <Flex gap="spacing-2" wrap="wrap">
             <Button
               view="outlined"
               size="m"
@@ -906,6 +932,7 @@ export const SubscriptionDetailScreen: React.FC = () => {
 
         <Dialog
           open={confirmInvoiceOpen}
+          maxWidth="s"
           onOpenChange={(open) => {
             if (!open) {
               setConfirmInvoiceOpen(false);
@@ -915,7 +942,7 @@ export const SubscriptionDetailScreen: React.FC = () => {
         >
           <Dialog.Header caption={`Confirm Invoice Total — ${pinnedTarget?.subscriptionName ?? liveSub.name}`} />
           <Dialog.Body>
-            <Flex direction="column" gap="spacing-3" style={{ minWidth: 340 }}>
+            <Flex direction="column" gap="spacing-3" className="cpa-dialog-body-stack">
               {pinnedTarget && (
                 <Text variant="caption-2" color="secondary">
                   Pinned target: {pinnedTarget.subscriptionName} · {pinnedTarget.currency} · {pinnedTarget.serverLabel}
@@ -948,6 +975,7 @@ export const SubscriptionDetailScreen: React.FC = () => {
 
         <Dialog
           open={chargeDialogOpen}
+          maxWidth="s"
           onOpenChange={(open) => {
             if (!open) {
               setChargeDialogOpen(false);
@@ -957,7 +985,7 @@ export const SubscriptionDetailScreen: React.FC = () => {
         >
           <Dialog.Header caption={`Record Confirmed Billing Charge — ${pinnedTarget?.subscriptionName ?? liveSub.name}`} />
           <Dialog.Body>
-            <Flex direction="column" gap="spacing-3" style={{ minWidth: 340 }}>
+            <Flex direction="column" gap="spacing-3" className="cpa-dialog-body-stack">
               {pinnedTarget && (
                 <Text variant="caption-2" color="secondary">
                   Pinned target: {pinnedTarget.subscriptionName} · {pinnedTarget.currency} · {pinnedTarget.serverLabel}
@@ -1044,12 +1072,15 @@ export const SubscriptionDetailScreen: React.FC = () => {
 
   return (
     <Flex direction="column" gap="spacing-3">
-      <Flex alignItems="center" gap="spacing-2">
+      <Flex alignItems="center" gap="spacing-2" wrap="wrap">
         <Button view="flat" size="m" onClick={() => setRoute('subscriptions')}>
           <Icon data={ChevronLeft} size={16} />
           Subscriptions
         </Button>
-        <Text variant="header-2">{sub.subscription.name}</Text>
+        <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+          <ProviderLogo provider={sub.subscription.providerId} size={20} />
+          <Text variant="header-2" className="cpa-wrap-anywhere">{sub.subscription.name}</Text>
+        </Flex>
         <Label theme={sub.underutilized ? 'warning' : 'success'} size="s">{sub.subscription.planName}</Label>
       </Flex>
 

@@ -13,6 +13,7 @@ import {
 import { ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
 import { useConsole } from '../state/consoleStore';
 import { QuotaWindowsPanel } from '../components/QuotaWindowsPanel';
+import { ProviderLogo } from '../components/ProviderLogo';
 import {
   formatCountdown,
   formatLocalResetTime,
@@ -548,18 +549,21 @@ export const QuotasScreen: React.FC = () => {
         id: 'seat',
         name: 'Subscription / Seat',
         cell: (r: FleetSeatRow) => (
-          <Flex direction="column">
-            <Flex alignItems="center" gap="spacing-1" wrap="wrap">
-              <Text variant="body-1">{r.title}</Text>
-              <Label size="xs" theme="info">{r.providerId}</Label>
-              {!r.isSubscription && <Label size="xs" theme="normal">Unassigned</Label>}
-              {r.proxyInstanceId && instanceResolution.candidates.length > 1 && (
-                <Label size="xs" theme="normal">{r.proxyInstanceId}</Label>
-              )}
+          <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+            <ProviderLogo provider={r.providerId} size={20} />
+            <Flex direction="column" style={{ minWidth: 0 }}>
+              <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+                <Text variant="body-1">{r.title}</Text>
+                <Label size="xs" theme="info">{r.providerId}</Label>
+                {!r.isSubscription && <Label size="xs" theme="normal">Unassigned</Label>}
+                {r.proxyInstanceId && instanceResolution.candidates.length > 1 && (
+                  <Label size="xs" theme="normal">{r.proxyInstanceId}</Label>
+                )}
+              </Flex>
+              <Text variant="caption-2" color="secondary" className="cpa-mono" ellipsis>
+                {r.planType ? `${r.planType} · ` : ''}{r.accountLabel}
+              </Text>
             </Flex>
-            <Text variant="caption-2" color="secondary" className="cpa-mono">
-              {r.planType ? `${r.planType} · ` : ''}{r.accountLabel}
-            </Text>
           </Flex>
         ),
       },
@@ -836,9 +840,12 @@ export const QuotasScreen: React.FC = () => {
                 id: 'provider',
                 name: 'Provider',
                 cell: (r) => (
-                  <Text variant={r.provider === 'Total' ? 'subheader-1' : 'body-1'}>
-                    {r.provider}
-                  </Text>
+                  <Flex alignItems="center" gap="spacing-2">
+                    {r.provider !== 'Total' && <ProviderLogo provider={r.provider} size={18} />}
+                    <Text variant={r.provider === 'Total' ? 'subheader-1' : 'body-1'}>
+                      {r.provider}
+                    </Text>
+                  </Flex>
                 ),
               },
               { id: 'seats', name: 'Seats', cell: (r) => <span className="cpa-mono">{r.seats}</span> },
@@ -965,14 +972,15 @@ export const QuotasScreen: React.FC = () => {
           {allVisibleForCards.map((seat) => (
             <div key={seat.key} className="cpa-panel" data-testid={`quota-seat-card-${seat.key}`}>
               <Flex justifyContent="space-between" alignItems="center" wrap="wrap" gap="spacing-2">
-                <Flex direction="column" gap="spacing-half">
+                <Flex direction="column" gap="spacing-half" style={{ minWidth: 0 }}>
                   <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+                    <ProviderLogo provider={seat.providerId} size={20} />
                     <Text variant="subheader-2">{seat.title}</Text>
                     <Label size="xs" theme="info">{seat.providerId}</Label>
                     {seat.planType && <Label size="xs" theme="normal">{seat.planType}</Label>}
                     <Label size="xs" theme={statusTheme(seat.fleetStatus)}>{seat.statusLabel}</Label>
                   </Flex>
-                  <Text variant="caption-2" color="secondary" className="cpa-mono">
+                  <Text variant="caption-2" color="secondary" className="cpa-mono cpa-wrap-anywhere">
                     {seat.accountLabel}
                   </Text>
                 </Flex>
@@ -1060,7 +1068,16 @@ export const QuotasScreen: React.FC = () => {
               data={skipped}
               emptyMessage="No skipped credentials."
               columns={[
-                { id: 'name', name: 'Credential', cell: (r) => <span className="cpa-mono">{r.credentialName}</span> },
+                {
+                  id: 'name',
+                  name: 'Credential',
+                  cell: (r) => (
+                    <Flex alignItems="center" gap="spacing-2">
+                      <ProviderLogo provider={r.providerId} size={18} />
+                      <span className="cpa-mono">{r.credentialName}</span>
+                    </Flex>
+                  ),
+                },
                 { id: 'prov', name: 'Provider Family', cell: (r) => <Label size="xs" theme="normal">{r.providerId}</Label> },
                 {
                   id: 'reason',

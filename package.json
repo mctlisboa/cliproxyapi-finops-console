@@ -7,7 +7,7 @@
     "dev:operations": "pnpm --filter @cliproxy-finops/prototype-operations dev",
     "dev:finops": "pnpm --filter @cliproxy-finops/prototype-finops dev",
     "typecheck": "pnpm --filter @cliproxy-finops/analytics-contracts typecheck && pnpm --filter @cliproxy-finops/pricing typecheck && pnpm --filter @cliproxy-finops/api-client typecheck && pnpm --filter @cliproxy-finops/ui typecheck && pnpm --filter @cliproxy-finops/console typecheck",
-    "test:unit": "pnpm --filter @cliproxy-finops/pricing test && pnpm --filter @cliproxy-finops/api-client test && pnpm test:synthetic",
+    "test:unit": "pnpm --filter @cliproxy-finops/pricing test && pnpm --filter @cliproxy-finops/api-client test && pnpm --filter @cliproxy-finops/console test && pnpm test:synthetic",
     "test:synthetic": "node --experimental-strip-types packages/synthetic-data/src/verify.ts",
     "test:e2e:browser": "node tests/e2e/workflows.browser.mjs",
     "test:e2e:signin": "node tests/e2e/signin.ux01.browser.mjs",

@@ -291,18 +291,22 @@ export const SystemScreen: React.FC = () => {
         {refreshResult && (
           <Alert theme={refreshResult.includes('failed') ? 'danger' : 'success'} title={refreshResult} />
         )}
-        <Flex gap="spacing-2" alignItems="center" wrap="wrap">
-          <div style={{ flex: '1 1 240px' }}>
+        <Flex gap="spacing-2" alignItems="flex-end" wrap="wrap">
+          <div className="cpa-field-stack" style={{ flex: '1 1 240px' }}>
+            <Text variant="caption-2" color="secondary">Inference Origin</Text>
             <TextInput
-              label="Inference Origin"
+              aria-label="Inference Origin"
               value={inferenceOrigin}
               onUpdate={setInferenceOrigin}
               placeholder="https://proxy.example.com"
             />
           </div>
-          <div style={{ flex: '1 1 240px' }}>
+          <div className="cpa-field-stack" style={{ flex: '1 1 240px' }}>
+            <Text variant="caption-2" color="secondary">
+              Client API Key (optional if inference is open)
+            </Text>
             <TextInput
-              label="Client API Key (optional if inference is open)"
+              aria-label="Client API Key"
               type="password"
               value={clientApiKey}
               onUpdate={setClientApiKey}

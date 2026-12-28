@@ -24,6 +24,7 @@ import {
   Xmark,
 } from '@gravity-ui/icons';
 import { ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
+import { ProviderLogo } from '../components/ProviderLogo';
 import { useConsole } from '../state/consoleStore';
 import {
   NATIVE_PROVIDER_FAMILIES,
@@ -497,16 +498,19 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
                 id: 'group',
                 name: 'Provider Group',
                 cell: (g) => (
-                  <Flex direction="column">
-                    <Flex alignItems="center" gap="spacing-1" wrap="wrap">
-                      <Text variant="body-1">{g.name}</Text>
-                      <Label size="xs" theme="info">{g.family}</Label>
-                      {g.disabled && <Label size="xs" theme="warning">Disabled</Label>}
-                      {g.prefix && <Label size="xs" theme="normal">prefix: {g.prefix}</Label>}
+                  <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+                    <ProviderLogo provider={g.family} size={20} />
+                    <Flex direction="column" style={{ minWidth: 0 }}>
+                      <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+                        <Text variant="body-1">{g.name}</Text>
+                        <Label size="xs" theme="info">{g.family}</Label>
+                        {g.disabled && <Label size="xs" theme="warning">Disabled</Label>}
+                        {g.prefix && <Label size="xs" theme="normal">prefix: {g.prefix}</Label>}
+                      </Flex>
+                      <Text variant="caption-2" color="secondary" className="cpa-mono" ellipsis>
+                        {g.baseUrl || '(default upstream endpoint)'}
+                      </Text>
                     </Flex>
-                    <Text variant="caption-2" color="secondary" className="cpa-mono">
-                      {g.baseUrl || '(default upstream endpoint)'}
-                    </Text>
                   </Flex>
                 ),
               },
@@ -595,7 +599,16 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
             data={observedOnlyProviders}
             emptyMessage="No observed providers."
             columns={[
-              { id: 'id', name: 'Provider ID', cell: (r) => <span className="cpa-mono">{r.id}</span> },
+              {
+                id: 'id',
+                name: 'Provider ID',
+                cell: (r) => (
+                  <Flex alignItems="center" gap="spacing-2">
+                    <ProviderLogo provider={r.id} size={18} />
+                    <span className="cpa-mono">{r.id}</span>
+                  </Flex>
+                ),
+              },
               { id: 'name', name: 'Display Name', accessorKey: 'displayName' },
               { id: 'sem', name: 'Token Semantics', cell: (r) => <Label theme="info" size="xs">{r.tokenSemantics}</Label> },
               { id: 'src', name: 'Source', accessorKey: 'source' },
@@ -614,10 +627,10 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
       )}
 
       {/* 03.1: Neutral Quick Start Preset Picker Dialog (cancel performs zero writes) */}
-      <Dialog open={quickStartOpen} onOpenChange={setQuickStartOpen}>
+      <Dialog open={quickStartOpen} maxWidth="s" onOpenChange={setQuickStartOpen}>
         <Dialog.Header caption="Quick Start — Neutral Provider Presets" />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-3" style={{ minWidth: 420, maxWidth: 580 }}>
+          <Flex direction="column" gap="spacing-3" className="cpa-dialog-body-stack">
             <Text variant="body-1" color="secondary">
               Choose a neutral provider template to pre-fill the provider editor. Every field stays editable before saving, and cancelling writes nothing to CLIProxyAPI.
             </Text>
@@ -700,46 +713,64 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
                 }
                 options={NATIVE_PROVIDER_FAMILIES.map((f) => ({ value: f, content: f }))}
               />
-              <TextInput
-                label="Group Name"
-                value={editingGroup.group.name}
-                onUpdate={(v) =>
-                  setEditingGroup((prev) => (prev ? { ...prev, group: { ...prev.group, name: v } } : null))
-                }
-              />
-              <TextInput
-                label="Base URL (optional for native families, required for openai-compatibility)"
-                value={editingGroup.group.baseUrl}
-                onUpdate={(v) =>
-                  setEditingGroup((prev) => (prev ? { ...prev, group: { ...prev.group, baseUrl: v } } : null))
-                }
-              />
-              <Flex gap="spacing-2">
+              <div className="cpa-field-stack">
+                <Text variant="caption-2" color="secondary">Group Name</Text>
                 <TextInput
-                  label="Prefix (optional)"
-                  value={editingGroup.group.prefix}
+                  aria-label="Group Name"
+                  value={editingGroup.group.name}
                   onUpdate={(v) =>
-                    setEditingGroup((prev) => (prev ? { ...prev, group: { ...prev.group, prefix: v } } : null))
+                    setEditingGroup((prev) => (prev ? { ...prev, group: { ...prev.group, name: v } } : null))
                   }
                 />
+              </div>
+              <div className="cpa-field-stack">
+                <Text variant="caption-2" color="secondary">
+                  Base URL (optional for native families, required for openai-compatibility)
+                </Text>
                 <TextInput
-                  label="Priority"
-                  type="number"
-                  value={String(editingGroup.group.priority)}
+                  aria-label="Base URL"
+                  placeholder="https://api.example.com/v1"
+                  value={editingGroup.group.baseUrl}
                   onUpdate={(v) =>
-                    setEditingGroup((prev) =>
-                      prev ? { ...prev, group: { ...prev.group, priority: Number.parseInt(v, 10) || 0 } } : null
-                    )
+                    setEditingGroup((prev) => (prev ? { ...prev, group: { ...prev.group, baseUrl: v } } : null))
                   }
                 />
+              </div>
+              <Flex gap="spacing-2" wrap="wrap">
+                <div className="cpa-field-stack" style={{ flex: '1 1 160px' }}>
+                  <Text variant="caption-2" color="secondary">Prefix (optional)</Text>
+                  <TextInput
+                    aria-label="Prefix (optional)"
+                    value={editingGroup.group.prefix}
+                    onUpdate={(v) =>
+                      setEditingGroup((prev) => (prev ? { ...prev, group: { ...prev.group, prefix: v } } : null))
+                    }
+                  />
+                </div>
+                <div className="cpa-field-stack" style={{ flex: '1 1 120px' }}>
+                  <Text variant="caption-2" color="secondary">Priority</Text>
+                  <TextInput
+                    aria-label="Priority"
+                    type="number"
+                    value={String(editingGroup.group.priority)}
+                    onUpdate={(v) =>
+                      setEditingGroup((prev) =>
+                        prev ? { ...prev, group: { ...prev.group, priority: Number.parseInt(v, 10) || 0 } } : null
+                      )
+                    }
+                  />
+                </div>
               </Flex>
-              <TextInput
-                label="Proxy URL (optional)"
-                value={editingGroup.group.proxyUrl}
-                onUpdate={(v) =>
-                  setEditingGroup((prev) => (prev ? { ...prev, group: { ...prev.group, proxyUrl: v } } : null))
-                }
-              />
+              <div className="cpa-field-stack">
+                <Text variant="caption-2" color="secondary">Proxy URL (optional)</Text>
+                <TextInput
+                  aria-label="Proxy URL (optional)"
+                  value={editingGroup.group.proxyUrl}
+                  onUpdate={(v) =>
+                    setEditingGroup((prev) => (prev ? { ...prev, group: { ...prev.group, proxyUrl: v } } : null))
+                  }
+                />
+              </div>
               <Switch
                 checked={editingGroup.group.disabled}
                 onUpdate={(checked) =>
@@ -775,10 +806,11 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
                   </Button>
                 </Flex>
                 {editingGroup.group.keys.map((k: ProviderKeyEntry, idx: number) => (
-                  <Flex key={idx} gap="spacing-2" alignItems="center" wrap="wrap">
-                    <div style={{ flex: '2 1 200px' }}>
+                  <Flex key={idx} gap="spacing-2" alignItems="flex-end" wrap="wrap">
+                    <div className="cpa-field-stack" style={{ flex: '2 1 180px' }}>
+                      <Text variant="caption-2" color="secondary">Key #{idx + 1}</Text>
                       <TextInput
-                        label={`Key #${idx + 1}`}
+                        aria-label={`Key #${idx + 1}`}
                         type="password"
                         value={k.apiKey}
                         onUpdate={(v) =>
@@ -791,9 +823,10 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
                         }
                       />
                     </div>
-                    <div style={{ width: 90 }}>
+                    <div className="cpa-field-stack" style={{ flex: '0 1 100px', minWidth: 84 }}>
+                      <Text variant="caption-2" color="secondary">Weight</Text>
                       <TextInput
-                        label="Weight"
+                        aria-label={`Weight for key #${idx + 1}`}
                         type="number"
                         value={k.weight != null ? String(k.weight) : ''}
                         placeholder="default"
@@ -879,11 +912,15 @@ export const ProvidersWorkbenchScreen: React.FC<ProvidersWorkbenchProps> = ({
                 />
               </Flex>
 
-              <TextInput
-                label="Excluded Models (comma-separated)"
-                value={editingGroup.excludedText}
-                onUpdate={(v) => setEditingGroup((prev) => (prev ? { ...prev, excludedText: v } : null))}
-              />
+              <div className="cpa-field-stack">
+                <Text variant="caption-2" color="secondary">Excluded Models (comma-separated)</Text>
+                <TextInput
+                  aria-label="Excluded Models (comma-separated)"
+                  placeholder="e.g. claude-3-haiku-*, gpt-4-0314"
+                  value={editingGroup.excludedText}
+                  onUpdate={(v) => setEditingGroup((prev) => (prev ? { ...prev, excludedText: v } : null))}
+                />
+              </div>
 
               <Flex direction="column" gap="spacing-1">
                 <Text variant="caption-2" color="secondary">Custom Headers (Header-Name: value, one per line)</Text>

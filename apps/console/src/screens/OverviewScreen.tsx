@@ -20,6 +20,7 @@ import {
 } from '@gravity-ui/icons';
 import type { AllocationMethod } from '@cliproxy-finops/synthetic-data';
 import { ConsoleChart, ConsoleTable, ProvenanceLabel, StateNotice } from '@cliproxy-finops/ui';
+import { ProviderLogo } from '../components/ProviderLogo';
 import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import { SubscriptionHarnessMatrix } from '../components/SubscriptionHarnessMatrix';
 import { LiveProxyOverviewPanel } from '../components/LiveProxyOverviewPanel';
@@ -956,7 +957,7 @@ export const OverviewScreen: React.FC = () => {
             </div>
             <div className="cpa-metric-cell">
               <Text variant="caption-2" color="secondary">COLLECTION HEALTH</Text>
-              <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+              <Flex alignItems="center" gap="spacing-1" wrap="wrap" style={{ minWidth: 0 }}>
                 <Label
                   theme={
                     metrics.financialReportingStatus === 'incomplete' || !metrics.collectionHistoryComplete
@@ -969,10 +970,14 @@ export const OverviewScreen: React.FC = () => {
                   icon={<Icon data={metrics.financialReportingStatus === 'complete' && metrics.collectionHistoryComplete ? CircleCheck : TriangleExclamation} size={12} />}
                 >
                   {metrics.financialReportingStatus.toUpperCase()}
-                  {metrics.completenessPct != null ? ` · ${metrics.completenessPct.toFixed(2)}%` : ''}
                 </Label>
+                {metrics.completenessPct != null && (
+                  <Text variant="body-2" className="cpa-mono">
+                    {metrics.completenessPct.toFixed(2)}%
+                  </Text>
+                )}
               </Flex>
-              <Text variant="caption-2" color="secondary">
+              <Text variant="caption-2" color="secondary" className="cpa-wrap-anywhere">
                 {dataMode === 'live'
                   ? `Latest: ${metrics.latestCollectorStatus} · Window drops: ${metrics.historicalDroppedEvents}`
                   : 'Buffer 1.2% · 0 dropped'}
@@ -1036,17 +1041,20 @@ export const OverviewScreen: React.FC = () => {
                         className="cpa-quota-row-btn"
                         onClick={() => openSubscription(q.id)}
                       >
-                        <Flex justifyContent="space-between" alignItems="center" gap="spacing-1">
-                          <Flex alignItems="center" gap="spacing-1">
+                        <div className="cpa-quota-row-header">
+                          <div className="cpa-quota-row-ident">
+                            <ProviderLogo provider={q.providerId} size={18} />
                             <Text variant="body-1" ellipsis>{q.name}</Text>
+                          </div>
+                          <div className="cpa-quota-row-meta">
                             <Label size="xs" theme="normal">{q.providerId}</Label>
-                          </Flex>
-                          <ProvenanceLabel provenance={q.provenance} />
-                        </Flex>
+                            <ProvenanceLabel provenance={q.provenance} />
+                          </div>
+                        </div>
                         {q.windows.length === 0 ? (
                           <Text variant="caption-2" color="secondary">Unavailable</Text>
                         ) : (
-                          <Flex direction="column" gap="spacing-1">
+                          <Flex direction="column" gap="spacing-1" style={{ minWidth: 0, width: '100%' }}>
                             {q.windows.map((w) => {
                               const rem = w.remainingPct;
                               const width = w.isExpired || rem === null ? 0 : Math.max(0, Math.min(100, rem));
@@ -1059,10 +1067,10 @@ export const OverviewScreen: React.FC = () => {
                                   ? 'cpa-bar-fill-warn'
                                   : 'cpa-bar-fill-ok';
                               return (
-                                <Flex key={w.key} direction="column" gap="spacing-half">
-                                  <Flex justifyContent="space-between" alignItems="center" gap="spacing-1">
-                                    <Flex alignItems="center" gap="spacing-1">
-                                      <Text variant="caption-2" color="secondary">
+                                <Flex key={w.key} direction="column" gap="spacing-half" style={{ minWidth: 0, width: '100%' }}>
+                                  <Flex justifyContent="space-between" alignItems="center" gap="spacing-1" wrap="wrap" style={{ minWidth: 0 }}>
+                                    <Flex alignItems="center" gap="spacing-1" wrap="wrap" style={{ minWidth: 0, flex: '1 1 120px' }}>
+                                      <Text variant="caption-2" color="secondary" className="cpa-wrap-anywhere">
                                         {w.windowLabel}
                                         {w.modelScopeLabel ? ` · ${w.modelScopeLabel}` : ''}
                                       </Text>
@@ -1074,7 +1082,7 @@ export const OverviewScreen: React.FC = () => {
                                         <Label size="xs" theme="danger">Exhausted</Label>
                                       ) : null}
                                     </Flex>
-                                    <Text variant="caption-2" className="cpa-mono">
+                                    <Text variant="caption-2" className="cpa-mono" style={{ flexShrink: 0 }}>
                                       {formatRemainingLabel(w)}
                                     </Text>
                                   </Flex>
@@ -1083,7 +1091,7 @@ export const OverviewScreen: React.FC = () => {
                                       <div className={fillClass} style={{ width: `${width}%` }} />
                                     </div>
                                   )}
-                                  <Text variant="caption-2" color="secondary">
+                                  <Text variant="caption-2" color="secondary" className="cpa-wrap-anywhere">
                                     {w.snapshot.resets_at_ms != null
                                       ? `Resets ${formatCountdown(w.snapshot.resets_at_ms, nowMs)} (${formatLocalResetTime(w.snapshot.resets_at_ms, nowMs)})`
                                       : 'Reset unavailable'}
@@ -1119,7 +1127,16 @@ export const OverviewScreen: React.FC = () => {
                 minWidth={520}
                 emptyMessage="No provider activity recorded in selected window."
                 columns={[
-                  { id: 'provider', name: 'Provider', accessorKey: 'provider' },
+                  {
+                    id: 'provider',
+                    name: 'Provider',
+                    cell: (r) => (
+                      <Flex alignItems="center" gap="spacing-2">
+                        <ProviderLogo provider={r.provider} size={18} />
+                        <span>{r.provider}</span>
+                      </Flex>
+                    ),
+                  },
                   { id: 'requests', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
                   {
                     id: 'failed',

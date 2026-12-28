@@ -28,6 +28,7 @@ import type {
   RepricePreviewResponse,
 } from '@cliproxy-finops/analytics-contracts';
 import { ConsoleTable } from '@cliproxy-finops/ui';
+import { ProviderLogo } from '../components/ProviderLogo';
 import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import type { AnalyticsProbeResult, ProxyProbeResult } from '../state/connectionDiscovery';
 import { useConsole, type DataMode } from '../state/consoleStore';
@@ -505,21 +506,39 @@ export const PricingConfigScreen: React.FC = () => {
 
       {/* Filter Bar & Table */}
       <div className="cpa-panel">
-        <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
-          <SegmentedRadioGroup
-            size="s"
-            value={filterTab}
-            onUpdate={(v) => setFilterTab(v as typeof filterTab)}
-          >
-            <SegmentedRadioGroup.Option value="all">All ({allSchedules.length})</SegmentedRadioGroup.Option>
-            <SegmentedRadioGroup.Option value="overrides">Overrides</SegmentedRadioGroup.Option>
-            <SegmentedRadioGroup.Option value="fallback">Fallback Est.</SegmentedRadioGroup.Option>
-            <SegmentedRadioGroup.Option value="stale">Stale / Legacy</SegmentedRadioGroup.Option>
-            <SegmentedRadioGroup.Option value="unsupported">Unsupported</SegmentedRadioGroup.Option>
-            <SegmentedRadioGroup.Option value="unpriced">
-              Unpriced ({liveUnpricedModels.length})
-            </SegmentedRadioGroup.Option>
-          </SegmentedRadioGroup>
+        <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2" style={{ minWidth: 0 }}>
+          <div className="cpa-seg-desktop">
+            <SegmentedRadioGroup
+              size="s"
+              value={filterTab}
+              onUpdate={(v) => setFilterTab(v as typeof filterTab)}
+            >
+              <SegmentedRadioGroup.Option value="all">All ({allSchedules.length})</SegmentedRadioGroup.Option>
+              <SegmentedRadioGroup.Option value="overrides">Overrides</SegmentedRadioGroup.Option>
+              <SegmentedRadioGroup.Option value="fallback">Fallback Est.</SegmentedRadioGroup.Option>
+              <SegmentedRadioGroup.Option value="stale">Stale / Legacy</SegmentedRadioGroup.Option>
+              <SegmentedRadioGroup.Option value="unsupported">Unsupported</SegmentedRadioGroup.Option>
+              <SegmentedRadioGroup.Option value="unpriced">
+                Unpriced ({liveUnpricedModels.length})
+              </SegmentedRadioGroup.Option>
+            </SegmentedRadioGroup>
+          </div>
+          <div className="cpa-seg-mobile">
+            <Select
+              size="s"
+              width="max"
+              value={[filterTab]}
+              onUpdate={(v) => setFilterTab((v[0] ?? 'all') as typeof filterTab)}
+              options={[
+                { value: 'all', content: `All (${allSchedules.length})` },
+                { value: 'overrides', content: 'Overrides' },
+                { value: 'fallback', content: 'Fallback Est.' },
+                { value: 'stale', content: 'Stale / Legacy' },
+                { value: 'unsupported', content: 'Unsupported' },
+                { value: 'unpriced', content: `Unpriced (${liveUnpricedModels.length})` },
+              ]}
+            />
+          </div>
           <TextInput
             size="s"
             placeholder="Search provider or model..."
@@ -534,7 +553,16 @@ export const PricingConfigScreen: React.FC = () => {
             data={liveUnpricedModels}
             emptyMessage="No unpriced models observed in usage history."
             columns={[
-              { id: 'prov', name: 'Provider', accessorKey: 'provider_id' },
+              {
+                id: 'prov',
+                name: 'Provider',
+                cell: (r) => (
+                  <Flex alignItems="center" gap="spacing-2">
+                    <ProviderLogo provider={r.provider_id} size={18} />
+                    <span>{r.provider_id}</span>
+                  </Flex>
+                ),
+              },
               { id: 'mod', name: 'Model ID', cell: (r) => <span className="cpa-mono">{r.model_id}</span> },
               { id: 'reqs', name: 'Requests', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.requests)}</span> },
               { id: 'tok', name: 'Tokens', cell: (r) => <span className="cpa-mono">{formatCompactNumber(r.total_tokens)}</span> },
@@ -563,7 +591,16 @@ export const PricingConfigScreen: React.FC = () => {
             data={filteredSchedules}
             emptyMessage="No pricing schedules match the selected filter."
             columns={[
-              { id: 'prov', name: 'Provider', accessorKey: 'provider' },
+              {
+                id: 'prov',
+                name: 'Provider',
+                cell: (r) => (
+                  <Flex alignItems="center" gap="spacing-2">
+                    <ProviderLogo provider={r.provider} size={18} />
+                    <span>{r.provider}</span>
+                  </Flex>
+                ),
+              },
               {
                 id: 'mod',
                 name: 'Model',
@@ -637,10 +674,10 @@ export const PricingConfigScreen: React.FC = () => {
       </div>
 
       {/* Add Manual Override Modal */}
-      <Dialog open={dialogOpen} onOpenChange={(open) => !open && setDialogOpen(false)}>
+      <Dialog open={dialogOpen} maxWidth="s" onOpenChange={(open) => !open && setDialogOpen(false)}>
         <Dialog.Header caption="Add Manual Pricing Override" />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-3" style={{ minWidth: 360 }}>
+          <Flex direction="column" gap="spacing-3" className="cpa-dialog-body-stack">
             {errorMsg && <Alert theme="danger" title={errorMsg} />}
             <Text variant="caption-2" color="secondary">
               Manual overrides always take precedence over automated feeds and are preserved across syncs. Historical events are NOT changed unless you run Preview repricing.
@@ -665,10 +702,10 @@ export const PricingConfigScreen: React.FC = () => {
       </Dialog>
 
       {/* Review Pricing Sync Changes Modal */}
-      <Dialog open={changesOpen} onOpenChange={(open) => !open && setChangesOpen(false)}>
+      <Dialog open={changesOpen} maxWidth="m" onOpenChange={(open) => !open && setChangesOpen(false)}>
         <Dialog.Header caption="Pricing Catalogue Sync History & Changes" />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-3" style={{ minWidth: 460, maxWidth: 680 }}>
+          <Flex direction="column" gap="spacing-3" className="cpa-dialog-body-stack">
             {loadingRuns ? (
               <Text variant="body-1" color="secondary">Loading sync runs...</Text>
             ) : syncRuns.length === 0 ? (
@@ -705,10 +742,10 @@ export const PricingConfigScreen: React.FC = () => {
       </Dialog>
 
       {/* Auditable Preview & Confirm Repricing Modal */}
-      <Dialog open={repriceOpen} onOpenChange={(open) => !open && setRepriceOpen(false)}>
+      <Dialog open={repriceOpen} maxWidth="s" onOpenChange={(open) => !open && setRepriceOpen(false)}>
         <Dialog.Header caption="Preview & Confirm Historical Repricing" />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-3" style={{ minWidth: 420 }}>
+          <Flex direction="column" gap="spacing-3" className="cpa-dialog-body-stack">
             <Text variant="caption-2" color="secondary">
               Repricing is resumable, auditable, and strictly skips closed billing periods and confirmed invoices. Expired post-retention hourly rollups are preserved.
             </Text>
@@ -1123,52 +1160,82 @@ export const SettingsScreen: React.FC = () => {
                 : 'Active: Demo mode'}
             </Label>
           </Flex>
-          <SegmentedRadioGroup
-            size="m"
-            value={dataMode}
-            onUpdate={(v) => handleDataModeChange(v as DataMode)}
-          >
-            <SegmentedRadioGroup.Option value="live">Live Backend (SQLite / Proxy)</SegmentedRadioGroup.Option>
-            <SegmentedRadioGroup.Option value="synthetic">Synthetic Preview (92d Demo)</SegmentedRadioGroup.Option>
-          </SegmentedRadioGroup>
-          <TextInput
-            id="cpa-settings-proxy-url"
-            label="CLIProxyAPI Base URL"
-            value={proxyUrl}
-            onUpdate={(v) => {
-              setProxyUrl(v);
-              invalidatePendingValidation();
-            }}
-          />
-          <TextInput
-            id="cpa-settings-mgmt-key"
-            label="CLIProxyAPI Management Key"
-            type="password"
-            value={mgmtKey}
-            onUpdate={(v) => {
-              setMgmtKey(v);
-              invalidatePendingValidation();
-            }}
-          />
-          <TextInput
-            id="cpa-settings-analytics-url"
-            label="Analytics Service Base URL"
-            value={analyticsUrl}
-            onUpdate={(v) => {
-              setAnalyticsUrl(v);
-              invalidatePendingValidation();
-            }}
-          />
-          <TextInput
-            id="cpa-settings-analytics-token"
-            label="Analytics API Token (Optional)"
-            type="password"
-            value={analyticsTok}
-            onUpdate={(v) => {
-              setAnalyticsTok(v);
-              invalidatePendingValidation();
-            }}
-          />
+          <div className="cpa-seg-desktop">
+            <SegmentedRadioGroup
+              size="m"
+              value={dataMode}
+              onUpdate={(v) => handleDataModeChange(v as DataMode)}
+            >
+              <SegmentedRadioGroup.Option value="live">Live Backend</SegmentedRadioGroup.Option>
+              <SegmentedRadioGroup.Option value="synthetic">Synthetic Preview (92d)</SegmentedRadioGroup.Option>
+            </SegmentedRadioGroup>
+          </div>
+          <div className="cpa-seg-mobile">
+            <Select
+              size="m"
+              width="max"
+              value={[dataMode]}
+              onUpdate={(v) => handleDataModeChange((v[0] ?? 'live') as DataMode)}
+              options={[
+                { value: 'live', content: 'Live Backend (SQLite / Proxy)' },
+                { value: 'synthetic', content: 'Synthetic Preview (92d Demo)' },
+              ]}
+            />
+          </div>
+          <div className="cpa-field-stack">
+            <label htmlFor="cpa-settings-proxy-url">
+              <Text variant="caption-2" color="secondary">CLIProxyAPI Base URL</Text>
+            </label>
+            <TextInput
+              id="cpa-settings-proxy-url"
+              value={proxyUrl}
+              onUpdate={(v) => {
+                setProxyUrl(v);
+                invalidatePendingValidation();
+              }}
+            />
+          </div>
+          <div className="cpa-field-stack">
+            <label htmlFor="cpa-settings-mgmt-key">
+              <Text variant="caption-2" color="secondary">CLIProxyAPI Management Key</Text>
+            </label>
+            <TextInput
+              id="cpa-settings-mgmt-key"
+              type="password"
+              value={mgmtKey}
+              onUpdate={(v) => {
+                setMgmtKey(v);
+                invalidatePendingValidation();
+              }}
+            />
+          </div>
+          <div className="cpa-field-stack">
+            <label htmlFor="cpa-settings-analytics-url">
+              <Text variant="caption-2" color="secondary">Analytics Service Base URL</Text>
+            </label>
+            <TextInput
+              id="cpa-settings-analytics-url"
+              value={analyticsUrl}
+              onUpdate={(v) => {
+                setAnalyticsUrl(v);
+                invalidatePendingValidation();
+              }}
+            />
+          </div>
+          <div className="cpa-field-stack">
+            <label htmlFor="cpa-settings-analytics-token">
+              <Text variant="caption-2" color="secondary">Analytics API Token (Optional)</Text>
+            </label>
+            <TextInput
+              id="cpa-settings-analytics-token"
+              type="password"
+              value={analyticsTok}
+              onUpdate={(v) => {
+                setAnalyticsTok(v);
+                invalidatePendingValidation();
+              }}
+            />
+          </div>
           <Flex direction="column" gap="spacing-1">
             <Checkbox
               size="m"
@@ -1263,22 +1330,24 @@ export const SettingsScreen: React.FC = () => {
                 </Text>
               </div>
             </div>
-            <Button
-              view="outlined"
-              size="m"
-              disabled={!isSqliteActive}
-              onClick={() => void handleBackup()}
-            >
-              <Icon data={HardDrive} size={14} />
-              Trigger Server-Local SQLite Snapshot (VACUUM INTO)
-            </Button>
-            {!isSqliteActive && (
+            <Flex direction="column" gap="spacing-1">
+              <Button
+                view="outlined"
+                size="m"
+                disabled={!isSqliteActive}
+                onClick={() => void handleBackup()}
+              >
+                <Icon data={HardDrive} size={14} />
+                Create SQLite Snapshot
+              </Button>
               <Text variant="caption-2" color="secondary">
-                {!hasAnalyticsLive
+                {isSqliteActive
+                  ? 'Runs a server-local SQLite online snapshot (VACUUM INTO).'
+                  : !hasAnalyticsLive
                   ? 'Connect Analytics Service to inspect database driver and backup capabilities.'
                   : `SQLite snapshot disabled because active driver is "${liveHealth?.db_driver}". Use pg_dump or external managed backups.`}
               </Text>
-            )}
+            </Flex>
             {lastBackupInfo && (
               <Alert
                 theme="info"

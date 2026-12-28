@@ -152,7 +152,8 @@ body,
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--g-spacing-2) var(--g-spacing-4);
-  justify-items: start;
+  justify-items: stretch;
+  min-width: 0;
 }
 
 .cpa-kv-item {
@@ -160,6 +161,167 @@ body,
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+}
+
+.cpa-kv-item-full {
+  grid-column: 1 / -1;
+  width: 100%;
+  min-width: 0;
+}
+
+.cpa-quota-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--g-spacing-1);
+  width: 100%;
+  min-width: 0;
+}
+
+.cpa-quota-chip {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--g-spacing-1);
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px var(--g-spacing-2);
+  border-radius: var(--g-border-radius-xs);
+  font-size: 12px;
+  line-height: 1.35;
+  box-sizing: border-box;
+  border: 1px solid var(--g-color-line-generic);
+  background-color: var(--g-color-base-generic);
+  color: var(--g-color-text-primary);
+}
+
+.cpa-quota-chip-ok {
+  background-color: var(--g-color-base-positive-light);
+  border-color: transparent;
+  color: var(--g-color-text-positive-heavy);
+}
+
+.cpa-quota-chip-warn {
+  background-color: var(--g-color-base-warning-light);
+  border-color: transparent;
+  color: var(--g-color-text-warning-heavy);
+}
+
+.cpa-quota-chip-danger {
+  background-color: var(--g-color-base-danger-light);
+  border-color: transparent;
+  color: var(--g-color-text-danger-heavy);
+}
+
+.cpa-quota-chip-normal {
+  background-color: var(--g-color-base-generic);
+  border-color: transparent;
+  color: var(--g-color-text-secondary);
+}
+
+.cpa-quota-chip-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.cpa-quota-chip-pct {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+/* Provider Logo badge (100% Gravity UI semantic tokens, light + dark safe) */
+.cpa-provider-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--g-border-radius-xs);
+  flex-shrink: 0;
+  border: 1px solid var(--g-color-line-generic);
+  box-sizing: border-box;
+}
+
+.cpa-provider-logo-claude {
+  background-color: var(--g-color-base-warning-light);
+  color: var(--g-color-text-warning-heavy);
+  border-color: transparent;
+}
+
+.cpa-provider-logo-codex {
+  background-color: var(--g-color-base-positive-light);
+  color: var(--g-color-text-positive-heavy);
+  border-color: transparent;
+}
+
+.cpa-provider-logo-gemini {
+  background-color: var(--g-color-base-info-light);
+  color: var(--g-color-text-info-heavy);
+  border-color: transparent;
+}
+
+.cpa-provider-logo-antigravity {
+  background-color: var(--g-color-base-utility-light);
+  color: var(--g-color-text-utility-heavy);
+  border-color: transparent;
+}
+
+.cpa-provider-logo-vertex {
+  background-color: var(--g-color-base-info-light);
+  color: var(--g-color-text-info);
+  border-color: transparent;
+}
+
+.cpa-provider-logo-openrouter {
+  background-color: var(--g-color-base-brand);
+  color: var(--g-color-text-brand-contrast);
+  border-color: transparent;
+}
+
+.cpa-provider-logo-generic {
+  background-color: var(--g-color-base-generic);
+  color: var(--g-color-text-primary);
+}
+
+.cpa-provider-logo-mono {
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+}
+
+.cpa-field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--g-spacing-1);
+  min-width: 0;
+  width: 100%;
+}
+
+.cpa-wrap-anywhere {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.cpa-no-shrink {
+  flex-shrink: 0;
+}
+
+.cpa-dialog-body-stack {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.cpa-seg-mobile {
+  display: none;
+  width: 100%;
+}
+
+.cpa-seg-desktop {
+  display: inline-flex;
+  max-width: 100%;
 }
 
 .cpa-drawer-overlay {
@@ -223,6 +385,9 @@ body,
   flex-direction: column;
   gap: var(--g-spacing-2);
   cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
 .cpa-sub-card:hover {
@@ -410,14 +575,43 @@ body,
   flex-direction: column;
   gap: var(--g-spacing-half);
   width: 100%;
-  padding: var(--g-spacing-1) var(--g-spacing-2);
-  margin: 0 calc(-1 * var(--g-spacing-2));
+  min-width: 0;
+  box-sizing: border-box;
+  padding: var(--g-spacing-2);
+  margin: 0;
   border: none;
   border-radius: var(--g-border-radius-s);
   background: transparent;
   color: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+.cpa-quota-row-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--g-spacing-1) var(--g-spacing-2);
+  min-width: 0;
+  width: 100%;
+}
+
+.cpa-quota-row-ident {
+  display: flex;
+  align-items: center;
+  gap: var(--g-spacing-1);
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+.cpa-quota-row-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--g-spacing-1);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  max-width: 100%;
 }
 
 .cpa-quota-row-btn:hover {
@@ -734,7 +928,32 @@ body,
   }
 }
 
+@media (max-width: 720px) {
+  .cpa-seg-desktop {
+    display: none;
+  }
+  .cpa-seg-mobile {
+    display: block;
+  }
+}
+
 @media (max-width: 640px) {
+  /* Constrain all Gravity UI dialogs cleanly within narrow mobile viewports including padding & close button */
+  .g-dialog__modal {
+    --g-modal-margin: 12px;
+    --g-modal-max-width: calc(100vw - 24px);
+    --g-modal-width: calc(100vw - 24px);
+  }
+  .g-dialog {
+    --_--side-padding: var(--g-spacing-4);
+    max-width: calc(100vw - 24px);
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .g-dialog-footer {
+    flex-wrap: wrap;
+    gap: var(--g-spacing-2);
+  }
   .cpa-topbar {
     position: sticky;
     top: 0;

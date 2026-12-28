@@ -17,6 +17,7 @@ import {
   ArrowsRotateLeft,
   Check,
   CloudArrowUpIn,
+  Copy,
   ShieldExclamation,
   TrashBin,
   TriangleExclamation,
@@ -35,6 +36,12 @@ type EditorMode = 'source' | 'visual' | 'path';
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
+
+function formatShortRevision(etag: string): string {
+  const clean = etag.replace(/^W\//i, '').replace(/^"+|"+$/g, '');
+  if (clean.length <= 16) return clean;
+  return `${clean.slice(0, 8)}…${clean.slice(-6)}`;
+}
 
 function readNested(root: Record<string, unknown> | null, path: string[]): unknown {
   let cur: unknown = root;
@@ -79,6 +86,7 @@ export const ConfigEditorScreen: React.FC = () => {
   const [conflictServerYaml, setConflictServerYaml] = useState<string | null>(null);
   const [pathRevisionDrift, setPathRevisionDrift] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ theme: 'info' | 'success' | 'danger' | 'warning'; text: string } | null>(null);
+  const [etagCopied, setEtagCopied] = useState(false);
 
   // Generic `/config/*path` workbench state (14.3)
   const [configPathInput, setConfigPathInput] = useState('routing/strategy');
@@ -104,7 +112,7 @@ export const ConfigEditorScreen: React.FC = () => {
       setLoaded(true);
       setNotice({
         theme: 'info',
-        text: `Loaded live config.yaml${meta.etag ? ` (ETag: ${meta.etag})` : ''}${meta.hasBom ? ' · UTF-8 BOM preserved' : ''}.`,
+        text: `Loaded live config.yaml${meta.etag ? ` (rev ${formatShortRevision(meta.etag)})` : ''}${meta.hasBom ? ' · UTF-8 BOM preserved' : ''}.`,
       });
     } catch (e) {
       setLoaded(false);
@@ -483,7 +491,11 @@ export const ConfigEditorScreen: React.FC = () => {
         />
       )}
 
-      {notice && <Alert theme={notice.theme} title={notice.text} />}
+      {notice && (
+        <div className="cpa-wrap-anywhere">
+          <Alert theme={notice.theme} title={notice.text} />
+        </div>
+      )}
       {pathRevisionDrift && (
         <Alert
           theme="warning"
@@ -506,18 +518,61 @@ export const ConfigEditorScreen: React.FC = () => {
         />
       )}
 
-      <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
-        <SegmentedRadioGroup size="m" value={mode} onUpdate={(v) => setMode(v as EditorMode)}>
-          <SegmentedRadioGroup.Option value="source">Searchable Source</SegmentedRadioGroup.Option>
-          <SegmentedRadioGroup.Option value="visual" disabled={!parsedDoc}>
-            Visual Editor {!parsedDoc && loaded ? '(fix YAML first)' : ''}
-          </SegmentedRadioGroup.Option>
-          <SegmentedRadioGroup.Option value="path" disabled={mgmtCaps?.apiVersion !== 'v8'}>
-            Config Paths (v8)
-          </SegmentedRadioGroup.Option>
-        </SegmentedRadioGroup>
-        <Flex alignItems="center" gap="spacing-1">
-          {observedEtag && <Label size="xs" theme="info">ETag: {observedEtag}</Label>}
+      <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2" style={{ minWidth: 0 }}>
+        <div className="cpa-seg-desktop">
+          <SegmentedRadioGroup size="m" value={mode} onUpdate={(v) => setMode(v as EditorMode)}>
+            <SegmentedRadioGroup.Option value="source">Searchable Source</SegmentedRadioGroup.Option>
+            <SegmentedRadioGroup.Option value="visual" disabled={!parsedDoc}>
+              Visual Editor {!parsedDoc && loaded ? '(fix YAML first)' : ''}
+            </SegmentedRadioGroup.Option>
+            <SegmentedRadioGroup.Option value="path" disabled={mgmtCaps?.apiVersion !== 'v8'}>
+              Config Paths (v8)
+            </SegmentedRadioGroup.Option>
+          </SegmentedRadioGroup>
+        </div>
+        <div className="cpa-seg-mobile">
+          <Select
+            size="m"
+            width="max"
+            value={[mode]}
+            onUpdate={(v) => setMode((v[0] ?? 'source') as EditorMode)}
+            options={[
+              { value: 'source', content: 'Searchable Source' },
+              {
+                value: 'visual',
+                content: `Visual Editor${!parsedDoc && loaded ? ' (fix YAML first)' : ''}`,
+                disabled: !parsedDoc,
+              },
+              {
+                value: 'path',
+                content: 'Config Paths (v8)',
+                disabled: mgmtCaps?.apiVersion !== 'v8',
+              },
+            ]}
+          />
+        </div>
+        <Flex alignItems="center" gap="spacing-1" wrap="wrap" style={{ minWidth: 0 }}>
+          {observedEtag && (
+            <Flex alignItems="center" gap="spacing-1" style={{ minWidth: 0 }}>
+              <Label size="xs" theme="info" className="cpa-mono" title={observedEtag}>
+                Rev: {formatShortRevision(observedEtag)}
+              </Label>
+              <Button
+                view="flat"
+                size="xs"
+                aria-label="Copy full ETag revision"
+                title={`Copy full ETag: ${observedEtag}`}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(observedEtag);
+                  setEtagCopied(true);
+                  window.setTimeout(() => setEtagCopied(false), 1800);
+                }}
+              >
+                <Icon data={etagCopied ? Check : Copy} size={12} />
+                {etagCopied ? 'Copied' : 'Copy'}
+              </Button>
+            </Flex>
+          )}
           {yamlValidation.documentCount > 1 && (
             <Label size="xs" theme="info">{yamlValidation.documentCount} YAML docs preserved</Label>
           )}
@@ -642,19 +697,22 @@ export const ConfigEditorScreen: React.FC = () => {
             >
               Per-Request Error/Debug Logs (observability.logs.request-log)
             </Switch>
-            <TextInput
-              label="Streaming Keepalive Seconds"
-              type="number"
-              value={keepaliveVal}
-              placeholder="default"
-              onUpdate={(v) =>
-                applyVisualUpdate(
-                  ['streaming', 'keepalive-seconds'],
-                  v.trim() === '' ? undefined : Number.parseInt(v, 10),
-                  v.trim() === ''
-                )
-              }
-            />
+            <div className="cpa-field-stack">
+              <Text variant="caption-2" color="secondary">Streaming Keepalive Seconds</Text>
+              <TextInput
+                type="number"
+                value={keepaliveVal}
+                placeholder="default"
+                aria-label="Streaming Keepalive Seconds"
+                onUpdate={(v) =>
+                  applyVisualUpdate(
+                    ['streaming', 'keepalive-seconds'],
+                    v.trim() === '' ? undefined : Number.parseInt(v, 10),
+                    v.trim() === ''
+                  )
+                }
+              />
+            </div>
             <Text variant="caption-2" color="secondary">
               Visual edits patch the shared YAML AST directly — comments, unknown plugin sections, and multi-document tails remain untouched.
             </Text>
@@ -707,10 +765,10 @@ export const ConfigEditorScreen: React.FC = () => {
       )}
 
       {/* Save & Aligned Hunk Diff Confirmation Dialog (14.1 + 14.2) */}
-      <Dialog open={confirmOpen} onOpenChange={(open) => !open && setConfirmOpen(false)}>
+      <Dialog open={confirmOpen} maxWidth="m" onOpenChange={(open) => !open && setConfirmOpen(false)}>
         <Dialog.Header caption="Confirm CLIProxyAPI Configuration Changes" />
         <Dialog.Body>
-          <Flex direction="column" gap="spacing-2" style={{ minWidth: 480, maxWidth: 680 }}>
+          <Flex direction="column" gap="spacing-2" className="cpa-dialog-body-stack">
             {conflictErr && (
               <Alert
                 theme="danger"

@@ -11,6 +11,7 @@ import { ChevronDown, ChevronUp, Xmark } from '@gravity-ui/icons';
 import { ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
 import { formatCompactNumber, formatMicrosCurrency, formatPercent } from '@cliproxy-finops/pricing';
 import { useConsole } from '../state/consoleStore';
+import { ProviderLogo } from './ProviderLogo';
 
 export type MatrixMetricMode = 'allocated' | 'tokens' | 'api_equiv';
 
@@ -34,6 +35,7 @@ interface OthersMemberItem {
 interface MatrixCellData {
   subscriptionId: string;
   subscriptionName: string;
+  providerId: string;
   subscriptionPlan: string;
   currency: string;
   apiEquivCurrency: string;
@@ -58,6 +60,7 @@ interface MatrixCellData {
 interface MatrixRow {
   subscriptionId: string;
   subscriptionName: string;
+  providerId: string;
   subscriptionPlan: string;
   currency: string;
   apiEquivCurrency: string;
@@ -142,6 +145,7 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
     type RawSubEntry = {
       id: string;
       name: string;
+      providerId: string;
       plan: string;
       currency: string;
       apiEquivCurrency: string;
@@ -217,6 +221,7 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
         rawSubs.push({
           id: s.id,
           name: s.name,
+          providerId: s.provider_id,
           plan: s.plan_name,
           currency: cur,
           apiEquivCurrency: apiCur,
@@ -318,6 +323,7 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
         rawSubs.push({
           id: s.subscription.id,
           name: s.subscription.name,
+          providerId: s.subscription.providerId,
           plan: s.subscription.planName,
           currency: cur,
           apiEquivCurrency: 'USD',
@@ -362,6 +368,7 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
         cells[col.id] = {
           subscriptionId: rs.id,
           subscriptionName: rs.name,
+          providerId: rs.providerId,
           subscriptionPlan: rs.plan,
           currency: rs.currency,
           apiEquivCurrency: rs.apiEquivCurrency,
@@ -416,6 +423,7 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
         cells.__others__ = {
           subscriptionId: rs.id,
           subscriptionName: rs.name,
+          providerId: rs.providerId,
           subscriptionPlan: rs.plan,
           currency: rs.currency,
           apiEquivCurrency: rs.apiEquivCurrency,
@@ -443,6 +451,7 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
       return {
         subscriptionId: rs.id,
         subscriptionName: rs.name,
+        providerId: rs.providerId,
         subscriptionPlan: rs.plan,
         currency: rs.currency,
         apiEquivCurrency: rs.apiEquivCurrency,
@@ -601,13 +610,18 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
                         className="cpa-matrix-sub-btn"
                         onClick={() => openSubscription(row.subscriptionId)}
                       >
-                        <Text variant="body-2" ellipsis>{row.subscriptionName}</Text>
-                        <Text variant="caption-2" color="secondary" ellipsis>
-                          {row.subscriptionPlan} · {row.currency}
-                          {consumerFiltered
-                            ? ` · Whole seat ${formatMicrosCurrency(row.wholeSeatActualMicros, row.currency)}`
-                            : ''}
-                        </Text>
+                        <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+                          <ProviderLogo provider={row.providerId} size={18} />
+                          <Flex direction="column" style={{ minWidth: 0 }}>
+                            <Text variant="body-2" ellipsis>{row.subscriptionName}</Text>
+                            <Text variant="caption-2" color="secondary" ellipsis>
+                              {row.subscriptionPlan} · {row.currency}
+                              {consumerFiltered
+                                ? ` · Whole seat ${formatMicrosCurrency(row.wholeSeatActualMicros, row.currency)}`
+                                : ''}
+                            </Text>
+                          </Flex>
+                        </Flex>
                       </button>
                     </th>
                     {allColKeys.map((col) => {
@@ -648,6 +662,7 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
                                 {
                                   subscriptionId: row.subscriptionId,
                                   subscriptionName: row.subscriptionName,
+                                  providerId: row.providerId,
                                   subscriptionPlan: row.subscriptionPlan,
                                   currency: row.currency,
                                   apiEquivCurrency: row.apiEquivCurrency,
@@ -785,11 +800,14 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
                       }))
                     }
                   >
-                    <Flex direction="column" gap="spacing-half" style={{ minWidth: 0, textAlign: 'left' }}>
-                      <Text variant="body-2" ellipsis>{row.subscriptionName}</Text>
-                      <Text variant="caption-2" color="secondary" ellipsis>
-                        {row.subscriptionPlan} · {row.currency}
-                      </Text>
+                    <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0, textAlign: 'left' }}>
+                      <ProviderLogo provider={row.providerId} size={18} />
+                      <Flex direction="column" gap="spacing-half" style={{ minWidth: 0, textAlign: 'left' }}>
+                        <Text variant="body-2" ellipsis>{row.subscriptionName}</Text>
+                        <Text variant="caption-2" color="secondary" ellipsis>
+                          {row.subscriptionPlan} · {row.currency}
+                        </Text>
+                      </Flex>
                     </Flex>
                     <Flex alignItems="center" gap="spacing-2">
                       <Text variant="subheader-1" className="cpa-mono">
@@ -854,10 +872,13 @@ export const SubscriptionHarnessMatrix: React.FC = () => {
         >
           <div className="cpa-drawer" onClick={(e) => e.stopPropagation()}>
             <div className="cpa-drawer-header">
-              <Flex direction="column" gap="spacing-half">
-                <Text variant="subheader-2">
-                  {selectedCell.subscriptionName} × {selectedCell.harnessLabel}
-                </Text>
+              <Flex direction="column" gap="spacing-half" style={{ minWidth: 0 }}>
+                <Flex alignItems="center" gap="spacing-2" style={{ minWidth: 0 }}>
+                  <ProviderLogo provider={selectedCell.providerId} size={20} />
+                  <Text variant="subheader-2" ellipsis>
+                    {selectedCell.subscriptionName} × {selectedCell.harnessLabel}
+                  </Text>
+                </Flex>
                 <Flex alignItems="center" gap="spacing-1" wrap="wrap">
                   <Label size="xs" theme="info">{selectedCell.subscriptionPlan}</Label>
                   <Label size="xs" theme={selectedCell.allocationStatus === 'finalised' ? 'success' : 'info'}>
