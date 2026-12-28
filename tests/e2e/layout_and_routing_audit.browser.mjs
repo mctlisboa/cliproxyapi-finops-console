@@ -324,7 +324,7 @@ async function run() {
             effective_enabled: true,
             runtime_generation: 42,
             runtime_priority: 5,
-            management_routes: [{ method: 'GET', path: '/subscription-routing' }],
+            management_routes: [{ method: 'GET', path: '/v0/management/subscription-routing' }],
             supports_quota: true,
             metadata: { name: 'Node AO quota scheduler', version: '1.1.0' },
           },
