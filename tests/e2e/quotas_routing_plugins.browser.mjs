@@ -603,6 +603,10 @@ async function main() {
       if (proxyInput && ${JSON.stringify(proxyUrl != null)}) setVal(proxyInput, ${JSON.stringify(proxyUrl ?? '')});
       if (analyticsInput && ${JSON.stringify(analyticsUrl != null)}) setVal(analyticsInput, ${JSON.stringify(analyticsUrl ?? '')});
       if (keyInput && ${JSON.stringify(mgmtKey != null)}) setVal(keyInput, ${JSON.stringify(mgmtKey ?? '')});
+      // 01.2: Opt into per-tab session credential retention when verifying reload persistence
+      const keepLabel = Array.from(document.querySelectorAll('label')).find(l => l.textContent.includes('Keep session in this tab'));
+      const keepCb = keepLabel?.querySelector('input[type="checkbox"]');
+      if (keepCb && !keepCb.checked) keepCb.click();
     })()`);
     await sleep(150);
     await cdp.evalJS(`(() => {
@@ -667,7 +671,11 @@ async function main() {
     await cdp.evalJS(`Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Refresh')?.click()`);
     await cdp.waitForText('Failed to load plugin inventory');
 
-    // 4. Browser Back / Forward navigation history (#/plugins -> back -> #/quota -> back -> #/routing -> forward -> #/quota)
+    // 4. Browser Back / Forward navigation history (#/plugin-pages/custom-ui/0 -> back -> #/plugins -> back -> #/quota -> back -> #/routing -> forward -> #/quota)
+    assert.equal(await cdp.evalJS('window.location.hash'), '#/plugin-pages/custom-ui/0');
+    await cdp.evalJS('window.history.back()');
+    await sleep(200);
+    assert.equal(await cdp.evalJS('window.location.hash'), '#/plugins');
     await cdp.evalJS('window.history.back()');
     await cdp.waitForText('Remaining Quotas by Seat');
     assert.equal(await cdp.evalJS('window.location.hash'), '#/quota');

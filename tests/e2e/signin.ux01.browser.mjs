@@ -575,14 +575,14 @@ async function run() {
     console.log('[UX-01 10/14] Management-only -> invalid replacement preserved -> Settings upgrade to Full access...');
     await cdp.clickText('Continue with management only');
     await cdp.waitForText('Connected in management-only mode');
-    await cdp.waitForText('Provider Inventory & Token Semantics');
+    await cdp.waitForText('CLIProxyAPI Management Overview');
     const lsRaw = await cdp.eval(`localStorage.getItem('cpa_console_conn') || ''`);
     assert.ok(!lsRaw.includes(mock.state.validKey), 'SECURITY FAILURE: management key found in localStorage');
     await cdp.screenshot('07-management-only-access-1440.png');
 
     // Navigate to Settings via contextual banner CTA
     await cdp.clickText('Configure analytics');
-    await cdp.waitForText('Settings, Backup & Rollback');
+    await cdp.waitForText('Settings, Backup & Portability');
 
     // Try saving an INVALID replacement analytics URL -> must fail AND preserve working management-only connection!
     await cdp.setInputById('cpa-settings-analytics-url', `http://127.0.0.1:${UNREACHABLE_PORT}`);
@@ -593,12 +593,12 @@ async function run() {
 
     // Verify management functionality still works after rejected replacement
     await cdp.clickText('Providers');
-    await cdp.waitForText('Provider Inventory & Token Semantics');
+    await cdp.waitForText('AI Provider Workbench & Quick Start');
 
     // Now recover analytics service and upgrade Management-only -> Full access in Settings without logout/refresh!
     mock.state.analyticsMode = 'ok';
     await cdp.clickText('Settings & Backup');
-    await cdp.waitForText('Settings, Backup & Rollback');
+    await cdp.waitForText('Settings, Backup & Portability');
     await cdp.setInputById('cpa-settings-analytics-url', MOCK_URL);
     await cdp.setInputById('cpa-settings-analytics-token', mock.state.validAnalyticsTok);
     await cdp.clickText('Save & Test Connection');
@@ -628,7 +628,7 @@ async function run() {
     // Open Settings via contextual banner CTA, bring proxy online, test invalid key first!
     mock.state.proxyMode = 'ok';
     await cdp.clickText('Configure proxy');
-    await cdp.waitForText('Settings, Backup & Rollback');
+    await cdp.waitForText('Settings, Backup & Portability');
     await cdp.setInputById('cpa-settings-mgmt-key', 'wrong-upgrade-key');
     await cdp.clickText('Save & Test Connection');
     await cdp.waitForText('Connection validation failed');
@@ -642,7 +642,7 @@ async function run() {
     await cdp.waitForText('Full access');
     // Proxy management routes immediately appear and work!
     await cdp.clickText('Providers');
-    await cdp.waitForText('Provider Inventory & Token Semantics');
+    await cdp.waitForText('AI Provider Workbench & Quick Start');
     await cdp.clickText('Sign Out');
     await cdp.waitForText('Sign in to CLIProxyAPI');
 

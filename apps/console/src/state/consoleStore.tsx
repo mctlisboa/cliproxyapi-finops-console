@@ -57,9 +57,10 @@ import {
   parseHashRoute,
   routeToHash,
   type ParsedHashRoute,
+  type PluginViewTab,
 } from '../utils/hashRouting';
 
-export type { AccessMode, DiscoverySource };
+export type { AccessMode, DiscoverySource, PluginViewTab };
 export type ConsoleRoute =
   | 'overview'
   | 'live'
@@ -74,15 +75,20 @@ export type ConsoleRoute =
   | 'requests'
   | 'routing'
   | 'providers'
+  | 'quick-start'
   | 'credentials'
+  | 'oauth'
+  | 'oauth-excluded'
+  | 'oauth-model-alias'
+  | 'api-keys'
   | 'plugins'
   | 'pricing'
   | 'config'
   | 'logs'
+  | 'system'
   | 'settings';
 
 const ANALYTICS_ONLY_ROUTES: ReadonlySet<ConsoleRoute> = new Set([
-  'overview',
   'live',
   'subscriptions',
   'subscription-detail',
@@ -98,9 +104,15 @@ const ANALYTICS_ONLY_ROUTES: ReadonlySet<ConsoleRoute> = new Set([
 const MANAGEMENT_ONLY_ROUTES: ReadonlySet<ConsoleRoute> = new Set([
   'routing',
   'providers',
+  'quick-start',
+  'oauth',
+  'oauth-excluded',
+  'oauth-model-alias',
+  'api-keys',
   'plugins',
   'config',
   'logs',
+  'system',
 ]);
 
 export function isRouteAllowedForAccessMode(route: ConsoleRoute, accessMode: AccessMode): boolean {
@@ -114,8 +126,8 @@ export function isRouteAllowedForAccessMode(route: ConsoleRoute, accessMode: Acc
   return true;
 }
 
-export function defaultRouteForAccessMode(accessMode: AccessMode): ConsoleRoute {
-  return accessMode === 'management_only' ? 'providers' : 'overview';
+export function defaultRouteForAccessMode(_accessMode: AccessMode): ConsoleRoute {
+  return 'overview';
 }
 
 export type OverviewLens = 'operations' | 'finops';
@@ -367,7 +379,13 @@ export interface ConsoleContextValue {
   openHarness: (id: string) => void;
   selectedPluginId: string | null;
   selectedPluginMenuIndex: number | null;
+  selectedPluginView: PluginViewTab;
+  setSelectedPluginView: (view: PluginViewTab) => void;
+  openPluginPage: (pluginId: string, menuIndex: number) => void;
   clearSelectedPluginPage: () => void;
+  selectedLogRequestId: string | null;
+  openLogForRequest: (requestId: string) => void;
+  clearSelectedLogRequestId: () => void;
 
   theme: ThemeMode;
   setTheme: (t: ThemeMode) => void;
@@ -381,6 +399,8 @@ export interface ConsoleContextValue {
   backgroundAnalyticsError: string | null;
   rememberServer: boolean;
   setRememberServer: (remember: boolean) => void;
+  keepSessionCredentials: boolean;
+  setKeepSessionCredentials: (keep: boolean) => void;
   connectionVersion: number;
   isReturningServer: boolean;
   hasConfiguredServer: boolean;
@@ -392,6 +412,7 @@ export interface ConsoleContextValue {
       | boolean
       | {
           rememberUrls?: boolean;
+          keepCredentialsInTab?: boolean;
           accessMode?: Exclude<AccessMode, 'demo'>;
           initialCaps?: ManagementCapabilities | null;
           initialHealth?: AnalyticsHealthResponse | null;
@@ -400,7 +421,7 @@ export interface ConsoleContextValue {
   ) => void;
   updateLiveConnection: (
     nextConn: ConnectionConfig,
-    options?: { rememberUrls?: boolean; signal?: AbortSignal }
+    options?: { rememberUrls?: boolean; keepCredentialsInTab?: boolean; signal?: AbortSignal }
   ) => Promise<ConnectionUpdateResult>;
   enterSyntheticPreview: () => void;
   exitDemo: () => void;
@@ -524,6 +545,12 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [selectedPluginMenuIndex, setSelectedPluginMenuIndex] = useState<number | null>(
     initialParsedHash?.pluginMenuIndex ?? null
   );
+  const [selectedPluginView, setSelectedPluginViewState] = useState<PluginViewTab>(
+    initialParsedHash?.pluginView ?? 'installed'
+  );
+  const [selectedLogRequestId, setSelectedLogRequestId] = useState<string | null>(
+    initialParsedHash?.requestId ?? null
+  );
 
   const [theme, setTheme] = useState<ThemeMode>('dark');
   const [overviewLens, setOverviewLens] = useState<OverviewLens>('operations');
@@ -534,6 +561,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setSelectedPluginMenuIndex(null);
   }, []);
 
+  const clearSelectedLogRequestId = useCallback(() => {
+    setSelectedLogRequestId(null);
+  }, []);
+
   const syncWindowHash = useCallback(
     (
       nextRoute: ConsoleRoute,
@@ -542,6 +573,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         harnessId?: string | null;
         pluginId?: string | null;
         pluginMenuIndex?: number | null;
+        pluginView?: PluginViewTab | null;
+        requestId?: string | null;
       },
       replace = false
     ) => {
@@ -557,14 +590,55 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     []
   );
 
+  const setSelectedPluginView = useCallback(
+    (view: PluginViewTab) => {
+      setSelectedPluginViewState(view);
+      setSelectedPluginId(null);
+      setSelectedPluginMenuIndex(null);
+      if (authenticated && route === 'plugins') {
+        syncWindowHash('plugins', { pluginView: view });
+      }
+    },
+    [authenticated, route, syncWindowHash]
+  );
+
+  const openPluginPage = useCallback(
+    (pluginId: string, menuIndex: number) => {
+      setSelectedPluginViewState('installed');
+      setSelectedPluginId(pluginId);
+      setSelectedPluginMenuIndex(menuIndex);
+      setRouteState('plugins');
+      if (authenticated) {
+        syncWindowHash('plugins', { pluginId, pluginMenuIndex: menuIndex });
+      }
+    },
+    [authenticated, syncWindowHash]
+  );
+
+  const openLogForRequest = useCallback(
+    (requestId: string) => {
+      setSelectedLogRequestId(requestId);
+      setRouteState('logs');
+      if (authenticated) {
+        syncWindowHash('logs', { requestId });
+      }
+    },
+    [authenticated, syncWindowHash]
+  );
+
   const applyParsedHash = useCallback(
     (parsed: ParsedHashRoute, mode: AccessMode, allowDisallowedForNotice: boolean) => {
       if (parsed.subscriptionId) setSelectedSubscriptionId(parsed.subscriptionId);
       if (parsed.harnessId) setSelectedHarnessId(parsed.harnessId);
+      if (parsed.pluginView) setSelectedPluginViewState(parsed.pluginView);
       if (parsed.pluginId) {
         setSelectedPluginId(parsed.pluginId);
         setSelectedPluginMenuIndex(parsed.pluginMenuIndex ?? null);
+      } else if (parsed.route === 'plugins') {
+        setSelectedPluginId(null);
+        setSelectedPluginMenuIndex(null);
       }
+      if (parsed.requestId) setSelectedLogRequestId(parsed.requestId);
       if (isRouteAllowedForAccessMode(parsed.route, mode) || allowDisallowedForNotice) {
         setRouteState(parsed.route);
       } else {
@@ -645,6 +719,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (savedPref === '1') return true;
     return true;
   });
+  const [keepSessionCredentials, setKeepSessionCredentialsState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.sessionStorage.getItem('cpa_console_keep_creds') === '1';
+  });
   const setRememberServer = useCallback((remember: boolean) => {
     setRememberServerState(remember);
     if (typeof window !== 'undefined') {
@@ -652,6 +730,19 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!remember) {
         window.localStorage.removeItem('cpa_console_conn');
         setIsReturningServer(false);
+      }
+    }
+  }, []);
+  const setKeepSessionCredentials = useCallback((keep: boolean) => {
+    setKeepSessionCredentialsState(keep);
+    if (typeof window !== 'undefined') {
+      if (keep) {
+        window.sessionStorage.setItem('cpa_console_keep_creds', '1');
+      } else {
+        window.sessionStorage.removeItem('cpa_console_keep_creds');
+        window.sessionStorage.removeItem('cpa_mgmt_key');
+        window.sessionStorage.removeItem('cpa_analytics_tok');
+        window.sessionStorage.removeItem('cpa_console_authed');
       }
     }
   }, []);
@@ -718,9 +809,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setConnectionVersion((v) => v + 1);
   }, []);
 
-  const setConnection = useCallback((next: ConnectionConfig, rememberUrls?: boolean) => {
+  const setConnection = useCallback((next: ConnectionConfig, rememberUrls?: boolean, keepCreds?: boolean) => {
     const shouldRemember = rememberUrls ?? rememberServer;
+    const shouldKeepCreds = keepCreds ?? keepSessionCredentials;
     setRememberServerState(shouldRemember);
+    setKeepSessionCredentialsState(shouldKeepCreds);
     setConnectionState(next);
     if (typeof window !== 'undefined') {
       window.sessionStorage.setItem('cpa_console_remember_server', shouldRemember ? '1' : '0');
@@ -741,10 +834,18 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         window.localStorage.removeItem('cpa_console_conn');
         setIsReturningServer(false);
       }
-      window.sessionStorage.setItem('cpa_mgmt_key', next.proxyMgmtKey);
-      window.sessionStorage.setItem('cpa_analytics_tok', next.analyticsToken);
+      // 01.2: Only persist credentials in per-tab sessionStorage when explicitly opted in!
+      if (shouldKeepCreds) {
+        window.sessionStorage.setItem('cpa_console_keep_creds', '1');
+        window.sessionStorage.setItem('cpa_mgmt_key', next.proxyMgmtKey);
+        window.sessionStorage.setItem('cpa_analytics_tok', next.analyticsToken);
+      } else {
+        window.sessionStorage.removeItem('cpa_console_keep_creds');
+        window.sessionStorage.removeItem('cpa_mgmt_key');
+        window.sessionStorage.removeItem('cpa_analytics_tok');
+      }
     }
-  }, [rememberServer]);
+  }, [rememberServer, keepSessionCredentials]);
 
   const createAbortableFetch = useCallback((extraSignal?: AbortSignal): typeof fetch => {
     return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -970,6 +1071,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         | boolean
         | {
             rememberUrls?: boolean;
+            keepCredentialsInTab?: boolean;
             accessMode?: Exclude<AccessMode, 'demo'>;
             initialCaps?: ManagementCapabilities | null;
             initialHealth?: AnalyticsHealthResponse | null;
@@ -987,6 +1089,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const currentEpoch = sessionEpochRef.current;
 
       const rememberUrls = typeof options === 'boolean' ? options : (options?.rememberUrls ?? rememberServer);
+      const keepCreds =
+        typeof options === 'object' && options?.keepCredentialsInTab !== undefined
+          ? options.keepCredentialsInTab
+          : keepSessionCredentials;
       const nextAccess: Exclude<AccessMode, 'demo'> =
         typeof options === 'object' && options?.accessMode ? options.accessMode : 'full';
       const serverChanged =
@@ -999,7 +1105,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (serverChanged) {
         clearServerScopedData();
       }
-      setConnection(nextConn, rememberUrls);
+      setConnection(nextConn, rememberUrls, keepCreds);
       setDataMode('live');
       setAccessMode(nextAccess);
       setBackgroundAnalyticsError(null);
@@ -1049,7 +1155,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         syncWindowHash(def, undefined, true);
       }
       if (typeof window !== 'undefined') {
-        window.sessionStorage.setItem('cpa_console_authed', '1');
+        if (keepCreds) {
+          window.sessionStorage.setItem('cpa_console_authed', '1');
+        } else {
+          window.sessionStorage.removeItem('cpa_console_authed');
+        }
         window.sessionStorage.setItem('cpa_console_mode', 'live');
         window.sessionStorage.setItem('cpa_console_access_mode', nextAccess);
       }
@@ -1099,13 +1209,13 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setAnalyticsDiscoveryPending(false);
       }
     },
-    [setConnection, setDataMode, setAccessMode]
+    [setConnection, setDataMode, setAccessMode, keepSessionCredentials, rememberServer, connection.proxyBaseUrl, connection.analyticsBaseUrl, connection.proxyMgmtKey, connection.analyticsToken, clearServerScopedData, applyParsedHash, syncWindowHash]
   );
 
   const updateLiveConnection = useCallback(
     async (
       nextConn: ConnectionConfig,
-      options?: { rememberUrls?: boolean; signal?: AbortSignal }
+      options?: { rememberUrls?: boolean; keepCredentialsInTab?: boolean; signal?: AbortSignal }
     ): Promise<ConnectionUpdateResult> => {
       settingsAbortRef.current?.abort();
       const controller = new AbortController();
@@ -1275,7 +1385,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
 
         const effectiveRemember = options?.rememberUrls ?? rememberServer;
-        setConnection(committedConn, effectiveRemember);
+        const effectiveKeepCreds = options?.keepCredentialsInTab ?? keepSessionCredentials;
+        setConnection(committedConn, effectiveRemember, effectiveKeepCreds);
         setDataMode('live');
         setAccessMode(nextAccessMode);
         setMgmtCaps(proxyOk ? pRes.capabilities : null);
@@ -1284,7 +1395,11 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setLiveStale(false);
         setAuthenticated(true);
         if (typeof window !== 'undefined') {
-          window.sessionStorage.setItem('cpa_console_authed', '1');
+          if (effectiveKeepCreds) {
+            window.sessionStorage.setItem('cpa_console_authed', '1');
+          } else {
+            window.sessionStorage.removeItem('cpa_console_authed');
+          }
           window.sessionStorage.setItem('cpa_console_mode', 'live');
           window.sessionStorage.setItem('cpa_console_access_mode', nextAccessMode);
         }
@@ -1336,6 +1451,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       connection.proxyBaseUrl,
       connection.serverName,
       rememberServer,
+      keepSessionCredentials,
       setAccessMode,
       setConnection,
       setDataMode,
@@ -1414,6 +1530,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setConnectionState((prev) => ({ ...prev, proxyMgmtKey: '', analyticsToken: '' }));
     if (typeof window !== 'undefined') {
       window.sessionStorage.removeItem('cpa_console_authed');
+      window.sessionStorage.removeItem('cpa_console_keep_creds');
       window.sessionStorage.removeItem('cpa_console_mode');
       window.sessionStorage.removeItem('cpa_console_access_mode');
       window.sessionStorage.removeItem('cpa_console_pending_hash');
@@ -1470,7 +1587,13 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     openHarness,
     selectedPluginId,
     selectedPluginMenuIndex,
+    selectedPluginView,
+    setSelectedPluginView,
+    openPluginPage,
     clearSelectedPluginPage,
+    selectedLogRequestId,
+    openLogForRequest,
+    clearSelectedLogRequestId,
     theme,
     setTheme,
     overviewLens,
@@ -1483,6 +1606,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     backgroundAnalyticsError,
     rememberServer,
     setRememberServer,
+    keepSessionCredentials,
+    setKeepSessionCredentials,
     connectionVersion,
     isReturningServer,
     hasConfiguredServer,

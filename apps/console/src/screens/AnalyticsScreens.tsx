@@ -413,6 +413,9 @@ export const RequestExplorerScreen: React.FC = () => {
     liveRequests,
     syntheticSnapshot,
     globalSearch,
+    openLogForRequest,
+    mgmtCaps,
+    accessMode,
   } = useConsole();
   const [query, setQuery] = useState(globalSearch);
   const [statusFilter, setStatusFilter] = useState('all');
@@ -674,9 +677,24 @@ export const RequestExplorerScreen: React.FC = () => {
                 <Text variant="subheader-2">Request Forensic Detail</Text>
                 <Text variant="caption-2" className="cpa-mono" color="secondary">{String(selected.request_id ?? '')}</Text>
               </Flex>
-              <Button view="flat" size="s" onClick={() => setSelected(null)} aria-label="Close drawer">
-                <Icon data={Xmark} size={16} />
-              </Button>
+              <Flex alignItems="center" gap="spacing-1">
+                {Boolean(selected.request_id) && accessMode !== 'analytics_only' && mgmtCaps && (
+                  <Button
+                    view="outlined"
+                    size="xs"
+                    onClick={() => {
+                      const reqId = String(selected.request_id ?? '');
+                      setSelected(null);
+                      openLogForRequest(reqId);
+                    }}
+                  >
+                    Inspect Proxy Log
+                  </Button>
+                )}
+                <Button view="flat" size="s" onClick={() => setSelected(null)} aria-label="Close drawer">
+                  <Icon data={Xmark} size={16} />
+                </Button>
+              </Flex>
             </div>
             <div className="cpa-drawer-body">
               <div className="cpa-kv-grid">

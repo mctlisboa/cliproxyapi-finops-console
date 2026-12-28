@@ -77,8 +77,9 @@ export function formatWindowHeading(windowKind: string): { label: string; shortL
 }
 
 export function normalizeQuotaWindow(
-  q: QuotaSnapshotDTO,
-  nowMs = Date.now()
+  q: QuotaSnapshotDTO & { received_at_ms?: number },
+  nowMs = Date.now(),
+  receivedAtMs?: number
 ): NormalizedQuotaWindow {
   const remainingPct = computeRemainingPct(q);
   const utilizationPct =
@@ -91,10 +92,31 @@ export function normalizeQuotaWindow(
       ? Math.round((100 - remainingPct) * 100) / 100
       : null;
 
-  const ageMs =
-    typeof q.age_ms === 'number' && Number.isFinite(q.age_ms) && q.age_ms >= 0
-      ? q.age_ms
-      : Math.max(0, nowMs - q.observed_at_ms);
+  // 09.1: Always advance reading age as nowMs progresses on an open tab!
+  // Anchor server-reported age_ms to receipt time when available, and fall back to
+  // max(age_ms, nowMs - observed_at_ms) so a fixed server age_ms never freezes freshness.
+  const anchorReceivedMs =
+    typeof receivedAtMs === 'number' && Number.isFinite(receivedAtMs)
+      ? receivedAtMs
+      : typeof q.received_at_ms === 'number' && Number.isFinite(q.received_at_ms)
+      ? q.received_at_ms
+      : null;
+  const observedDeltaMs =
+    typeof q.observed_at_ms === 'number' && Number.isFinite(q.observed_at_ms)
+      ? Math.max(0, nowMs - q.observed_at_ms)
+      : 0;
+  const serverAgeMs =
+    typeof q.age_ms === 'number' && Number.isFinite(q.age_ms) && q.age_ms >= 0 ? q.age_ms : null;
+
+  let ageMs: number;
+  if (serverAgeMs !== null && anchorReceivedMs !== null) {
+    ageMs = Math.max(0, serverAgeMs + Math.max(0, nowMs - anchorReceivedMs));
+  } else if (serverAgeMs !== null) {
+    ageMs = Math.max(serverAgeMs, observedDeltaMs);
+  } else {
+    ageMs = observedDeltaMs;
+  }
+
   const isExpired =
     q.resets_at_ms != null ? q.resets_at_ms <= nowMs : Boolean(q.is_expired);
   const isStale = !isExpired && (ageMs > QUOTA_STALE_AFTER_MS || Boolean(q.is_stale));

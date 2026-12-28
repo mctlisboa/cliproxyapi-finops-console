@@ -22,6 +22,7 @@ import type { AllocationMethod } from '@cliproxy-finops/synthetic-data';
 import { ConsoleChart, ConsoleTable, ProvenanceLabel, StateNotice } from '@cliproxy-finops/ui';
 import { formatCompactNumber, formatMicrosCurrency, formatMicrosUsd, formatPercent } from '@cliproxy-finops/pricing';
 import { SubscriptionHarnessMatrix } from '../components/SubscriptionHarnessMatrix';
+import { LiveProxyOverviewPanel } from '../components/LiveProxyOverviewPanel';
 import { useConsole, type OverviewLens } from '../state/consoleStore';
 import {
   formatCountdown,
@@ -699,6 +700,11 @@ export const OverviewScreen: React.FC = () => {
     return items;
   }, [metrics, rankedQuotas.constrained, hasManagement, setRoute, openSubscription]);
 
+  // 02.1: Management-only Overview dashboard — never hides proxy state or fabricates $0 historical costs!
+  if (dataMode === 'live' && accessMode === 'management_only') {
+    return <LiveProxyOverviewPanel standalone />;
+  }
+
   if (dataMode === 'live' && liveLoading && !liveSummary) {
     return <StateNotice kind="loading" title="Loading Live Telemetry" description="Fetching reconciled metrics from the independent Analytics Service..." />;
   }
@@ -1159,6 +1165,7 @@ export const OverviewScreen: React.FC = () => {
               />
             </div>
           </div>
+          {dataMode === 'live' && hasManagement && <LiveProxyOverviewPanel />}
         </>
       ) : (
         <>

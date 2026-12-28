@@ -481,10 +481,12 @@ export interface ManagementCapabilities {
   apiVersion: ApiVersion;
   baseUrl: string;
   serverVersion: string | null;
+  serverCommit?: string | null;
   buildDate: string | null;
   supportsPlugin: boolean;
   homeModeDetected: boolean;
   v0DeprecationWarning: boolean;
+  supportedOperations?: Record<string, boolean>;
 }
 
 export interface PluginConfigField {
@@ -532,6 +534,37 @@ export interface PluginListEntry {
   configFields: PluginConfigField[];
   menus: PluginMenu[];
   metadata: PluginMetadata | null;
+}
+
+export interface PortableRegistryBundleDTO {
+  schema_version: 1;
+  exported_at?: string;
+  scope?: 'subscriptions' | 'pricing' | 'both';
+  excluded_metadata?: string[];
+  subscriptions?: SubscriptionDTO[];
+  pricing_schedules?: PricingScheduleDTO[];
+}
+
+export interface PortableImportRecordError {
+  kind: 'bundle' | 'subscription' | 'pricing';
+  index: number;
+  id?: string;
+  field?: string;
+  error: string;
+}
+
+export interface PortableImportResponseDTO {
+  ok: boolean;
+  dry_run: boolean;
+  valid: boolean;
+  rolled_back: boolean;
+  subscriptions_added: number;
+  subscriptions_updated: number;
+  subscriptions_unchanged: number;
+  pricing_added: number;
+  pricing_unchanged: number;
+  errors: PortableImportRecordError[];
+  warnings: string[];
 }
 
 export interface PluginListResponse {

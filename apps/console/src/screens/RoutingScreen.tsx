@@ -18,7 +18,6 @@ import {
   BranchesRight,
   CircleCheck,
   Puzzle,
-  ShieldCheck,
   TriangleExclamation,
 } from '@gravity-ui/icons';
 import type { PluginListEntry } from '@cliproxy-finops/analytics-contracts';
@@ -30,11 +29,13 @@ import {
   extractConfiguredPluginConfigs,
   groupMembersByPriority,
   previewRouteForModel,
+  type CatalogStatus,
   type RoutingBoard,
   type RoutingMember,
   type RoutingSettings,
   type RoutingStrategy,
 } from '../utils/routingBoard';
+import { extractConfiguredProviderGroups, serializeProviderGroupsForWire, type ProviderFamilyId } from '../utils/providerConfig';
 
 function formatCooldownRemaining(ms: number): string {
   const sec = Math.ceil(ms / 1000);
@@ -44,11 +45,30 @@ function formatCooldownRemaining(ms: number): string {
   return `${Math.floor(min / 60)}h ${min % 60}m`;
 }
 
+async function runBounded<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let idx = 0;
+  const worker = async () => {
+    while (idx < items.length) {
+      const i = idx++;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
+  return out;
+}
+
 export const RoutingScreen: React.FC = () => {
   const { dataMode, mgmtAdapter, mgmtCaps, connectionVersion, setRoute } = useConsole();
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pluginLoadError, setPluginLoadError] = useState<string | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
   const [partialApplyReport, setPartialApplyReport] = useState<{
     applied: string[];
     failedTarget: string;
@@ -56,9 +76,12 @@ export const RoutingScreen: React.FC = () => {
     skipped: string[];
   } | null>(null);
   const [loadedConfigFingerprint, setLoadedConfigFingerprint] = useState<string | null>(null);
+  const [rawConfig, setRawConfig] = useState<Record<string, unknown> | null>(null);
+  const [configEtag, setConfigEtag] = useState<string | null>(null);
   const [board, setBoard] = useState<RoutingBoard | null>(null);
   const [draftSettings, setDraftSettings] = useState<RoutingSettings | null>(null);
   const [draftPriorities, setDraftPriorities] = useState<Record<string, number>>({});
+  // Keyed by `${memberKey}::${weightIndex}` so multi-key compat groups can edit each key weight independently (10.3)!
   const [draftWeights, setDraftWeights] = useState<Record<string, number | null>>({});
   const [plugins, setPlugins] = useState<PluginListEntry[]>([]);
   const [pluginConfigs, setPluginConfigs] = useState<Record<string, Record<string, unknown>>>({});
@@ -68,6 +91,12 @@ export const RoutingScreen: React.FC = () => {
   const [notice, setNotice] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
+  // 10.4: Explicit confirmed operational resets (never executed on load)
+  const [confirmClearAffinityOpen, setConfirmClearAffinityOpen] = useState(false);
+  const [confirmResetCooldownOpen, setConfirmResetCooldownOpen] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+
+  // Tick every 5s so expired cooldowns release automatically without reload (10.1)
   useEffect(() => {
     const t = setInterval(() => setNowMs(Date.now()), 5_000);
     return () => clearInterval(t);
@@ -75,48 +104,53 @@ export const RoutingScreen: React.FC = () => {
 
   const loadBoard = useCallback(async () => {
     if (dataMode !== 'live') {
-      // Synthetic preview board (read-only)
-      const syntheticBoard = buildRoutingBoard(
-        {
-          routing: {
-            strategy: 'weighted-round-robin',
-            'session-affinity': true,
-            retry: { 'request-retry': 2, 'max-retry-credentials': 3 },
-          },
-          'api-keys': {
-            claude: [
-              {
-                name: 'Anthropic Enterprise Pool',
-                'base-url': 'https://api.anthropic.com',
-                priority: 10,
-                keys: [{ 'api-key': 'sk-ant-demo-0001', weight: 3 }],
-              },
-            ],
-          },
+      const syntheticRaw = {
+        routing: {
+          strategy: 'weighted-round-robin',
+          'session-affinity': true,
+          retry: { 'request-retry': 2, 'max-retry-credentials': 3 },
         },
-        [
-          {
-            name: 'claude-max-01.json',
-            type: 'claude',
-            email: 'ops-seat-01@example.com',
-            priority: 20,
-            weight: 2,
-          },
-          {
-            name: 'codex-team-01.json',
-            type: 'codex',
-            email: 'codex-seat-01@example.com',
-            priority: 10,
-            weight: 1,
-          },
-        ]
-      );
+        'api-keys': {
+          claude: [
+            {
+              name: 'Anthropic Enterprise Pool',
+              'base-url': 'https://api.anthropic.com',
+              priority: 10,
+              models: [{ name: 'claude-sonnet-4-6' }, { name: 'claude-opus-4-6' }],
+              keys: [{ 'api-key': 'sk-ant-demo-0001', weight: 3 }],
+            },
+          ],
+        },
+      };
+      const syntheticCreds = [
+        {
+          name: 'claude-max-01.json',
+          type: 'claude',
+          email: 'ops-seat-01@example.com',
+          priority: 20,
+          weight: 2,
+          models: ['claude-sonnet-4-6', 'claude-opus-4-6'],
+          cooldowns: [],
+        },
+        {
+          name: 'codex-team-01.json',
+          type: 'codex',
+          email: 'codex-seat-01@example.com',
+          priority: 10,
+          weight: 1,
+          models: ['gpt-5.3-codex'],
+          cooldowns: [],
+        },
+      ];
+      const syntheticBoard = buildRoutingBoard(syntheticRaw, syntheticCreds);
+      setRawConfig(syntheticRaw);
       setBoard(syntheticBoard);
       setDraftSettings(syntheticBoard.settings);
       setDraftPriorities({});
       setDraftWeights({});
       setPlugins([]);
       setPluginConfigs({});
+      setPluginLoadError(null);
       setError(null);
       setLoading(false);
       return;
@@ -131,28 +165,92 @@ export const RoutingScreen: React.FC = () => {
 
     setLoading(true);
     setError(null);
+    setPluginLoadError(null);
     try {
-      // Strictly READ-ONLY on load: GET /config, GET /credentials, GET /plugins
-      const [cfg, credsRes, pluginsRes] = await Promise.all([
-        mgmtAdapter.getConfig(),
+      // Strictly READ-ONLY on load: GET /config, GET /credentials, GET /plugins (independent error!)
+      const [cfgRes, credsRes, pluginsOutcome] = await Promise.all([
+        mgmtAdapter.getConfigWithMeta(),
         mgmtAdapter.listCredentials(),
-        mgmtAdapter.listPluginsNormalized().catch(() => ({
-          pluginsEnabled: false,
-          pluginsDir: 'plugins',
-          plugins: [] as PluginListEntry[],
-        })),
+        mgmtAdapter
+          .listPluginsNormalized()
+          .then((res) => ({ ok: true as const, res }))
+          .catch((err) => ({
+            ok: false as const,
+            error: err instanceof Error ? err.message : 'Unable to query /plugins',
+          })),
       ]);
-      const nextBoard = buildRoutingBoard(cfg, credsRes.files ?? []);
-      setLoadedConfigFingerprint(buildRoutingFingerprint(cfg, credsRes.files ?? []));
-      setBoard(nextBoard);
-      setDraftSettings(nextBoard.settings);
+
+      const cfg = cfgRes.data;
+      const files = credsRes.files ?? [];
+      setRawConfig(cfg);
+      setConfigEtag(cfgRes.etag);
+      setLoadedConfigFingerprint(buildRoutingFingerprint(cfg, files));
+      setPluginConfigs(extractConfiguredPluginConfigs(cfg));
+
+      if (pluginsOutcome.ok) {
+        setPlugins(pluginsOutcome.res.plugins);
+        setPluginLoadError(null);
+      } else {
+        setPlugins([]);
+        setPluginLoadError(pluginsOutcome.error);
+      }
+
+      // Build immediately so board renders fast, then enrich with bounded-concurrency catalogs (10.2)
+      const initialBoard = buildRoutingBoard(cfg, files);
+      setBoard(initialBoard);
+      setDraftSettings(initialBoard.settings);
       setDraftPriorities({});
       setDraftWeights({});
-      setPlugins(pluginsRes.plugins);
-      setPluginConfigs(extractConfiguredPluginConfigs(cfg));
+      setLoading(false);
+
+      // 10.2: Bounded-concurrency fetch of credential & channel model catalogs
+      const credNames = files
+        .map((f) => String(f.name ?? '').trim())
+        .filter(Boolean);
+      const families = Array.from(
+        new Set(
+          files
+            .map((f) => String(f.type ?? f.provider ?? '').trim().toLowerCase())
+            .filter(Boolean)
+        )
+      );
+      if (credNames.length > 0 || families.length > 0) {
+        setCatalogLoading(true);
+        try {
+          const credCatalog: Record<string, { models: string[]; status: CatalogStatus }> = {};
+          const chanCatalog: Record<string, { models: string[]; status: CatalogStatus }> = {};
+          await Promise.all([
+            runBounded(credNames.slice(0, 40), 4, async (name) => {
+              try {
+                const res = await mgmtAdapter.getCredentialModels(name);
+                const ids = (res.models ?? []).map((m) => String(m.id ?? '').trim()).filter(Boolean);
+                credCatalog[name] = { models: ids, status: ids.length > 0 ? 'loaded' : 'empty' };
+              } catch {
+                credCatalog[name] = { models: [], status: 'error' };
+              }
+            }),
+            runBounded(families, 4, async (fam) => {
+              try {
+                const res = await mgmtAdapter.getChannelModels(fam);
+                const ids = (res.models ?? []).map((m) => String(m.id ?? '').trim()).filter(Boolean);
+                chanCatalog[fam] = { models: ids, status: ids.length > 0 ? 'loaded' : 'empty' };
+              } catch {
+                chanCatalog[fam] = { models: [], status: 'error' };
+              }
+            }),
+          ]);
+          setBoard(
+            buildRoutingBoard(cfg, files, {
+              credentialModels: credCatalog,
+              channelModels: chanCatalog,
+            })
+          );
+        } finally {
+          setCatalogLoading(false);
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load CLIProxyAPI routing state');
-    } finally {
       setLoading(false);
     }
   }, [dataMode, mgmtAdapter, mgmtCaps]);
@@ -171,10 +269,10 @@ export const RoutingScreen: React.FC = () => {
     return board.members.map((m) => ({
       ...m,
       priority: draftPriorities[m.key] ?? m.priority,
-      weights:
-        draftWeights[m.key] !== undefined
-          ? m.weights.map((w, i) => (i === 0 ? { ...w, weight: draftWeights[m.key] } : w))
-          : m.weights,
+      weights: m.weights.map((w) => {
+        const wk = `${m.key}::${w.index}`;
+        return wk in draftWeights ? { ...w, weight: draftWeights[wk] } : w;
+      }),
     }));
   }, [board, draftPriorities, draftWeights]);
 
@@ -189,23 +287,25 @@ export const RoutingScreen: React.FC = () => {
     );
   }, [board, draftSettings, effectiveMembers, modelPreviewQuery, nowMs]);
 
+  const isLegacyV0 = mgmtCaps?.apiVersion === 'v0';
+
   const pendingChanges = useMemo(() => {
     if (!board || !draftSettings) return [];
     const changes: string[] = [];
     if (draftSettings.strategy !== board.settings.strategy) {
       changes.push(`Strategy: ${board.settings.strategy} → ${draftSettings.strategy}`);
     }
-    if (draftSettings.sessionAffinity !== board.settings.sessionAffinity) {
+    if (!isLegacyV0 && draftSettings.sessionAffinity !== board.settings.sessionAffinity) {
       changes.push(
         `Session affinity: ${board.settings.sessionAffinity ? 'On' : 'Off'} → ${
           draftSettings.sessionAffinity ? 'On' : 'Off'
         }`
       );
     }
-    if (draftSettings.requestRetry !== board.settings.requestRetry) {
+    if (!isLegacyV0 && draftSettings.requestRetry !== board.settings.requestRetry) {
       changes.push(`Request retries: ${board.settings.requestRetry} → ${draftSettings.requestRetry}`);
     }
-    if (draftSettings.maxRetryCredentials !== board.settings.maxRetryCredentials) {
+    if (!isLegacyV0 && draftSettings.maxRetryCredentials !== board.settings.maxRetryCredentials) {
       changes.push(
         `Max retry credentials: ${board.settings.maxRetryCredentials} → ${draftSettings.maxRetryCredentials}`
       );
@@ -213,20 +313,37 @@ export const RoutingScreen: React.FC = () => {
     for (const m of board.members) {
       const nextPrio = draftPriorities[m.key];
       if (nextPrio !== undefined && nextPrio !== m.priority) {
-        changes.push(`${m.name}: priority ${m.priority} → ${nextPrio}`);
+        changes.push(`${m.name} (${m.kind}): priority ${m.priority} → ${nextPrio}`);
       }
-      const nextWeight = draftWeights[m.key];
-      if (nextWeight !== undefined && nextWeight !== (m.weights[0]?.weight ?? null)) {
-        changes.push(`${m.name}: weight ${m.weights[0]?.weight ?? 'default'} → ${nextWeight ?? 'default'}`);
+      for (const w of m.weights) {
+        const wk = `${m.key}::${w.index}`;
+        if (wk in draftWeights && draftWeights[wk] !== w.weight) {
+          changes.push(
+            `${m.name} [${w.label}]: weight ${w.weight ?? 'default'} → ${draftWeights[wk] ?? 'default'}`
+          );
+        }
       }
     }
     return changes;
-  }, [board, draftSettings, draftPriorities, draftWeights]);
+  }, [board, draftSettings, draftPriorities, draftWeights, isLegacyV0]);
 
   const stepPriority = (member: RoutingMember, delta: number) => {
     if (member.locked) return;
     const current = draftPriorities[member.key] ?? member.priority;
     setDraftPriorities((prev) => ({ ...prev, [member.key]: current + delta }));
+  };
+
+  const setWeightDraft = (memberKey: string, weightIndex: number, raw: string) => {
+    const wk = `${memberKey}::${weightIndex}`;
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      setDraftWeights((prev) => ({ ...prev, [wk]: null }));
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (Number.isInteger(parsed) && parsed >= 0) {
+      setDraftWeights((prev) => ({ ...prev, [wk]: parsed }));
+    }
   };
 
   const handleApplyChanges = async () => {
@@ -242,57 +359,130 @@ export const RoutingScreen: React.FC = () => {
       run: () => Promise<void>;
     }> = [];
 
+    // 1. Credential priority & weight edits
     for (const m of board.members) {
       if (m.location.kind !== 'credential') continue;
       const fields: Record<string, unknown> = {};
       if (draftPriorities[m.key] !== undefined && draftPriorities[m.key] !== m.priority) {
         fields.priority = draftPriorities[m.key];
       }
-      if (
-        draftWeights[m.key] !== undefined &&
-        draftWeights[m.key] !== (m.weights[0]?.weight ?? null)
-      ) {
-        fields.weight = draftWeights[m.key];
+      const wk = `${m.key}::0`;
+      if (wk in draftWeights && draftWeights[wk] !== (m.weights[0]?.weight ?? null)) {
+        fields.weight = draftWeights[wk];
       }
       if (Object.keys(fields).length > 0) {
         const credName = m.location.name;
+        const credAuthIndex = m.location.authIndex;
         plannedSteps.push({
           id: m.key,
           label: `Credential ${m.name} (${Object.keys(fields).join(', ')})`,
           run: async () => {
-            await mgmtAdapter.patchCredentialFields(credName, fields);
+            await mgmtAdapter.patchCredentialFields(credName, fields, credAuthIndex);
           },
         });
       }
     }
 
-    const routingPatch: Record<string, unknown> = {};
-    if (draftSettings.strategy !== board.settings.strategy) {
-      routingPatch.strategy = draftSettings.strategy;
-    }
-    if (draftSettings.sessionAffinity !== board.settings.sessionAffinity) {
-      routingPatch['session-affinity'] = draftSettings.sessionAffinity;
-    }
-    if (
-      draftSettings.requestRetry !== board.settings.requestRetry ||
-      draftSettings.maxRetryCredentials !== board.settings.maxRetryCredentials
-    ) {
-      routingPatch.retry = {
-        'request-retry': draftSettings.requestRetry,
-        'max-retry-credentials': draftSettings.maxRetryCredentials,
-      };
-    }
-    if (Object.keys(routingPatch).length > 0) {
-      plannedSteps.push({
-        id: 'config',
-        label: `Core routing config (${Object.keys(routingPatch).join(', ')})`,
-        run: async () => {
-          await mgmtAdapter.patchConfig({ routing: routingPatch });
-        },
-      });
+    // 2. Native API-key & OpenAI-compatibility group priority/weight edits preserving siblings (10.3)
+    const touchedFamilies = new Set<ProviderFamilyId>();
+    for (const m of board.members) {
+      if (m.location.kind === 'apiKey' || m.location.kind === 'compat') {
+        const prioChanged = draftPriorities[m.key] !== undefined && draftPriorities[m.key] !== m.priority;
+        const weightChanged = m.weights.some((w) => {
+          const wk = `${m.key}::${w.index}`;
+          return wk in draftWeights && draftWeights[wk] !== w.weight;
+        });
+        if (prioChanged || weightChanged) {
+          touchedFamilies.add(
+            m.location.kind === 'compat' ? 'openai-compatibility' : m.location.family
+          );
+        }
+      }
     }
 
-    // Q04: Pre-save concurrent change detection covering BOTH config AND credential priorities/weights!
+    if (touchedFamilies.size > 0 && rawConfig) {
+      const allGroups = extractConfiguredProviderGroups(rawConfig);
+      for (const fam of touchedFamilies) {
+        const famGroups = allGroups
+          .filter((g) => g.family === fam)
+          .map((g) => {
+            const nextKeys = g.keys.map((k, keyIdx) => {
+              if (fam === 'openai-compatibility') {
+                const mk = `compat:${g.groupIndex}`;
+                const wk = `${mk}::${keyIdx}`;
+                return wk in draftWeights ? { ...k, weight: draftWeights[wk] } : k;
+              }
+              const mk = `key:${fam}:${g.groupIndex}:${keyIdx}`;
+              const wk = `${mk}::0`;
+              return wk in draftWeights ? { ...k, weight: draftWeights[wk] } : k;
+            });
+            let nextPriority = g.priority;
+            if (fam === 'openai-compatibility') {
+              const mk = `compat:${g.groupIndex}`;
+              if (draftPriorities[mk] !== undefined) nextPriority = draftPriorities[mk];
+            } else {
+              const mk0 = `key:${fam}:${g.groupIndex}:0`;
+              if (draftPriorities[mk0] !== undefined) nextPriority = draftPriorities[mk0];
+            }
+            return { ...g, priority: nextPriority, keys: nextKeys };
+          });
+        plannedSteps.push({
+          id: `family:${fam}`,
+          label: `Provider family ${fam} priority/weights`,
+          run: async () => {
+            await mgmtAdapter.putApiKeysFamily(
+              fam,
+              serializeProviderGroupsForWire(famGroups, isLegacyV0 ? 'v0' : 'v8'),
+              { ifMatch: configEtag ?? undefined }
+            );
+          },
+        });
+      }
+    }
+
+    // 3. Core routing config (10.4: uses v0 /routing/strategy when connected to legacy v0!)
+    if (isLegacyV0) {
+      if (draftSettings.strategy !== board.settings.strategy) {
+        plannedSteps.push({
+          id: 'v0-strategy',
+          label: `Legacy routing strategy (${draftSettings.strategy})`,
+          run: async () => {
+            await mgmtAdapter.putRoutingStrategy(draftSettings.strategy);
+          },
+        });
+      }
+    } else {
+      const routingPatch: Record<string, unknown> = {};
+      if (draftSettings.strategy !== board.settings.strategy) {
+        routingPatch.strategy = draftSettings.strategy;
+      }
+      if (draftSettings.sessionAffinity !== board.settings.sessionAffinity) {
+        routingPatch['session-affinity'] = draftSettings.sessionAffinity;
+      }
+      if (
+        draftSettings.requestRetry !== board.settings.requestRetry ||
+        draftSettings.maxRetryCredentials !== board.settings.maxRetryCredentials
+      ) {
+        routingPatch.retry = {
+          'request-retry': draftSettings.requestRetry,
+          'max-retry-credentials': draftSettings.maxRetryCredentials,
+        };
+      }
+      if (Object.keys(routingPatch).length > 0) {
+        plannedSteps.push({
+          id: 'config',
+          label: `Core routing config (${Object.keys(routingPatch).join(', ')})`,
+          run: async () => {
+            await mgmtAdapter.patchConfig(
+              { routing: routingPatch },
+              { ifMatch: configEtag ?? undefined }
+            );
+          },
+        });
+      }
+    }
+
+    // Q04 + 14.1: Pre-save concurrent change detection covering BOTH config AND credentials
     try {
       const [latestCfg, latestCreds] = await Promise.all([
         mgmtAdapter.getConfig(),
@@ -303,7 +493,7 @@ export const RoutingScreen: React.FC = () => {
         setReviewOpen(false);
         setSaving(false);
         setError(
-          'Concurrent configuration or credential routing change detected on CLIProxyAPI since this board loaded. No changes were applied — click Reload Live Config to fetch the latest state before editing.'
+          'Concurrent configuration or credential routing change detected on CLIProxyAPI since this board loaded. No changes were applied — click Reload to fetch the latest state before editing.'
         );
         return;
       }
@@ -351,8 +541,34 @@ export const RoutingScreen: React.FC = () => {
     } else {
       setNotice(`Applied ${applied.length} routing operation(s) and reloaded live configuration.`);
     }
-    // Always reload board so UI reflects exactly what landed on the server
     await loadBoard();
+  };
+
+  const handleConfirmClearAffinity = async () => {
+    setResetBusy(true);
+    try {
+      await mgmtAdapter.clearSessionAffinity();
+      setNotice('Cleared active session affinity bindings on CLIProxyAPI.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to clear session affinity');
+    } finally {
+      setResetBusy(false);
+      setConfirmClearAffinityOpen(false);
+    }
+  };
+
+  const handleConfirmResetCooldown = async () => {
+    setResetBusy(true);
+    try {
+      await mgmtAdapter.resetCooldown({});
+      setNotice('Reset active routing cooldowns on CLIProxyAPI.');
+      await loadBoard();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset cooldowns');
+    } finally {
+      setResetBusy(false);
+      setConfirmResetCooldownOpen(false);
+    }
   };
 
   const pluginPriorityRows = useMemo(() => {
@@ -394,10 +610,20 @@ export const RoutingScreen: React.FC = () => {
         <Flex direction="column" gap="spacing-half">
           <Text variant="header-2">Routing &amp; Scheduling Policy</Text>
           <Text variant="body-1" color="secondary">
-            Effective core routing strategy, provider &amp; credential priority tiers, weights, session affinity, and cooldowns · Read-only on load
+            Effective core routing strategy, provider &amp; credential priority tiers, per-key weights, session affinity, and live cooldowns · Read-only on load
           </Text>
         </Flex>
-        <Flex alignItems="center" gap="spacing-2">
+        <Flex alignItems="center" gap="spacing-2" wrap="wrap">
+          {dataMode === 'live' && !isLegacyV0 && (
+            <Button view="outlined" size="s" onClick={() => setConfirmClearAffinityOpen(true)}>
+              Clear Affinity Cache
+            </Button>
+          )}
+          {dataMode === 'live' && (
+            <Button view="outlined" size="s" onClick={() => setConfirmResetCooldownOpen(true)}>
+              Reset Cooldowns
+            </Button>
+          )}
           <Button view="outlined" size="s" loading={loading} onClick={() => void loadBoard()}>
             <Icon data={ArrowsRotateLeft} size={14} />
             Reload
@@ -423,6 +649,14 @@ export const RoutingScreen: React.FC = () => {
         </Flex>
       </Flex>
 
+      {isLegacyV0 && (
+        <Alert
+          theme="warning"
+          title="Legacy /v0/management routing mode"
+          message="Connected to a pre-v8 server. Strategy changes use PUT /v0/management/routing/strategy; session-affinity and retry fields require CLIProxyAPI v8."
+        />
+      )}
+
       {error && (
         <Alert
           theme="danger"
@@ -439,7 +673,7 @@ export const RoutingScreen: React.FC = () => {
             partialApplyReport.applied.join('; ') || 'none'
           }. Skipped (${partialApplyReport.skipped.length}): ${
             partialApplyReport.skipped.join('; ') || 'none'
-          }. Recovery: the board has been reloaded from live CLIProxyAPI state; review what landed before retrying remaining edits.`}
+          }.`}
         />
       )}
       {notice && <Alert theme="success" title={notice} />}
@@ -448,7 +682,6 @@ export const RoutingScreen: React.FC = () => {
         <StateNotice kind="loading" title="Loading routing configuration..." description="Fetching /config, /credentials, and /plugins without modifying proxy state." />
       ) : board && draftSettings ? (
         <>
-          {/* Core Routing Strategy vs Native Plugin Priority — Explicitly Separated */}
           <div className="cpa-grid-even">
             <div className="cpa-panel" data-testid="core-routing-policy-panel">
               <Flex alignItems="center" justifyContent="space-between" gap="spacing-2">
@@ -483,6 +716,7 @@ export const RoutingScreen: React.FC = () => {
                     </Text>
                   </Flex>
                   <Switch
+                    disabled={isLegacyV0}
                     checked={draftSettings.sessionAffinity}
                     onUpdate={(checked) =>
                       setDraftSettings({ ...draftSettings, sessionAffinity: checked })
@@ -493,6 +727,7 @@ export const RoutingScreen: React.FC = () => {
                   <TextInput
                     label="Request Retries"
                     type="number"
+                    disabled={isLegacyV0}
                     value={String(draftSettings.requestRetry)}
                     onUpdate={(v) =>
                       setDraftSettings({
@@ -504,6 +739,7 @@ export const RoutingScreen: React.FC = () => {
                   <TextInput
                     label="Max Retry Credentials"
                     type="number"
+                    disabled={isLegacyV0}
                     value={String(draftSettings.maxRetryCredentials)}
                     onUpdate={(v) =>
                       setDraftSettings({
@@ -531,8 +767,15 @@ export const RoutingScreen: React.FC = () => {
                 </Button>
               </Flex>
               <Text variant="caption-2" color="secondary">
-                Native plugins configure their own execution priority independently from core routing strategy. Registration and configured priority confirm the plugin is active, but do not by themselves establish which scheduler selected a specific historical request.
+                Core route predictions below reflect CLIProxyAPI&apos;s core selector. Active native routing plugins (e.g. quota-aware) configure their own priority independently and may override selection at runtime.
               </Text>
+              {pluginLoadError && (
+                <Alert
+                  theme="warning"
+                  title="Plugin inventory lookup failed"
+                  message={`${pluginLoadError}. Core routing data remains visible and editable.`}
+                />
+              )}
               <ConsoleTable
                 data={pluginPriorityRows}
                 emptyMessage="No native plugins configured on this CLIProxyAPI instance."
@@ -575,13 +818,13 @@ export const RoutingScreen: React.FC = () => {
             </div>
           </div>
 
-          {/* Priority Tiers & Model Route Preview */}
           <div className="cpa-panel">
             <Flex alignItems="center" justifyContent="space-between" wrap="wrap" gap="spacing-2">
               <Flex direction="column" gap="spacing-half">
-                <Text variant="subheader-2">Priority Tiers, Weights &amp; Active Cooldowns</Text>
+                <Text variant="subheader-2">Priority Tiers, Weights &amp; Core Route Preview</Text>
                 <Text variant="caption-2" color="secondary">
-                  Higher priority numbers are selected first. Filter by model ID to preview eligibility and active cooldowns without mutating proxy state.
+                  Higher priority numbers serve first (Serving tier vs Standby tier).{' '}
+                  {catalogLoading ? 'Loading credential & channel model catalogs…' : 'Enter a model ID to verify eligibility, prefixes, zero-weight exclusion, and active cooldowns.'}
                 </Text>
               </Flex>
               <div style={{ minWidth: 260 }}>
@@ -601,13 +844,18 @@ export const RoutingScreen: React.FC = () => {
               columns={[
                 {
                   id: 'priority',
-                  name: 'Priority',
+                  name: 'Priority / Tier',
                   cell: (r) => (
-                    <Flex alignItems="center" gap="spacing-1">
+                    <Flex alignItems="center" gap="spacing-1" wrap="wrap">
                       <Label size="xs" theme="info" className="cpa-mono">
                         P{r.member.priority}
                       </Label>
-                      {r.member.kind === 'credential' && !r.member.locked && dataMode === 'live' && (
+                      {r.status === 'eligible' && (
+                        <Label size="xs" theme={r.tierRole === 'serving' ? 'success' : 'normal'}>
+                          {r.tierRole === 'serving' ? 'Serving' : 'Standby'}
+                        </Label>
+                      )}
+                      {!r.member.locked && dataMode === 'live' && (
                         <>
                           <Button
                             view="flat"
@@ -645,43 +893,60 @@ export const RoutingScreen: React.FC = () => {
                 },
                 {
                   id: 'weight',
-                  name: 'Weight',
+                  name: 'Weight(s)',
                   cell: (r) => (
-                    <span className="cpa-mono">
-                      {r.member.weights.map((w) => w.weight ?? 1).join(', ')}
-                    </span>
+                    <Flex gap="spacing-1" wrap="wrap" alignItems="center">
+                      {r.member.weights.map((w) => (
+                        <div key={w.index} style={{ width: 76 }}>
+                          <TextInput
+                            size="s"
+                            type="number"
+                            disabled={r.member.locked || dataMode !== 'live'}
+                            placeholder="def"
+                            value={w.weight !== null ? String(w.weight) : ''}
+                            onUpdate={(v) => setWeightDraft(r.member.key, w.index, v)}
+                            aria-label={`Weight for ${r.member.name} ${w.label}`}
+                          />
+                        </div>
+                      ))}
+                    </Flex>
                   ),
                 },
                 {
                   id: 'eligibility',
                   name: 'Route Status / Cooldown',
                   cell: (r) => (
-                    <Flex alignItems="center" gap="spacing-1" wrap="wrap">
-                      <Label
-                        size="xs"
-                        theme={
-                          r.status === 'eligible'
-                            ? 'success'
-                            : r.status === 'cooling_down'
-                            ? 'warning'
-                            : r.status === 'disabled'
-                            ? 'normal'
-                            : 'danger'
-                        }
-                        icon={
-                          <Icon
-                            data={r.status === 'eligible' ? CircleCheck : TriangleExclamation}
-                            size={12}
-                          />
-                        }
-                      >
-                        {r.status === 'cooling_down' && r.cooldownRemainingMs != null
-                          ? `Cooldown (${formatCooldownRemaining(r.cooldownRemainingMs)})`
-                          : r.status.replace(/_/g, ' ')}
-                      </Label>
-                      {r.member.locked && <Label size="xs" theme="normal">Runtime-only</Label>}
-                      {r.member.prefix && (
-                        <Label size="xs" theme="info">prefix: {r.member.prefix}</Label>
+                    <Flex direction="column" gap="spacing-half">
+                      <Flex alignItems="center" gap="spacing-1" wrap="wrap">
+                        <Label
+                          size="xs"
+                          theme={
+                            r.status === 'eligible'
+                              ? 'success'
+                              : r.status === 'cooling_down' || r.status === 'unknown'
+                              ? 'warning'
+                              : r.status === 'disabled'
+                              ? 'normal'
+                              : 'danger'
+                          }
+                          icon={
+                            <Icon
+                              data={r.status === 'eligible' ? CircleCheck : TriangleExclamation}
+                              size={12}
+                            />
+                          }
+                        >
+                          {r.status === 'cooling_down' && r.cooldownRemainingMs != null
+                            ? `Cooldown (${formatCooldownRemaining(r.cooldownRemainingMs)})`
+                            : r.status.replace(/_/g, ' ')}
+                        </Label>
+                        {r.member.locked && <Label size="xs" theme="normal">Runtime-only</Label>}
+                        {r.member.prefix && (
+                          <Label size="xs" theme="info">prefix: {r.member.prefix}</Label>
+                        )}
+                      </Flex>
+                      {r.status !== 'eligible' && (
+                        <Text variant="caption-2" color="secondary">{r.reason}</Text>
                       )}
                     </Flex>
                   ),
@@ -705,7 +970,7 @@ export const RoutingScreen: React.FC = () => {
                 <Alert
                   theme="info"
                   title="Non-destructive write"
-                  message="Only touched credential fields and routing policy keys are updated; unrelated configuration remains intact."
+                  message="Only touched credential fields, provider family pools, and routing policy keys are updated; unrelated configuration remains intact."
                 />
               </Flex>
             </Dialog.Body>
@@ -715,6 +980,38 @@ export const RoutingScreen: React.FC = () => {
               propsButtonApply={{ loading: saving }}
               textButtonCancel="Cancel"
               textButtonApply="Apply Changes"
+            />
+          </Dialog>
+
+          <Dialog open={confirmClearAffinityOpen} onOpenChange={setConfirmClearAffinityOpen}>
+            <Dialog.Header caption="Clear Active Session Affinity Cache" />
+            <Dialog.Body>
+              <Text variant="body-1">
+                Clearing session affinity unpins active sessions so future turns re-select credentials according to the current strategy. Cancelling performs zero writes.
+              </Text>
+            </Dialog.Body>
+            <Dialog.Footer
+              onClickButtonCancel={() => setConfirmClearAffinityOpen(false)}
+              onClickButtonApply={() => void handleConfirmClearAffinity()}
+              propsButtonApply={{ loading: resetBusy }}
+              textButtonCancel="Cancel"
+              textButtonApply="Clear Affinity"
+            />
+          </Dialog>
+
+          <Dialog open={confirmResetCooldownOpen} onOpenChange={setConfirmResetCooldownOpen}>
+            <Dialog.Header caption="Reset Active Routing Cooldowns" />
+            <Dialog.Body>
+              <Text variant="body-1">
+                Manually resetting cooldowns re-enables cooling credentials immediately. Cancelling performs zero writes.
+              </Text>
+            </Dialog.Body>
+            <Dialog.Footer
+              onClickButtonCancel={() => setConfirmResetCooldownOpen(false)}
+              onClickButtonApply={() => void handleConfirmResetCooldown()}
+              propsButtonApply={{ loading: resetBusy }}
+              textButtonCancel="Cancel"
+              textButtonApply="Reset Cooldowns"
             />
           </Dialog>
         </>

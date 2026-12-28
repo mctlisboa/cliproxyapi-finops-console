@@ -82,6 +82,8 @@ export const SignInScreen: React.FC = () => {
     connection,
     rememberServer,
     setRememberServer,
+    keepSessionCredentials,
+    setKeepSessionCredentials,
     hasConfiguredServer,
     isReturningServer,
     signInLive,
@@ -361,6 +363,7 @@ export const SignInScreen: React.FC = () => {
         if (aRes?.status === 'connected') {
           signInLive(validatedConn, {
             rememberUrls: rememberServer,
+            keepCredentialsInTab: keepSessionCredentials,
             accessMode: 'analytics_only',
             initialCaps: null,
             initialHealth: aRes.health,
@@ -439,6 +442,7 @@ export const SignInScreen: React.FC = () => {
       if (proxyConnected && analyticsConnected && pRes && aRes) {
         signInLive(validatedConn, {
           rememberUrls: rememberServer,
+          keepCredentialsInTab: keepSessionCredentials,
           accessMode: 'full',
           initialCaps: pRes.capabilities,
           initialHealth: aRes.health,
@@ -450,6 +454,7 @@ export const SignInScreen: React.FC = () => {
       if (proxyConnected && pRes && (!aRes || aRes.status === 'not_configured')) {
         signInLive(validatedConn, {
           rememberUrls: rememberServer,
+          keepCredentialsInTab: keepSessionCredentials,
           accessMode: 'management_only',
           initialCaps: pRes.capabilities,
           initialHealth: null,
@@ -554,6 +559,7 @@ export const SignInScreen: React.FC = () => {
     if (!partialOffer) return;
     signInLive(partialOffer.validatedConnection, {
       rememberUrls: rememberServer,
+      keepCredentialsInTab: keepSessionCredentials,
       accessMode: partialOffer.mode,
       initialCaps: partialOffer.proxyResult?.capabilities ?? null,
       initialHealth: partialOffer.analyticsResult?.health ?? null,
@@ -569,6 +575,7 @@ export const SignInScreen: React.FC = () => {
     setSubmitting(false);
     signInLive(progressiveState.validatedConnection, {
       rememberUrls: rememberServer,
+      keepCredentialsInTab: keepSessionCredentials,
       accessMode: 'management_only',
       initialCaps: progressiveState.proxyResult.capabilities,
       initialHealth: null,
@@ -879,15 +886,25 @@ export const SignInScreen: React.FC = () => {
                   />
                 </Flex>
 
-                {/* Remember Server Checkbox */}
-                <Checkbox
-                  size="m"
-                  checked={rememberServer}
-                  onUpdate={setRememberServer}
-                  disabled={submitting}
-                >
-                  Remember this server
-                </Checkbox>
+                {/* Remember Server & Opt-in Per-Tab Credential Retention Checkboxes (01.2) */}
+                <Flex alignItems="center" justifyContent="space-between" gap="spacing-2" wrap="wrap">
+                  <Checkbox
+                    size="m"
+                    checked={rememberServer}
+                    onUpdate={setRememberServer}
+                    disabled={submitting}
+                  >
+                    Remember this server
+                  </Checkbox>
+                  <Checkbox
+                    size="m"
+                    checked={keepSessionCredentials}
+                    onUpdate={setKeepSessionCredentials}
+                    disabled={submitting}
+                  >
+                    Keep session in this tab
+                  </Checkbox>
+                </Flex>
 
                 {/* Primary Sign-In Button (44px height = size="xl") */}
                 <Button

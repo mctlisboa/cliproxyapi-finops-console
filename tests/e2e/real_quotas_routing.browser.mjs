@@ -496,6 +496,10 @@ async function main() {
       if (anIn) setVal(anIn, ${JSON.stringify(analyticsBase)});
       if (tokIn) setVal(tokIn, ${JSON.stringify(analyticsToken)});
       if (keyIn) setVal(keyIn, 'real-mgmt-key');
+      // 01.2: Opt into per-tab session credential retention for reload persistence assertions
+      const keepLabel = Array.from(document.querySelectorAll('label')).find(l => l.textContent.includes('Keep session in this tab'));
+      const keepCb = keepLabel?.querySelector('input[type="checkbox"]');
+      if (keepCb && !keepCb.checked) keepCb.click();
     })()`);
     await sleep(150);
     await cdp.evalJS(`document.querySelector('button[type="submit"]').click()`);

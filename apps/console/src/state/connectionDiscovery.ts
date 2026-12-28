@@ -344,6 +344,24 @@ export async function probeProxyService(
           capabilities: null,
         };
       }
+      if (err.code === 'invalid_response') {
+        return {
+          status: 'unreachable',
+          shortLabel: 'Invalid response',
+          userMessage: `Server at ${host} returned an HTML or non-JSON page instead of CLIProxyAPI management JSON.`,
+          technicalDetail: err.message,
+          capabilities: null,
+        };
+      }
+      if (err.status >= 500) {
+        return {
+          status: 'unreachable',
+          shortLabel: 'Server error',
+          userMessage: `Server at ${host} is experiencing an error (HTTP ${err.status}).`,
+          technicalDetail: `Server responded with HTTP ${err.status}: ${err.message}`,
+          capabilities: null,
+        };
+      }
       return {
         status: 'unreachable',
         shortLabel: 'Error',
