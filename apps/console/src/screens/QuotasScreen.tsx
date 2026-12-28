@@ -12,6 +12,7 @@ import {
 } from '@cliproxy-finops/api-client';
 import { ConsoleTable, StateNotice } from '@cliproxy-finops/ui';
 import { useConsole } from '../state/consoleStore';
+import { QuotaCalendar } from '../components/QuotaCalendar';
 import { QuotaWindowsPanel } from '../components/QuotaWindowsPanel';
 import { ProviderLogo } from '../components/ProviderLogo';
 import {
@@ -75,7 +76,10 @@ function statusTheme(
   }
 }
 
-export const QuotasScreen: React.FC = () => {
+export const QuotasScreen: React.FC<{
+  view: string;
+  onViewChange: (view: string) => void;
+}> = ({ view, onViewChange }) => {
   const {
     dataMode,
     accessMode,
@@ -809,6 +813,16 @@ export const QuotasScreen: React.FC = () => {
 
       {loadError && <Alert theme="danger" title="Quota warning / error" message={loadError} />}
       {notice && <Alert theme="success" title={notice} />}
+
+      <QuotaCalendar
+        view={view}
+        onViewChange={onViewChange}
+        key={connectionVersion}
+        rows={hasAnalytics || dataMode === 'synthetic' ? fleetModel.subscriptionRows : fleetModel.unassignedRows}
+        credentials={!hasAnalytics && dataMode === 'live'}
+        loading={loadingStored || refreshingAll}
+        nowMs={nowMs}
+      />
 
       {/* Fleet Quota Overview Summary Table (Paid Subscriptions Only; Never Averaged %) */}
       {fleetModel.providerSummary.length > 0 && (

@@ -28,6 +28,12 @@ importers:
       '@gravity-ui/charts':
         specifier: ^2.2.0
         version: 2.2.0(@gravity-ui/uikit@8.4.0(@babel/runtime@7.29.20)(@hello-pangea/dnd@18.0.1(@types/react@18.3.33)(react-dom@18.3.1(react@18.3.1))(react@18.3.1))(@tanstack/react-virtual@3.15.4(react-dom@18.3.1(react@18.3.1))(react@18.3.1))(@types/react@18.3.33)(react-dom@18.3.1(react@18.3.1))(react-virtualized-auto-sizer@1.0.26(react-dom@18.3.1(react@18.3.1))(react@18.3.1))(react-window@1.8.11(react-dom@18.3.1(react@18.3.1))(react@18.3.1))(react@18.3.1))(@types/react@18.3.33)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
+      '@gravity-ui/date-components':
+        specifier: ^5.1.1
+        version: 5.1.1(@gravity-ui/date-utils@2.7.3)(@gravity-ui/uikit@8.4.0(@babel/runtime@7.29.20)(@hello-pangea/dnd@18.0.1(@types/react@18.3.33)(react-dom@18.3.1(react@18.3.1))(react@18.3.1))(@tanstack/react-virtual@3.15.4(react-dom@18.3.1(react@18.3.1))(react@18.3.1))(@types/react@18.3.33)(react-dom@18.3.1(react@18.3.1))(react-virtualized-auto-sizer@1.0.26(react-dom@18.3.1(react@18.3.1))(react@18.3.1))(react-window@1.8.11(react-dom@18.3.1(react@18.3.1))(react@18.3.1))(react@18.3.1))(@types/react@18.3.33)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
+      '@gravity-ui/date-utils':
+        specifier: ^2.7.3
+        version: 2.7.3
       '@gravity-ui/icons':
         specifier: ^2.25.0
         version: 2.25.0(react@18.3.1)
