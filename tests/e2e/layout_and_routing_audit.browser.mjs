@@ -183,6 +183,7 @@ async function run() {
       id: `q-${subId}-1`,
       subscription_id: subId,
       account_id: `acct-${subId}`,
+      upstream_account_id: `acct-${subId}`,
       provider_id: 'antigravity',
       window_kind: 'model_pool',
       model_scope: 'gemini-3.1-pro-high-thinking-preview',
@@ -198,6 +199,7 @@ async function run() {
       id: `q-${subId}-2`,
       subscription_id: subId,
       account_id: `acct-${subId}`,
+      upstream_account_id: `acct-${subId}`,
       provider_id: 'antigravity',
       window_kind: 'model_pool',
       model_scope: 'claude-sonnet-4-6-extended-thinking',
@@ -213,6 +215,7 @@ async function run() {
       id: `q-${subId}-3`,
       subscription_id: subId,
       account_id: `acct-${subId}`,
+      upstream_account_id: `acct-${subId}`,
       provider_id: 'antigravity',
       window_kind: 'five_hour',
       model_scope: '*',
@@ -231,6 +234,7 @@ async function run() {
       id: 'q-c05-5h',
       subscription_id: 'sub-c05',
       account_id: 'acct-c05',
+      upstream_account_id: 'acct-c05',
       provider_id: 'claude',
       window_kind: 'five_hour',
       model_scope: '*',
@@ -243,6 +247,15 @@ async function run() {
       source: 'anthropic_headers',
     },
   ];
+
+  const weeklyQuota = {
+    ...claudeQuotas[0],
+    id: 'q-c05-7d',
+    window_kind: 'rolling_7d',
+    window_seconds: 604800,
+    resets_at_ms: now + 6 * 86400_000,
+    observed_at_ms: now - 3600_000,
+  };
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
@@ -514,7 +527,7 @@ async function run() {
     if (p === '/api/v1/pricing') return sendJSON(200, { schedules: [] });
     if (p === '/api/v1/pricing/sync/status') return sendJSON(200, { offline_mode: false, sync_interval_hours: 24, stale_after_hours: 72, alias_table_version: 'v1', sync_in_progress: false, feeds: [], last_run: null });
     if (p === '/api/v1/pricing/unpriced') return sendJSON(200, { models: [] });
-    if (p === '/api/v1/quotas') return sendJSON(200, { quotas: [...antigravityQuotas('sub-g01'), ...antigravityQuotas('sub-g02'), ...claudeQuotas] });
+    if (p === '/api/v1/quotas') return sendJSON(200, { quotas: [...antigravityQuotas('sub-g01'), ...antigravityQuotas('sub-g02'), ...claudeQuotas, weeklyQuota] });
     if (p === '/api/v1/upstream-accounts') return sendJSON(200, { accounts: [] });
     if (p === '/api/v1/client-identities') return sendJSON(200, { identities: [] });
     if (p === '/api/v1/events' || p === '/api/v1/requests') return sendJSON(200, { events: [], total: 0 });
@@ -603,6 +616,58 @@ async function run() {
         `[${label} @ ${viewportWidth}px] horizontal overflow detected: doc=${metrics.docOverflow}px, content=${metrics.contentOverflow}px`
       );
     };
+
+    // The Quotas planner reuses the inventory, including multiple windows and model pools.
+    await cdp.setViewport(1400, 900);
+    await goHash('#/quota');
+    await cdp.waitForText('Quota calendar');
+    await cdp.waitForText('7 days (1)');
+    const planner = '[data-testid="quota-planner"]';
+    const checkPlanner = async (mode) => {
+      for (const w of [1400, 900, 375]) {
+        await cdp.setViewport(w, 900);
+        await assertContentFits('Quota ' + mode, w);
+        assert.ok(await cdp.evalJS(`document.querySelector('.qr-${mode === 'calendar' ? 'days' : 'axis'}') !== null`));
+        const problems = await cdp.evalJS(`(() => {
+          const root = document.querySelector('${planner}');
+          const rows = [...root.querySelectorAll('.qr-event')];
+          if (!rows.length) return ['missing rows'];
+          return [root, ...rows].filter(el => {
+            const box = el.getBoundingClientRect();
+            const btn = el.querySelector('.qr-open')?.getBoundingClientRect();
+            return box.left < -1 || box.right > innerWidth + 1 || el.scrollWidth > el.clientWidth + 2 ||
+              (el !== root && (!btn || btn.width < box.width - 6 || btn.height < box.height - 6));
+          }).map(el => el.className);
+        })()`);
+        assert.deepEqual(problems, [], 'Quota ' + mode + ' layout at ' + w);
+      }
+    };
+    const choose = async (name) => {
+      await cdp.evalJS(`[...document.querySelectorAll('${planner} input[type=radio]')].find(el => el.value === '${name}').click()`);
+      await sleep(100);
+    };
+    await checkPlanner('timeline');
+    assert.equal(await cdp.evalJS("document.querySelectorAll('.qr-row.qr-event').length"), 1);
+    await choose('5h');
+    assert.equal(await cdp.evalJS("document.querySelectorAll('.qr-row.qr-event').length"), 3);
+    await choose('calendar');
+    assert.equal(await cdp.evalJS("document.querySelectorAll('.qr-day').length"), 8);
+    assert.equal(await cdp.evalJS("document.querySelectorAll('.qr-card').length"), 8);
+    await checkPlanner('calendar');
+    await cdp.evalJS("document.querySelector('.qr-card .qr-open').click()");
+    await cdp.waitForText('Quota window details');
+    await cdp.waitForText('Estimated start');
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
+    await sleep(250);
+    await choose('timeline');
+    await cdp.evalJS("document.querySelector('[aria-label=\"Toggle theme\"]').click()");
+    await checkPlanner('alternate theme');
+    await choose('calendar');
+    await checkPlanner('calendar');
+    await cdp.evalJS("document.querySelector('[aria-label=\"Toggle theme\"]').click()");
+
+    await goHash('#/overview');
+    await cdp.waitForText('Remaining Quota by Seat & Window');
 
     // 1. Overview → Operations @ 1476, 1280, 390 + ProviderLogo presence
     for (const w of [1476, 1280, 390]) {

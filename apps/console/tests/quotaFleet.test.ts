@@ -1,3 +1,4 @@
+import { byScope, calendarDays, DAY, HOUR, timelineScale, upcomingResets } from '../src/utils/quotaCalendar.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {
@@ -462,4 +463,58 @@ test('A02: Effective-dated historical quota attribution never retroactively reas
   });
   assert.equal(tieCheck.subscriptionRows[0].fiveHourLeft, null, 'Authoritative stored snapshot must win over temporary live snapshot on timestamp tie');
   assert.equal(tieCheck.unassignedRows.length, 1, 'Reconciled temporary live snapshot must not duplicate the account row');
+});
+
+function resetRows(snapshots: QuotaSnapshotDTO[]) {
+  return buildFleetQuotaModel({
+    hasAnalytics: true,
+    subscriptions: [makeSub('paid')],
+    upstreamAccounts: [],
+    storedQuotas: snapshots.map(q => ({...q, subscription_id: 'paid'})),
+    liveRefreshSnapshots: [], mgmtCredentials: [], refreshResults: {},
+    reconciledKeys: new Map(), activeProxyInstanceId: 'primary', nowMs: NOW,
+  }).subscriptionRows;
+}
+
+test('Quota planner keeps active resets, including stale and weekly-only seats, without projecting repeats', () => {
+  const end = NOW + DAY;
+  const events = upcomingResets(resetRows([
+    makeSnap({ window_kind: 'weekly', resets_at_ms: end, observed_at_ms: NOW - HOUR }),
+    makeSnap({ window_kind: 'rolling_5h', resets_at_ms: NOW }),
+    makeSnap({ window_kind: 'rolling_monthly', resets_at_ms: null }),
+    makeSnap({ window_kind: 'rolling_tokens', resets_at_ms: end }),
+  ]), NOW);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].start, end - 7 * DAY);
+  assert.equal(events[0].window.isStale, true);
+  assert.equal(events[0].period, '7d');
+  assert.deepEqual(upcomingResets([events[0].seat], end), []);
+});
+
+test('Quota planner separates parallel model pools and does not invent monthly starts', () => {
+  const events = upcomingResets(resetRows([
+    makeSnap({ window_kind: 'rolling_monthly', resets_at_ms: NOW + 20 * DAY }),
+    makeSnap({ model_scope: 'opus', resets_at_ms: NOW + 2 * HOUR }),
+    makeSnap({ window_kind: 'rolling_7d', model_scope: 'sonnet' }),
+    makeSnap({ window_kind: 'rolling_7d' }),
+  ]), NOW);
+  assert.equal(events.length, 4);
+  assert.equal(events[3].start, null);
+  assert.equal(byScope(events, 'general').length, 2);
+  assert.equal(byScope(events, 'models').length, 2);
+  assert.deepEqual(byScope(events, 'overview').map(e => e.window.modelScopeLabel), [null, 'opus', null]);
+});
+
+test('Quota calendar assigns midnight once, crosses years, and respects the eight-date horizon', () => {
+  const now = Date.UTC(2026, 11, 28, 23);
+  const events = upcomingResets(resetRows([
+    makeSnap({ resets_at_ms: now + HOUR }),
+    makeSnap({ window_kind: 'weekly', resets_at_ms: now + 7 * DAY }),
+    makeSnap({ window_kind: 'rolling_monthly', resets_at_ms: now + 7 * DAY + HOUR }),
+  ]), now);
+  const days = calendarDays(events, now, 'UTC');
+  assert.deepEqual(days.map(d => d.events.length), [0, 1, 0, 0, 0, 0, 0, 1]);
+  assert.equal(days[7].start, Date.UTC(2027, 0, 4));
+  assert.equal(timelineScale(now, '7d', 'UTC', events).ticks.length, 15);
+  assert.equal(timelineScale(now, '5h', 'UTC', events).ticks.length, 11);
 });

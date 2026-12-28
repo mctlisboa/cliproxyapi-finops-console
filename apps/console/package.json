@@ -18,6 +18,8 @@
     "@cliproxy-finops/synthetic-data": "workspace:*",
     "@cliproxy-finops/ui": "workspace:*",
     "@gravity-ui/charts": "^2.2.0",
+    "@gravity-ui/date-components": "^5.1.1",
+    "@gravity-ui/date-utils": "^2.7.3",
     "@gravity-ui/icons": "^2.25.0",
     "@gravity-ui/navigation": "^8.1.2",
     "@gravity-ui/table": "^2.0.2",

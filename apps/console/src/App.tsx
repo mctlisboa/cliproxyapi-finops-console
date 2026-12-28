@@ -120,6 +120,12 @@ const ConsoleShell: React.FC = () => {
   const [compact, setCompact] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 960 : false
   );
+  // The desktop and mobile shells remount their children at the phone breakpoint.
+  const [quotaView, setQuotaView] = useState('timeline');
+  useEffect(() => {
+    if (route !== 'quota' || !authenticated) setQuotaView('timeline');
+  }, [route, authenticated]);
+
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
   const menuBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -343,7 +349,7 @@ const ConsoleShell: React.FC = () => {
       case 'live':
         return <LiveActivityScreen />;
       case 'quota':
-        return <QuotasScreen />;
+        return <QuotasScreen view={quotaView} onViewChange={setQuotaView} />;
       case 'subscriptions':
         return <SubscriptionsScreen />;
       case 'subscription-detail':
