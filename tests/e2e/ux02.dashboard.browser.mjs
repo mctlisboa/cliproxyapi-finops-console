@@ -653,7 +653,7 @@ async function run() {
     // 8. P0 Server Switching Isolation + Remember-server preference respected in Settings
     console.log('[UX-02 8/8] Verifying P0 server-switch isolation (Server A -> Server B) & Remember-server preference...');
     await cdp.clickText('Settings & Backup');
-    await cdp.waitForText('Settings, Backup & Rollback');
+    await cdp.waitForText('Settings, Backup & Portability');
     await cdp.setInputById('cpa-settings-proxy-url', `http://127.0.0.1:${SERVER_B_PORT}`);
     await cdp.setInputById('cpa-settings-mgmt-key', 'key-b');
     await cdp.setInputById('cpa-settings-analytics-url', `http://127.0.0.1:${SERVER_B_PORT}`);

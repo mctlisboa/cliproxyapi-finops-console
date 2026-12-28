@@ -279,11 +279,22 @@ export class AnalyticsClient {
     );
   }
 
+  public deleteClientIdentity(id: string): Promise<{ deleted: string }> {
+    return this.req('DELETE', `/api/v1/client-identities/${encodeURIComponent(id)}`);
+  }
+
   public hashClientKey(rawKey: string): Promise<{ client_key_hash: string }> {
     return this.req('POST', '/api/v1/client-identities/hash', { raw_key: rawKey });
   }
 
-  public triggerBackup(): Promise<{ ok: boolean; backup_file: string }> {
+  public triggerBackup(): Promise<{
+    ok: boolean;
+    backup_file: string;
+    driver?: string;
+    created_at_ms?: number;
+    size_bytes?: number;
+    persistence_note?: string;
+  }> {
     return this.req('POST', '/api/v1/backup');
   }
 

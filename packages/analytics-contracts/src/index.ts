@@ -481,10 +481,12 @@ export interface ManagementCapabilities {
   apiVersion: ApiVersion;
   baseUrl: string;
   serverVersion: string | null;
+  serverCommit?: string | null;
   buildDate: string | null;
   supportsPlugin: boolean;
   homeModeDetected: boolean;
   v0DeprecationWarning: boolean;
+  supportedOperations?: Record<string, boolean>;
 }
 
 export interface PluginConfigField {

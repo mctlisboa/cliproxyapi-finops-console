@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -4759,6 +4760,15 @@ func (s *Server) handleUpsertClientIdentity(w http.ResponseWriter, r *http.Reque
 		aNull = sql.NullString{String: dto.AgentID, Valid: true}
 	}
 
+	// 11.3: Look up existing identity by client_key_hash so rebinding the same key
+	// updates the existing row cleanly instead of failing on UNIQUE(client_key_hash).
+	var existingID string
+	if err := s.store.SQL.QueryRowContext(ctx, s.store.Rebind(`
+		SELECT id FROM client_identities WHERE client_key_hash = ? LIMIT 1
+	`), dto.ClientKeyHash).Scan(&existingID); err == nil && existingID != "" {
+		dto.ID = existingID
+	}
+
 	_, err := s.store.SQL.ExecContext(ctx, s.store.Rebind(`
 		INSERT INTO client_identities(id, identity_group_id, client_key_hash, key_label, harness_id, project_id, agent_id, team, environment, cost_centre, status, effective_from)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -4825,16 +4835,35 @@ func (s *Server) handleListAlerts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
+	if s.store.Driver != "sqlite" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":  fmt.Sprintf("SQLite online backup is unavailable for DB_DRIVER=%s; use pg_dump or external replication.", s.store.Driver),
+			"driver": s.store.Driver,
+		})
+		return
+	}
 	randBuf := make([]byte, 4)
 	_, _ = rand.Read(randBuf)
-	name := fmt.Sprintf("analytics-backup-%s-%s.db", time.Now().UTC().Format("20060102-150405"), hex.EncodeToString(randBuf))
+	createdAt := time.Now().UTC()
+	name := fmt.Sprintf("analytics-backup-%s-%s.db", createdAt.Format("20060102-150405"), hex.EncodeToString(randBuf))
 	savedName, err := s.store.BackupSQLite(r.Context(), s.cfg.BackupDir, name)
 	if err != nil {
 		log.Printf("analytics: backup failed: %v", err)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "backup failed or already in progress"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "backup_file": savedName})
+	var sizeBytes int64
+	if st, statErr := os.Stat(filepath.Join(s.cfg.BackupDir, savedName)); statErr == nil {
+		sizeBytes = st.Size()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"backup_file":      savedName,
+		"driver":           s.store.Driver,
+		"created_at_ms":    createdAt.UnixMilli(),
+		"size_bytes":       sizeBytes,
+		"persistence_note": "Local server snapshot inside BACKUP_DIR. Verify persistent volume mounts or off-host replication (e.g. R2/Litestream) for durability across container replacements.",
+	})
 }
 
 func (s *Server) handleIssueSSETicket(w http.ResponseWriter, _ *http.Request) {

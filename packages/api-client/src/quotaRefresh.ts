@@ -59,7 +59,54 @@ export type QuotaRefreshOutcome =
   | 'partial'
   | 'empty_response'
   | 'error'
-  | 'cached';
+  | 'cached'
+  | 'missing_project_id'
+  | 'unsupported_provider';
+
+export interface SkippedQuotaCredential {
+  credentialName: string;
+  providerId: string;
+  accountLabel: string;
+  reason: 'disabled' | 'unsupported_provider';
+  detail: string;
+}
+
+export function classifyQuotaCredentials(
+  credentials: readonly ManagementCredentialFile[]
+): {
+  eligible: Array<{ file: ManagementCredentialFile; providerId: SupportedQuotaProvider }>;
+  skipped: SkippedQuotaCredential[];
+} {
+  const eligible: Array<{ file: ManagementCredentialFile; providerId: SupportedQuotaProvider }> = [];
+  const skipped: SkippedQuotaCredential[] = [];
+  for (const c of credentials) {
+    const rawProv = (asTrimmedString(c.type) ?? asTrimmedString(c.provider) ?? 'unknown').toLowerCase();
+    const label = asTrimmedString(c.label) ?? asTrimmedString(c.email) ?? c.name;
+    if (c.disabled === true) {
+      skipped.push({
+        credentialName: c.name,
+        providerId: rawProv,
+        accountLabel: label,
+        reason: 'disabled',
+        detail: 'Credential is disabled in CLIProxyAPI',
+      });
+      continue;
+    }
+    const providerId = detectQuotaProvider(c);
+    if (!providerId) {
+      skipped.push({
+        credentialName: c.name,
+        providerId: rawProv,
+        accountLabel: label,
+        reason: 'unsupported_provider',
+        detail: `Provider "${rawProv}" does not have a built-in read-only quota adapter (supported: claude, codex, antigravity)`,
+      });
+      continue;
+    }
+    eligible.push({ file: c, providerId });
+  }
+  return { eligible, skipped };
+}
 
 export type ProxyInstanceResolutionStatus =
   | 'resolved'
@@ -333,6 +380,14 @@ export interface QuotaRefreshOptions {
   baseBackoffMs?: number;
   /** Cache TTL in ms (default: 60000). */
   cacheTtlMs?: number;
+  /**
+   * Explicit opt-in to download raw credential JSON solely to extract a missing
+   * Antigravity project_id (09.3). Defaults to false so Refresh All never silently
+   * downloads sensitive credential files.
+   */
+  allowRawCredentialFallback?: boolean;
+  /** Optional explicit per-credential project_id overrides supplied by operator. */
+  projectIdOverrides?: Readonly<Record<string, string>>;
   /** Clock function for deterministic testing. */
   now?: () => number;
   /** Sleep function for deterministic testing. */
@@ -570,13 +625,17 @@ export function resolveAntigravityProjectIdSync(file: ManagementCredentialFile):
 async function resolveAntigravityProjectId(
   file: ManagementCredentialFile,
   caller: ProxyApiCaller,
-  signal?: AbortSignal
+  options?: { allowRawCredentialFallback?: boolean; projectIdOverrides?: Readonly<Record<string, string>>; signal?: AbortSignal }
 ): Promise<string | null> {
+  const override = asTrimmedString(options?.projectIdOverrides?.[file.name]);
+  if (override) return override;
   const direct = resolveAntigravityProjectIdSync(file);
   if (direct) return direct;
+  // 09.3: Never implicitly download raw credential files unless explicitly opted in.
+  if (options?.allowRawCredentialFallback !== true) return null;
   if (!caller.downloadCredentialText || !file.name) return null;
   try {
-    const text = await caller.downloadCredentialText(file.name, signal);
+    const text = await caller.downloadCredentialText(file.name, options.signal);
     const parsed = JSON.parse(text);
     if (!isRecord(parsed)) return null;
     const top = asTrimmedString(parsed.project_id ?? parsed.projectId);
@@ -1440,9 +1499,32 @@ export class QuotaRefreshCoordinator {
             }
             rawParsed = parseClaudeQuotaSnapshots(usageRes.body, { ...meta, planType });
           } else {
-            const projectId = await resolveAntigravityProjectId(file, caller, options.signal);
+            const projectId = await resolveAntigravityProjectId(file, caller, {
+              allowRawCredentialFallback: options.allowRawCredentialFallback === true,
+              projectIdOverrides: options.projectIdOverrides,
+              signal: options.signal,
+            });
             if (!projectId) {
-              throw new Error('Missing Antigravity project_id on credential');
+              results[idx] = {
+                credentialKey: identity.credentialKey,
+                credentialName: file.name,
+                providerId,
+                proxyInstanceId: identity.proxyInstanceId,
+                identityStatus: identity.identityStatus,
+                upstreamAccountId: resolvedUpstreamId,
+                subscriptionId: identity.subscriptionId,
+                accountLabel: identity.accountLabel,
+                status: 'error',
+                outcome: 'missing_project_id',
+                planType: cached?.planType ?? null,
+                snapshots: priorWindows,
+                freshSnapshots: [],
+                observedAtMs: priorLastGoodMs,
+                lastGoodObservedAtMs: priorLastGoodMs,
+                error:
+                  'Missing Antigravity project_id metadata on credential. Set project_id on the credential or supply it manually (raw credential file download is disabled by default).',
+              };
+              continue;
             }
             const payloads: unknown[] = [];
             let lastErrText = '';

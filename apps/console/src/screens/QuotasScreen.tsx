@@ -4,6 +4,7 @@ import { ArrowsRotateLeft, ShieldCheck } from '@gravity-ui/icons';
 import type { QuotaSnapshotDTO, SubscriptionDTO } from '@cliproxy-finops/analytics-contracts';
 import {
   QuotaRefreshCoordinator,
+  classifyQuotaCredentials,
   computeCanonicalAccountKey,
   resolveActiveProxyInstance,
   type CredentialQuotaRefreshResult,
@@ -26,8 +27,19 @@ import { extractConfiguredPluginConfigs } from '../utils/routingBoard';
 
 type QuotaSortMode = 'remaining_asc' | 'reset_asc' | 'name_asc';
 
-function formatCellWindow(w: NormalizedQuotaWindow | null): React.ReactNode {
-  if (!w) return <Text variant="body-1" color="secondary">—</Text>;
+function formatCellWindow(
+  w: NormalizedQuotaWindow | null,
+  fallbackKind?: 'not_reported' | 'model_pool_only' | 'never_fetched'
+): React.ReactNode {
+  if (!w) {
+    if (fallbackKind === 'model_pool_only') {
+      return <Text variant="caption-2" color="secondary">Model pools</Text>;
+    }
+    if (fallbackKind === 'never_fetched') {
+      return <Text variant="caption-2" color="secondary">Never fetched</Text>;
+    }
+    return <Text variant="caption-2" color="secondary">Not reported</Text>;
+  }
   if (w.isExpired) return <Label size="xs" theme="normal">Reset</Label>;
   if (w.remainingPct === null) return <Text variant="body-1" color="secondary">Unavailable</Text>;
   const pct = Math.round(w.remainingPct);
@@ -146,7 +158,9 @@ export const QuotasScreen: React.FC = () => {
     setLoadError(null);
     try {
       const res = await analyticsClient.listQuotas();
-      const list = res.quotas ?? [];
+      const receivedAt = Date.now();
+      // 09.1: Stamp receipt time on each stored snapshot so open-tab aging advances accurately!
+      const list = (res.quotas ?? []).map((q) => ({ ...q, received_at_ms: receivedAt }));
       setStoredQuotas(list);
       coordinatorRef.current.seedKnownSnapshots(list);
     } catch (err) {
@@ -166,7 +180,7 @@ export const QuotasScreen: React.FC = () => {
     Promise.all([
       mgmtAdapter.listCredentials().catch(() => ({ files: [] })),
       mgmtAdapter.getConfig().catch(() => ({})),
-      mgmtAdapter.getServerId().catch(() => ({ server_id: '' })),
+      mgmtAdapter.getServerId().catch(() => ({ server_id: '', 'server-id': '' })),
     ]).then(([credsRes, cfgRes, srvRes]) => {
       if (cancelled) return;
       setMgmtCredentials((credsRes.files ?? []) as unknown as ManagementCredentialFile[]);
@@ -174,7 +188,7 @@ export const QuotasScreen: React.FC = () => {
       const obsCfg = pluginCfgs['finops-usage-observer'] ?? {};
       const fromCfg = typeof obsCfg.proxy_instance_id === 'string' ? obsCfg.proxy_instance_id.trim() : '';
       setMgmtPluginInstanceId(fromCfg);
-      const sid = typeof srvRes.server_id === 'string' ? srvRes.server_id.trim() : '';
+      const sid = String(srvRes['server-id'] ?? srvRes.server_id ?? '').trim();
       setMgmtServerId(sid);
     });
     return () => {
@@ -389,8 +403,10 @@ export const QuotasScreen: React.FC = () => {
       const okCount = results.filter((r) => r.status === 'ok').length;
       const emptyCount = results.filter((r) => r.outcome === 'empty_response').length;
       const errCount = results.filter((r) => r.status === 'error').length;
+      const classified = classifyQuotaCredentials(selectedFiles);
+      const skippedCount = classified.skipped.length;
       setNotice(
-        `Refreshed ${results.length} credential(s): ${okCount} ok${emptyCount > 0 ? ` (${emptyCount} empty)` : ''}, ${errCount} failed.${persistedNote}`
+        `Refreshed ${results.length} eligible credential(s): ${okCount} ok${emptyCount > 0 ? ` (${emptyCount} empty)` : ''}, ${errCount} failed${skippedCount > 0 ? `, ${skippedCount} skipped (unsupported/disabled)` : ''}.${persistedNote}`
       );
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Live provider quota refresh failed');
@@ -547,9 +563,45 @@ export const QuotasScreen: React.FC = () => {
           </Flex>
         ),
       },
-      { id: 'w5h', name: '5h left', cell: (r: FleetSeatRow) => formatCellWindow(r.fiveHourLeft) },
-      { id: 'w7d', name: '7d left', cell: (r: FleetSeatRow) => formatCellWindow(r.sevenDayLeft) },
-      { id: 'wmo', name: 'Monthly left', cell: (r: FleetSeatRow) => formatCellWindow(r.monthlyLeft) },
+      {
+        id: 'w5h',
+        name: '5h left',
+        cell: (r: FleetSeatRow) =>
+          formatCellWindow(
+            r.fiveHourLeft,
+            r.snapshots.length === 0
+              ? 'never_fetched'
+              : r.snapshots.some((s) => s.model_scope && s.model_scope !== '*')
+              ? 'model_pool_only'
+              : 'not_reported'
+          ),
+      },
+      {
+        id: 'w7d',
+        name: '7d left',
+        cell: (r: FleetSeatRow) =>
+          formatCellWindow(
+            r.sevenDayLeft,
+            r.snapshots.length === 0
+              ? 'never_fetched'
+              : r.snapshots.some((s) => s.model_scope && s.model_scope !== '*')
+              ? 'model_pool_only'
+              : 'not_reported'
+          ),
+      },
+      {
+        id: 'wmo',
+        name: 'Monthly left',
+        cell: (r: FleetSeatRow) =>
+          formatCellWindow(
+            r.monthlyLeft,
+            r.snapshots.length === 0
+              ? 'never_fetched'
+              : r.snapshots.some((s) => s.model_scope && s.model_scope !== '*')
+              ? 'model_pool_only'
+              : 'not_reported'
+          ),
+      },
       {
         id: 'constrained',
         name: 'Affected / Most Constrained Pool',
@@ -972,6 +1024,14 @@ export const QuotasScreen: React.FC = () => {
                 />
               )}
 
+              {seat.refreshResult?.outcome === 'missing_project_id' && (
+                <Alert
+                  theme="warning"
+                  title="Antigravity project_id missing — raw credential download skipped"
+                  message={seat.refreshResult.error ?? 'Supply project_id metadata on this credential to refresh Antigravity quotas without downloading secret credential files.'}
+                />
+              )}
+
               <QuotaWindowsPanel
                 snapshots={seat.snapshots}
                 nowMs={nowMs}
@@ -981,6 +1041,42 @@ export const QuotasScreen: React.FC = () => {
           ))}
         </div>
       )}
+
+      {/* 09.4: Unsupported / Disabled Credentials Separated Clearly from Failed Refreshes */}
+      {dataMode === 'live' && hasManagement && (() => {
+        const skipped = classifyQuotaCredentials(mgmtCredentials).skipped;
+        if (skipped.length === 0) return null;
+        return (
+          <div className="cpa-panel" data-testid="quota-skipped-credentials-panel">
+            <Flex direction="column" gap="spacing-half">
+              <Text variant="subheader-2">
+                Excluded / Unsupported Quota Credentials ({skipped.length})
+              </Text>
+              <Text variant="caption-2" color="secondary">
+                Listed separately from failed refreshes. Read-only live quota adapters are currently scoped to Claude, Codex, and Antigravity.
+              </Text>
+            </Flex>
+            <ConsoleTable
+              data={skipped}
+              emptyMessage="No skipped credentials."
+              columns={[
+                { id: 'name', name: 'Credential', cell: (r) => <span className="cpa-mono">{r.credentialName}</span> },
+                { id: 'prov', name: 'Provider Family', cell: (r) => <Label size="xs" theme="normal">{r.providerId}</Label> },
+                {
+                  id: 'reason',
+                  name: 'Classification',
+                  cell: (r) => (
+                    <Label size="xs" theme="info">
+                      {r.reason === 'disabled' ? 'Disabled' : 'Unsupported family'}
+                    </Label>
+                  ),
+                },
+                { id: 'detail', name: 'Detail', accessorKey: 'detail' },
+              ]}
+            />
+          </div>
+        );
+      })()}
     </Flex>
   );
 };

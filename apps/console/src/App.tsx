@@ -17,6 +17,7 @@ import {
   ChartAreaStacked,
   ChartColumn,
   CircleDollar,
+  CircleInfo,
   Clock,
   Cpu,
   CreditCard,
@@ -61,12 +62,17 @@ import {
   TokenAnalyticsScreen,
 } from './screens/AnalyticsScreens';
 import {
+  ClientApiKeysScreen,
   ConfigEditorScreen,
   CredentialsScreen,
   LogsDiagnosticsScreen,
+  OAuthExcludedModelsScreen,
+  OAuthModelAliasScreen,
+  OAuthOnboardingScreen,
   PricingConfigScreen,
   ProvidersScreen,
   SettingsScreen,
+  SystemScreen,
 } from './screens/ManagementScreens';
 import { QuotasScreen } from './screens/QuotasScreen';
 import { RoutingScreen } from './screens/RoutingScreen';
@@ -169,9 +175,9 @@ const ConsoleShell: React.FC = () => {
   };
 
   const menuItems: MenuItem[] = [
+    { id: 'overview', title: 'Overview', icon: Pulse, current: route === 'overview', onItemClick: () => navigateTo('overview') },
     ...(hasAnalytics
       ? [
-          { id: 'overview', title: 'Overview', icon: Pulse, current: route === 'overview', onItemClick: () => navigateTo('overview') },
           { id: 'live', title: 'Live Activity', icon: ChartAreaStacked, current: route === 'live', onItemClick: () => navigateTo('live') },
         ]
       : []),
@@ -191,20 +197,24 @@ const ConsoleShell: React.FC = () => {
     ...(hasManagement
       ? [
           { id: 'routing', title: 'Routing', icon: BranchesRight, current: route === 'routing', onItemClick: () => navigateTo('routing') },
-          { id: 'providers', title: 'Providers', icon: Server, current: route === 'providers', onItemClick: () => navigateTo('providers') },
+          { id: 'providers', title: 'Providers', icon: Server, current: route === 'providers' || route === 'quick-start', onItemClick: () => navigateTo('providers') },
         ]
       : []),
-    { id: 'credentials', title: 'Credentials & Keys', icon: Key, current: route === 'credentials', onItemClick: () => navigateTo('credentials') },
+    { id: 'credentials', title: 'Credentials & OAuth', icon: Key, current: route === 'credentials' || route === 'oauth' || route === 'oauth-excluded' || route === 'oauth-model-alias', onItemClick: () => navigateTo('credentials') },
     ...(hasManagement
-      ? [{ id: 'plugins', title: 'Plugins & Collector', icon: Puzzle, current: route === 'plugins', onItemClick: () => navigateTo('plugins') }]
+      ? [
+          { id: 'api-keys', title: 'Client API Keys', icon: Lock, current: route === 'api-keys', onItemClick: () => navigateTo('api-keys') },
+          { id: 'plugins', title: 'Plugins & Store', icon: Puzzle, current: route === 'plugins', onItemClick: () => navigateTo('plugins') },
+        ]
       : []),
     ...(hasAnalytics
       ? [{ id: 'pricing', title: 'Pricing Catalogue', icon: TagDollar, current: route === 'pricing', onItemClick: () => navigateTo('pricing') }]
       : []),
     ...(hasManagement
       ? [
-          { id: 'config', title: 'Config YAML', icon: FileText, current: route === 'config', onItemClick: () => navigateTo('config') },
+          { id: 'config', title: 'Config & YAML', icon: FileText, current: route === 'config', onItemClick: () => navigateTo('config') },
           { id: 'logs', title: 'Logs & Diagnostics', icon: ListUl, current: route === 'logs', onItemClick: () => navigateTo('logs') },
+          { id: 'system', title: 'System & Models', icon: CircleInfo, current: route === 'system', onItemClick: () => navigateTo('system') },
         ]
       : []),
     { id: 'settings', title: 'Settings & Backup', icon: Gear, current: route === 'settings', onItemClick: () => navigateTo('settings') },
@@ -354,8 +364,18 @@ const ConsoleShell: React.FC = () => {
         return <RoutingScreen />;
       case 'providers':
         return <ProvidersScreen />;
+      case 'quick-start':
+        return <ProvidersScreen initialQuickStart />;
       case 'credentials':
         return <CredentialsScreen />;
+      case 'oauth':
+        return <OAuthOnboardingScreen />;
+      case 'oauth-excluded':
+        return <OAuthExcludedModelsScreen />;
+      case 'oauth-model-alias':
+        return <OAuthModelAliasScreen />;
+      case 'api-keys':
+        return <ClientApiKeysScreen />;
       case 'plugins':
         return <PluginsScreen />;
       case 'pricing':
@@ -364,6 +384,8 @@ const ConsoleShell: React.FC = () => {
         return <ConfigEditorScreen />;
       case 'logs':
         return <LogsDiagnosticsScreen />;
+      case 'system':
+        return <SystemScreen />;
       case 'settings':
         return <SettingsScreen />;
     }
@@ -651,7 +673,7 @@ const ConsoleShell: React.FC = () => {
           logo={{
             text: 'CLIProxyAPI FinOps',
             icon: Pulse,
-            onClick: () => setRoute(hasAnalytics ? 'overview' : 'providers'),
+            onClick: () => setRoute('overview'),
           }}
           menuItems={menuItems}
           renderContent={() => shellContent}
