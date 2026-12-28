@@ -5,6 +5,12 @@ export type AutoRoutingScoreKind =
   | 'cooldown'
   | 'unavailable';
 
+export type AutoRoutingPanelState =
+  | 'active'
+  | 'disabled'
+  | 'status_unavailable'
+  | 'demo';
+
 export interface AutoRoutingQuotaCell {
   remainingPct: number | null;
   resetsAtMs: number | null;
@@ -58,7 +64,7 @@ function asFiniteNumber(v: unknown): number | null {
 }
 
 function parseTimestampMs(v: unknown): number | null {
-  if (v === null || v === undefined || v === '') return null;
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
   if (typeof v === 'number' && Number.isFinite(v)) {
     if (v <= 0) return null;
     // Heuristic: epoch seconds (< 1e12) vs epoch milliseconds
@@ -77,10 +83,32 @@ function parseTimestampMs(v: unknown): number | null {
   return null;
 }
 
+function parseCooldownUntilMs(v: unknown, nowMs: number): number | null {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    if (v <= 0) return null;
+    if (v >= 1_000_000_000_000) return Math.round(v);
+    if (v >= 1_000_000_000) return Math.round(v * 1000);
+    // Relative duration in seconds
+    return nowMs + Math.round(v * 1000);
+  }
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!trimmed) return null;
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && num > 0) {
+      if (num >= 1_000_000_000_000) return Math.round(num);
+      if (num >= 1_000_000_000) return Math.round(num * 1000);
+      return nowMs + Math.round(num * 1000);
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
 function normalizePercent(raw: number | null, isUtilization = false): number | null {
   if (raw === null || !Number.isFinite(raw)) return null;
-  // Support 0..1 fractional ratio if <= 1 and > 0? Wait: 0.5% could be 0.5!
-  // Only treat fractional if field explicitly named *_ratio or *_fraction; otherwise treat as 0..100 percent.
   const clamped = Math.max(0, Math.min(100, raw));
   return isUtilization ? Math.max(0, Math.min(100, 100 - clamped)) : clamped;
 }
@@ -98,12 +126,22 @@ function parseWindowObject(
         obj.remainingPct ??
         obj.remaining_percent ??
         obj.remainingPercent ??
-        obj.remaining
+        obj.remaining ??
+        obj.left_pct ??
+        obj.leftPct ??
+        obj.left ??
+        obj.pct ??
+        obj.percent ??
+        obj.available_pct ??
+        obj.availablePct ??
+        (typeof obj.available === 'number' ? obj.available : undefined)
     ),
     false
   );
   if (remainingPct === null) {
-    const remRatio = asFiniteNumber(obj.remaining_ratio ?? obj.remainingRatio);
+    const remRatio = asFiniteNumber(
+      obj.remaining_ratio ?? obj.remainingRatio ?? obj.ratio ?? obj.fraction
+    );
     if (remRatio !== null) {
       remainingPct = Math.max(0, Math.min(100, remRatio <= 1 ? remRatio * 100 : remRatio));
     }
@@ -114,10 +152,10 @@ function parseWindowObject(
         obj.utilizationPct ??
         obj.used_pct ??
         obj.usedPct ??
-        obj.utilization
+        obj.utilization ??
+        obj.used
     );
     if (util !== null) {
-      // If utilization is in 0..1 when field is literally `utilization` and <= 1 and > 0 (e.g. Anthropic 0.65), convert.
       const pctVal = util > 0 && util <= 1 && obj.utilization !== undefined ? util * 100 : util;
       remainingPct = normalizePercent(pctVal, true);
     }
@@ -125,18 +163,29 @@ function parseWindowObject(
 
   const resetsAtMs =
     parseTimestampMs(
-      obj.resets_at_ms ??
+      obj.reset ??
+        obj.resets ??
+        obj.resets_at_ms ??
         obj.resetsAtMs ??
         obj.reset_at_ms ??
         obj.resetAtMs ??
         obj.resets_at ??
         obj.resetsAt ??
         obj.reset_at ??
-        obj.resetAt
+        obj.resetAt ??
+        obj.reset_time ??
+        obj.resetTime
     ) ??
     (() => {
       const sec = asFiniteNumber(
-        obj.reset_in_seconds ?? obj.resetInSeconds ?? obj.resets_in_seconds ?? obj.resetsInSeconds
+        obj.reset_in ??
+          obj.resetIn ??
+          obj.reset_in_seconds ??
+          obj.resetInSeconds ??
+          obj.resets_in_seconds ??
+          obj.resetsInSeconds ??
+          obj.reset_seconds ??
+          obj.resetSeconds
       );
       return sec !== null && sec > 0 ? nowMs + Math.round(sec * 1000) : null;
     })();
@@ -146,6 +195,7 @@ function parseWindowObject(
   const expired =
     obj.expired === true ||
     obj.is_expired === true ||
+    obj.usable === false && resetsAtMs !== null && resetsAtMs <= nowMs ||
     (resetsAtMs !== null && resetsAtMs <= nowMs);
   const stale = obj.stale === true || obj.is_stale === true || observationStale;
 
@@ -172,22 +222,29 @@ function extractFlatWindow(
   }
 
   for (const p of prefixes) {
+    const directNumeric = typeof item[p] === 'number' ? item[p] : undefined;
     const rem = asFiniteNumber(
       item[`${p}_remaining_pct`] ??
         item[`${p}_remaining_percent`] ??
         item[`${p}_remaining`] ??
         item[`${p}RemainingPct`] ??
-        item[`${p}Remaining`]
+        item[`${p}Remaining`] ??
+        item[`${p}_left`] ??
+        item[`${p}_pct`] ??
+        directNumeric
     );
     const util = asFiniteNumber(
       item[`${p}_utilization_pct`] ??
         item[`${p}_used_pct`] ??
+        item[`${p}_used`] ??
         item[`${p}UtilizationPct`] ??
         item[`${p}UsedPct`]
     );
     const resetsAtMs =
       parseTimestampMs(
-        item[`${p}_resets_at_ms`] ??
+        item[`${p}_reset`] ??
+          item[`${p}Reset`] ??
+          item[`${p}_resets_at_ms`] ??
           item[`${p}_reset_at_ms`] ??
           item[`${p}_resets_at`] ??
           item[`${p}_reset_at`] ??
@@ -197,7 +254,8 @@ function extractFlatWindow(
       ) ??
       (() => {
         const sec = asFiniteNumber(
-          item[`${p}_reset_in_seconds`] ??
+          item[`${p}_reset_in`] ??
+            item[`${p}_reset_in_seconds`] ??
             item[`${p}_resets_in_seconds`] ??
             item[`${p}ResetInSeconds`]
         );
@@ -225,6 +283,7 @@ function classifyAccountScore(params: {
   reasonRaw: string;
   modeRaw: string;
   sourceRaw: string;
+  customFlag: boolean;
   priority: number | null;
   weight: number | null;
   cooldownRemainingMs: number | null;
@@ -234,14 +293,21 @@ function classifyAccountScore(params: {
   hasUsableWindow: boolean;
   observationStale: boolean;
 }): { scoreKind: AutoRoutingScoreKind; statusLabel: string; reason: string } {
-  const combined = `${params.statusRaw} ${params.reasonRaw} ${params.modeRaw} ${params.sourceRaw}`
-    .trim()
-    .toLowerCase();
+  const statusLower = params.statusRaw.trim().toLowerCase();
+  const modeLower = params.modeRaw.trim().toLowerCase();
+  const sourceLower = params.sourceRaw.trim().toLowerCase();
+  const combined = `${statusLower} ${params.reasonRaw.trim().toLowerCase()} ${modeLower} ${sourceLower}`.trim();
 
-  // 1. Custom priority (explicitly separated from unavailable!)
+  // 1. Custom priority (explicitly separated from unavailable and neutral fallback!)
   if (
+    params.customFlag ||
+    statusLower === 'custom' ||
+    modeLower === 'custom' ||
+    sourceLower === 'custom' ||
+    /\bcustom\b/.test(statusLower) ||
     combined.includes('custom_priority') ||
     combined.includes('custom priority') ||
+    combined.includes('custom-priority') ||
     combined.includes('nonzero_priority') ||
     combined.includes('non-zero priority') ||
     combined.includes('priority_override') ||
@@ -249,7 +315,10 @@ function classifyAccountScore(params: {
   ) {
     return {
       scoreKind: 'custom_priority',
-      statusLabel: `Custom priority (P${params.priority ?? '≠0'})`,
+      statusLabel:
+        params.priority !== null && params.priority !== 0
+          ? `Custom priority (P${params.priority})`
+          : 'Custom priority',
       reason:
         params.reasonRaw ||
         'Non-zero credential priority — quota-aware scheduler defers this pool to core routing.',
@@ -260,7 +329,10 @@ function classifyAccountScore(params: {
   if (
     (params.cooldownRemainingMs !== null && params.cooldownRemainingMs > 0) ||
     combined.includes('cooldown') ||
-    combined.includes('cooling')
+    combined.includes('cooling') ||
+    statusLower === 'retry' ||
+    statusLower === 'rate_limited' ||
+    statusLower === 'rate-limited'
   ) {
     return {
       scoreKind: 'cooldown',
@@ -278,6 +350,7 @@ function classifyAccountScore(params: {
     combined.includes('unsupported') ||
     combined.includes('ineligible') ||
     combined.includes('paused') ||
+    combined.includes('excluded') ||
     combined.includes('error') ||
     combined.includes('auth_failed')
   ) {
@@ -296,14 +369,20 @@ function classifyAccountScore(params: {
   }
 
   // 4. Explicit neutral fallback vs fresh computed score
+  const isNeutralWeight = params.weight === null || Math.abs(params.weight - 1) <= 1e-6;
   const explicitFallback =
     params.fallbackFlag === true ||
     params.computedFlag === false ||
+    statusLower === 'fallback' ||
+    statusLower === 'neutral' ||
+    statusLower === 'stale' ||
+    statusLower === 'expired' ||
+    statusLower === 'no_observation' ||
+    statusLower === 'unobserved' ||
+    (statusLower === 'default' && isNeutralWeight) ||
     combined.includes('fallback') ||
     combined.includes('neutral') ||
-    combined.includes('default') ||
     combined.includes('stale') ||
-    combined.includes('expired') ||
     combined.includes('no_observation') ||
     combined.includes('unobserved');
 
@@ -319,7 +398,14 @@ function classifyAccountScore(params: {
     };
   }
 
-  if (params.computedFlag === true || combined.includes('computed') || combined.includes('scored')) {
+  if (
+    params.computedFlag === true ||
+    statusLower === 'computed' ||
+    statusLower === 'scored' ||
+    statusLower === 'fresh' ||
+    combined.includes('computed') ||
+    combined.includes('scored')
+  ) {
     return {
       scoreKind: 'computed',
       statusLabel: 'Computed score',
@@ -327,8 +413,16 @@ function classifyAccountScore(params: {
     };
   }
 
-  // Fallback heuristic when plugin doesn't send explicit score_kind boolean
+  // Fresh usable window or non-neutral computed weight (e.g. 5.38, 0.08, 0.70)
   if (params.hasUsableWindow && !params.observationStale && params.weight !== null) {
+    return {
+      scoreKind: 'computed',
+      statusLabel: 'Computed score',
+      reason: params.reasonRaw || 'Fresh quota-weighted score from recent provider observation.',
+    };
+  }
+
+  if (!params.observationStale && params.weight !== null && params.weight > 0 && !isNeutralWeight) {
     return {
       scoreKind: 'computed',
       statusLabel: 'Computed score',
@@ -404,14 +498,14 @@ function collectRawEntries(raw: unknown): Array<{ item: Record<string, unknown>;
 
 export function parseSubscriptionRoutingSnapshot(
   raw: unknown,
-  nowMs: number = Date.now()
+  nowMs?: number
 ): AutoRoutingSnapshot {
   const root = isRecord(raw) ? raw : {};
   const staleAfterMin = asFiniteNumber(
-    root.stale_after_minutes ?? root.staleAfterMinutes ?? root.max_observation_age_minutes
+    root.stale_after_minutes ?? root.staleAfterMinutes ?? root.max_observation_age_minutes ?? root.ttl_minutes
   );
   const staleAfterSec = asFiniteNumber(
-    root.stale_after_seconds ?? root.staleAfterSeconds ?? root.max_observation_age_seconds
+    root.stale_after_seconds ?? root.staleAfterSeconds ?? root.max_observation_age_seconds ?? root.max_age_seconds ?? root.ttl_seconds
   );
   const staleAfterMs =
     staleAfterMin !== null && staleAfterMin > 0
@@ -421,14 +515,19 @@ export function parseSubscriptionRoutingSnapshot(
       : DEFAULT_STALE_AFTER_MS;
 
   const generatedAtMs = parseTimestampMs(
-    root.generated_at_ms ??
+    root.at ??
+      root.generated_at_ms ??
       root.generatedAtMs ??
       root.generated_at ??
       root.generatedAt ??
       root.updated_at_ms ??
       root.updated_at ??
-      root.timestamp
+      root.timestamp ??
+      root.ts
   );
+
+  // When caller omits nowMs (e.g. deterministic fixture parsing), use the snapshot's own `at` timestamp!
+  const refNowMs = nowMs ?? generatedAtMs ?? Date.now();
 
   const pluginEnabled = root.enabled !== false && root.active !== false;
   const rawEntries = collectRawEntries(raw);
@@ -443,6 +542,8 @@ export function parseSubscriptionRoutingSnapshot(
           item.label ??
           item.credential_name ??
           item.credentialName ??
+          item.credential ??
+          item.file ??
           item.email ??
           item.auth_id ??
           item.id
@@ -459,20 +560,23 @@ export function parseSubscriptionRoutingSnapshot(
       'unknown';
 
     const lastObservedAtMs = parseTimestampMs(
-      item.last_observed_at_ms ??
-        item.lastObservedAtMs ??
+      item.observed ??
         item.observed_at_ms ??
         item.observedAtMs ??
+        item.observed_at ??
+        item.observedAt ??
+        item.last_observed_at_ms ??
+        item.lastObservedAtMs ??
         item.last_observation_at ??
         item.lastObservationAt ??
         item.last_observed_at ??
         item.lastObservedAt ??
-        item.observed_at ??
-        item.observedAt ??
-        item.updated_at
+        item.last_observation ??
+        item.updated_at ??
+        item.updatedAt
     );
     const observationAgeMs =
-      lastObservedAtMs !== null ? Math.max(0, nowMs - lastObservedAtMs) : null;
+      lastObservedAtMs !== null ? Math.max(0, refNowMs - lastObservedAtMs) : null;
     const observationStale =
       item.stale === true ||
       item.observation_stale === true ||
@@ -480,30 +584,43 @@ export function parseSubscriptionRoutingSnapshot(
 
     const shortQuota = extractFlatWindow(
       item,
-      ['short_window', 'shortWindow', 'short', 'five_hour', 'fiveHour', 'window_5h', 'session', 'primary'],
-      nowMs,
+      ['short', 'short_window', 'shortWindow', 'five_hour', 'fiveHour', 'window_5h', 'session', 'primary'],
+      refNowMs,
       observationStale
     );
     const weeklyQuota = extractFlatWindow(
       item,
-      ['weekly_window', 'weeklyWindow', 'weekly', 'seven_day', 'sevenDay', 'window_7d', 'secondary'],
-      nowMs,
+      ['long', 'long_window', 'longWindow', 'weekly', 'weekly_window', 'weeklyWindow', 'seven_day', 'sevenDay', 'window_7d', 'secondary'],
+      refNowMs,
       observationStale
     );
 
-    const cooldownUntilMs = parseTimestampMs(
-      item.cooldown_until_ms ??
+    const cooldownUntilMs = parseCooldownUntilMs(
+      item.retry ??
+        item.retry_at ??
+        item.retryAt ??
+        item.retry_after ??
+        item.retryAfter ??
+        item.cooldown_until_ms ??
         item.cooldownUntilMs ??
         item.cooldown_until ??
         item.cooldownUntil ??
-        item.next_retry_after
+        item.next_retry_after ??
+        item.nextRetryAfter ??
+        item.cooldown_at ??
+        item.cooldown,
+      refNowMs
     );
     const cooldownRemSec = asFiniteNumber(
-      item.cooldown_remaining_seconds ?? item.cooldownRemainingSeconds ?? item.cooldown_seconds
+      item.cooldown_remaining_seconds ??
+        item.cooldownRemainingSeconds ??
+        item.cooldown_seconds ??
+        item.retry_in_seconds ??
+        item.retry_after_seconds
     );
     const cooldownRemainingMs =
-      cooldownUntilMs !== null && cooldownUntilMs > nowMs
-        ? cooldownUntilMs - nowMs
+      cooldownUntilMs !== null && cooldownUntilMs > refNowMs
+        ? cooldownUntilMs - refNowMs
         : cooldownRemSec !== null && cooldownRemSec > 0
         ? Math.round(cooldownRemSec * 1000)
         : null;
@@ -532,6 +649,12 @@ export function parseSubscriptionRoutingSnapshot(
     const modeRaw = asString(item.weight_mode ?? item.weightMode ?? item.score_mode ?? item.scoreMode ?? item.mode);
     const sourceRaw = asString(item.weight_source ?? item.weightSource ?? item.source);
 
+    const customFlag =
+      item.custom === true ||
+      item.custom_priority === true ||
+      item.customPriority === true ||
+      (typeof item.custom === 'number' && Number.isFinite(item.custom) && item.custom !== 0);
+
     const availableFlag =
       typeof item.available === 'boolean'
         ? item.available
@@ -547,6 +670,8 @@ export function parseSubscriptionRoutingSnapshot(
         ? item.fallback
         : typeof item.neutral_fallback === 'boolean'
         ? item.neutral_fallback
+        : typeof item.neutral === 'boolean'
+        ? item.neutral
         : null;
     const computedFlag =
       typeof item.is_computed === 'boolean'
@@ -560,6 +685,7 @@ export function parseSubscriptionRoutingSnapshot(
       reasonRaw,
       modeRaw,
       sourceRaw,
+      customFlag,
       priority,
       weight,
       cooldownRemainingMs,
@@ -615,6 +741,19 @@ export function parseSubscriptionRoutingSnapshot(
     pluginEnabled,
     rows,
   };
+}
+
+export function deriveAutoRoutingPanelState(params: {
+  dataMode: 'live' | 'synthetic';
+  pluginLoadError: string | null;
+  quotaAwarePlugin: { registered: boolean; effectiveEnabled: boolean } | null;
+}): AutoRoutingPanelState {
+  if (params.dataMode !== 'live') return 'demo';
+  if (params.pluginLoadError) return 'status_unavailable';
+  if (params.quotaAwarePlugin?.registered && params.quotaAwarePlugin?.effectiveEnabled) {
+    return 'active';
+  }
+  return 'disabled';
 }
 
 export function formatSchedulerWeight(weight: number | null): string {

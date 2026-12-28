@@ -517,6 +517,11 @@ export interface PluginMetadata {
   configFields: PluginConfigField[];
 }
 
+export interface PluginManagementRoute {
+  method: string;
+  path: string;
+}
+
 export interface PluginListEntry {
   id: string;
   path: string;
@@ -528,7 +533,7 @@ export interface PluginListEntry {
   artifactSha256?: string;
   runtimePriority?: number;
   fused?: boolean;
-  managementRoutes?: string[];
+  managementRoutes?: PluginManagementRoute[];
   supportsOAuth: boolean;
   oauthProvider?: string;
   oauthProviders?: string[];

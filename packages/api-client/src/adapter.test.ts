@@ -313,6 +313,10 @@ test('plugin routes: listPluginsNormalized extracts runtime_generation and getPl
               effective_enabled: true,
               runtime_generation: 77,
               runtime_priority: 5,
+              management_routes: [
+                { method: 'get', path: '/subscription-routing' },
+                'POST /reset',
+              ],
             },
           ],
         }),
@@ -339,6 +343,10 @@ test('plugin routes: listPluginsNormalized extracts runtime_generation and getPl
   const list = await adapter.listPluginsNormalized();
   assert.equal(list.plugins[0].runtimeGeneration, '77');
   assert.equal(list.plugins[0].runtimePriority, 5);
+  assert.deepEqual(list.plugins[0].managementRoutes, [
+    { method: 'GET', path: '/subscription-routing' },
+    { method: 'POST', path: '/reset' },
+  ]);
 
   const routing = await adapter.getPluginRoute<{ accounts: Array<{ account: string; weight: number }> }>(
     'quota-aware',

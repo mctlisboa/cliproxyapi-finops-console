@@ -4,6 +4,7 @@ import type {
   PluginConfigField,
   PluginListEntry,
   PluginListResponse,
+  PluginManagementRoute,
   PluginMenu,
   PluginMetadata,
   PluginOAuthProviderEntry,
@@ -255,6 +256,29 @@ function normalizePluginMenus(value: unknown): PluginMenu[] {
   return out;
 }
 
+function normalizePluginManagementRoutes(value: unknown): PluginManagementRoute[] {
+  if (!Array.isArray(value)) return [];
+  const out: PluginManagementRoute[] = [];
+  for (const item of value) {
+    if (isRecord(item)) {
+      const path = asStr(item.path).trim();
+      if (!path) continue;
+      const method = (asStr(item.method).trim() || 'GET').toUpperCase();
+      out.push({ method, path });
+    } else if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split(/\s+/);
+      if (parts.length >= 2) {
+        out.push({ method: parts[0].toUpperCase(), path: parts.slice(1).join(' ') });
+      } else {
+        out.push({ method: 'GET', path: trimmed });
+      }
+    }
+  }
+  return out;
+}
+
 function normalizePluginMetadata(value: unknown): PluginMetadata | null {
   if (!isRecord(value)) return null;
   const name = asStr(value.name).trim();
@@ -320,9 +344,7 @@ export function normalizePluginListResponse(raw: unknown): PluginListResponse {
         ? item.runtime_priority
         : undefined;
     const fused = typeof item.fused === 'boolean' ? item.fused : undefined;
-    const managementRoutes = Array.isArray(item.management_routes)
-      ? item.management_routes.map((r) => asStr(r).trim()).filter(Boolean)
-      : undefined;
+    const managementRoutes = normalizePluginManagementRoutes(item.management_routes);
     plugins.push({
       id,
       path: asStr(item.path).trim(),

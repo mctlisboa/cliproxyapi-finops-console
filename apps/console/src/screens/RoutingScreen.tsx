@@ -36,6 +36,7 @@ import {
   type RoutingStrategy,
 } from '../utils/routingBoard';
 import {
+  deriveAutoRoutingPanelState,
   formatSchedulerWeight,
   parseSubscriptionRoutingSnapshot,
   type AutoRoutingAccountRow,
@@ -177,6 +178,16 @@ export const RoutingScreen: React.FC = () => {
     [plugins]
   );
 
+  const autoRoutingPanelState = useMemo(
+    () =>
+      deriveAutoRoutingPanelState({
+        dataMode,
+        pluginLoadError,
+        quotaAwarePlugin,
+      }),
+    [dataMode, pluginLoadError, quotaAwarePlugin]
+  );
+
   const loadAutoRouting = useCallback(
     async (explicitPlugin?: PluginListEntry | null) => {
       if (dataMode !== 'live') {
@@ -245,10 +256,17 @@ export const RoutingScreen: React.FC = () => {
 
       setAutoRoutingLoading(true);
       try {
+        const advertisedRoute = targetPlugin.managementRoutes?.find(
+          (r) => r.method === 'GET' && r.path.replace(/^\/+/, '').includes('subscription-routing')
+        );
+        const subpath = advertisedRoute
+          ? advertisedRoute.path.replace(/^\/+/, '')
+          : 'subscription-routing';
+
         const fetchWithGen = async (gen?: string) => {
           const raw = await mgmtAdapter.getPluginRoute<unknown>(
             QUOTA_AWARE_PLUGIN_ID,
-            'subscription-routing',
+            subpath,
             { generation: gen }
           );
           const ts = Date.now();
@@ -910,14 +928,26 @@ export const RoutingScreen: React.FC = () => {
                   <Icon data={Puzzle} size={16} />
                   <Text variant="subheader-2">Automatic Subscription Routing</Text>
                   <Label size="xs" theme="info">Read-only · Live Scheduler</Label>
-                  {dataMode === 'live' && quotaAwarePlugin?.effectiveEnabled && (
-                    <Label size="xs" theme="success">
-                      {quotaAwarePlugin.metadata?.name || 'quota-aware'}
-                      {quotaAwarePlugin.metadata?.version ? ` v${quotaAwarePlugin.metadata.version}` : ''}
+                  {autoRoutingPanelState === 'active' && (
+                    <Label size="xs" theme="success" data-testid="auto-routing-state-badge">
+                      Active · {quotaAwarePlugin?.metadata?.name || 'quota-aware'}
+                      {quotaAwarePlugin?.metadata?.version ? ` v${quotaAwarePlugin.metadata.version}` : ''}
                     </Label>
                   )}
-                  {dataMode !== 'live' && (
-                    <Label size="xs" theme="warning">Demo Preview</Label>
+                  {autoRoutingPanelState === 'status_unavailable' && (
+                    <Label size="xs" theme="warning" data-testid="auto-routing-state-badge">
+                      Status unavailable
+                    </Label>
+                  )}
+                  {autoRoutingPanelState === 'disabled' && (
+                    <Label size="xs" theme="normal" data-testid="auto-routing-state-badge">
+                      Disabled
+                    </Label>
+                  )}
+                  {autoRoutingPanelState === 'demo' && (
+                    <Label size="xs" theme="warning" data-testid="auto-routing-state-badge">
+                      Demo Preview
+                    </Label>
                   )}
                 </Flex>
                 <Text variant="caption-2" color="secondary">
@@ -925,12 +955,12 @@ export const RoutingScreen: React.FC = () => {
                 </Text>
               </Flex>
               <Flex alignItems="center" gap="spacing-2" wrap="wrap">
-                {autoRoutingLastFetchedMs && (
+                {(autoRouting?.generatedAtMs ?? autoRoutingLastFetchedMs) && (
                   <Text variant="caption-2" color="secondary" className="cpa-mono">
-                    Updated {formatObservationAge(Math.max(0, nowMs - autoRoutingLastFetchedMs))}
+                    Snapshot {formatObservationAge(Math.max(0, nowMs - (autoRouting?.generatedAtMs ?? autoRoutingLastFetchedMs!)))}
                   </Text>
                 )}
-                {(dataMode !== 'live' || (quotaAwarePlugin?.registered && quotaAwarePlugin.effectiveEnabled)) && (
+                {(autoRoutingPanelState === 'demo' || autoRoutingPanelState === 'active') && (
                   <Button
                     view="outlined"
                     size="xs"
@@ -945,7 +975,7 @@ export const RoutingScreen: React.FC = () => {
               </Flex>
             </Flex>
 
-            {autoRoutingError && (
+            {autoRoutingError && autoRoutingPanelState === 'active' && (
               <Alert
                 theme="warning"
                 title="Automatic subscription routing snapshot unavailable"
@@ -953,14 +983,21 @@ export const RoutingScreen: React.FC = () => {
               />
             )}
 
-            {dataMode === 'live' && (!quotaAwarePlugin || !quotaAwarePlugin.registered || !quotaAwarePlugin.effectiveEnabled) ? (
+            {autoRoutingPanelState === 'status_unavailable' ? (
+              <Alert
+                theme="warning"
+                title="Automatic scheduler status unavailable"
+                message={`Unable to verify whether the quota-aware scheduler is active (${pluginLoadError}). The scheduler may still be running normally on CLIProxyAPI — retry loading plugin status before modifying core routing weights.`}
+                actions={<Alert.Action onClick={() => void loadBoard()}>Retry</Alert.Action>}
+              />
+            ) : autoRoutingPanelState === 'disabled' ? (
               <Alert
                 theme="info"
-                title="Quota-aware automatic scheduler is not active"
+                title="Quota-aware automatic scheduler is disabled"
                 message={
                   quotaAwarePlugin
                     ? `Plugin "${quotaAwarePlugin.id}" is installed but currently disabled or unregistered. Enable it in Plugins & Store to activate dynamic quota-weighted routing.`
-                    : 'No active quota-aware plugin detected in GET /v8/management/plugins. Core routing settings below control account selection.'
+                    : 'No quota-aware plugin is installed in GET /v8/management/plugins. Core routing settings below control account selection.'
                 }
               />
             ) : (

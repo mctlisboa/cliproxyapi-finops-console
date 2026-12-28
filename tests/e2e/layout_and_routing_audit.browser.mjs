@@ -125,6 +125,7 @@ async function run() {
 
   const LONG_ETAG = '"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"';
   const pluginRouteCalls = [];
+  let failPlugins503 = false;
 
   const subscriptions = [
     {
@@ -307,6 +308,9 @@ async function run() {
     }
 
     if (p === '/v8/management/plugins') {
+      if (failPlugins503) {
+        return sendJSON(503, { error: 'plugin registry temporarily unavailable' });
+      }
       return sendJSON(200, {
         plugins_enabled: true,
         plugins_dir: 'plugins',
@@ -320,6 +324,7 @@ async function run() {
             effective_enabled: true,
             runtime_generation: 42,
             runtime_priority: 5,
+            management_routes: [{ method: 'GET', path: '/subscription-routing' }],
             supports_quota: true,
             metadata: { name: 'Node AO quota scheduler', version: '1.1.0' },
           },
@@ -341,55 +346,54 @@ async function run() {
       pluginRouteCalls.push({
         generation: req.headers['x-cpa-plugin-generation'] || '',
       });
+      // Actual quota-aware v1.1.0 response schema: at, observed, short, long, reset, retry, custom
       return sendJSON(200, {
-        generated_at_ms: now,
-        stale_after_minutes: 30,
+        at: new Date(now).toISOString(),
         accounts: [
           {
             account: 'claude-01.json',
             provider: 'claude',
             status: 'active',
-            is_computed: true,
-            weight: 4.73,
-            priority: 0,
-            short_window: { remaining_pct: 90, resets_at_ms: now + 20 * 60_000 },
-            weekly_window: { remaining_pct: 72, resets_at_ms: now + 3 * 86400_000 },
-            last_observed_at_ms: now - 30_000,
+            weight: 5.38,
+            observed: new Date(now - 90_000).toISOString(),
+            short: { remaining: 90, reset: new Date(now + 20 * 60_000).toISOString() },
+            long: { remaining: 72, reset: new Date(now + 3 * 86400_000).toISOString() },
           },
           {
             account: 'claude-02.json',
             provider: 'claude',
             status: 'active',
-            is_computed: true,
             weight: 0.08,
-            priority: 0,
-            short_window: { remaining_pct: 4, resets_at_ms: now + 267 * 60_000 },
-            weekly_window: { remaining_pct: 35, resets_at_ms: now + 4 * 86400_000 },
-            last_observed_at_ms: now - 45_000,
+            observed: new Date(now - 120_000).toISOString(),
+            short: { remaining: 4, reset: new Date(now + 267 * 60_000).toISOString() },
+            long: { remaining: 35, reset: new Date(now + 4 * 86400_000).toISOString() },
           },
           {
             account: 'codex-01.json',
             provider: 'codex',
-            status: 'fallback',
-            is_fallback: true,
+            status: 'active',
             weight: 1.0,
-            priority: 0,
-            last_observed_at_ms: now - 40 * 60_000,
-            reason: 'Observation older than 30m — neutral fallback',
+            observed: new Date(now - 45 * 60_000).toISOString(),
+            short: { remaining: 50, reset: new Date(now + 90 * 60_000).toISOString() },
+          },
+          {
+            account: 'codex-cooling.json',
+            provider: 'codex',
+            status: 'active',
+            retry: new Date(now + 180_000).toISOString(),
+            weight: 0,
           },
           {
             account: 'claude-fallback-key',
             provider: 'claude',
-            status: 'deferred',
+            status: 'custom',
+            custom: true,
             priority: -100,
-            reason: 'Non-zero priority defers pool to core',
           },
           {
             account: 'antigravity-01.json',
             provider: 'antigravity',
-            status: 'unsupported',
-            available: false,
-            priority: 0,
+            status: 'unavailable',
             reason: 'Antigravity outside quota-aware plugin scope',
           },
         ],
@@ -690,14 +694,34 @@ async function run() {
       await sleep(200);
     }
 
-    // 4. Routing: Automatic Subscription Routing + compact Native Plugin Priority table @ 1476 & 1280
+    // 4. Routing: Automatic Subscription Routing (actual v1.1.0 schema) + compact Native Plugin Priority table @ 1476 & 1280
     await cdp.setViewport(1476, 900);
     await goHash('#/routing');
     await cdp.waitForText('Automatic Subscription Routing');
-    await cdp.waitForText('4.73');
+    await cdp.waitForText('5.38');
+    await cdp.waitForText('Computed score');
+    await cdp.waitForText('72%'); // `long` weekly quota rendered
     await cdp.waitForText('Neutral fallback');
     await cdp.waitForText('Custom priority');
-    await cdp.waitForText('Unsupported pool');
+    await cdp.waitForText('Unavailable');
+    await cdp.waitForText('3m'); // `retry` cooldown countdown
+
+    // Verify HTTP 503 on /v8/management/plugins shows "Status unavailable" and NEVER claims scheduler is disabled/inactive
+    failPlugins503 = true;
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Reload');
+      if (btn) btn.click();
+    })()`);
+    await cdp.waitForText('Automatic scheduler status unavailable');
+    const unavailableText = await cdp.evalJS('document.querySelector("[data-testid=\\"automatic-subscription-routing-panel\\"]")?.innerText || ""');
+    assert.ok(unavailableText.includes('Status unavailable'), 'Expected Status unavailable badge on /plugins HTTP 503');
+    assert.ok(!unavailableText.includes('scheduler is disabled'), 'Must NEVER falsely claim scheduler is disabled on HTTP 503');
+    failPlugins503 = false;
+    await cdp.evalJS(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Reload');
+      if (btn) btn.click();
+    })()`);
+    await cdp.waitForText('5.38');
 
     assert.ok(pluginRouteCalls.length >= 1, 'Expected GET /v8/management/plugin-routes/quota-aware/subscription-routing call');
     assert.equal(pluginRouteCalls[0].generation, '42', 'Expected matching X-CPA-Plugin-Generation header');
