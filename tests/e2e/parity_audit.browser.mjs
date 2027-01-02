@@ -261,7 +261,7 @@ async function run() {
     if (url.pathname === '/v8/management/oauth/auth-url') {
       const provider = url.searchParams.get('provider');
       state.oauthStarts.push({ provider, isWebUI: url.searchParams.get('is_webui') });
-      if (provider === 'anthropic') {
+      if (provider === 'claude') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ url: 'https://claude.ai/oauth/authorize?state=claude-ok', state: 'claude-ok' }));
         return;
@@ -276,6 +276,9 @@ async function run() {
         res.end(JSON.stringify({ state: 'codex-state-only' }));
         return;
       }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'provider_not_found' }));
+      return;
     }
     if (url.pathname === '/v8/management/plugins' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -470,6 +473,7 @@ async function run() {
       return { top: r.top, bottom: r.bottom, vh: window.innerHeight };
     })()`);
     assert.ok(openUrlRect && openUrlRect.top >= 0 && openUrlRect.bottom <= openUrlRect.vh, `08.5: Next OAuth action must be in viewport, got ${JSON.stringify(openUrlRect)}`);
+    assert.equal(state.oauthStarts[0]?.provider, 'claude', '08.1: v8 Anthropic OAuth must send provider=claude');
     assert.equal(state.oauthStarts[0]?.isWebUI, 'true', '08.1: Claude OAuth must send is_webui=true');
 
     // Switch provider to Codex (error mode) -> prior Claude link MUST disappear immediately & danger error shown!

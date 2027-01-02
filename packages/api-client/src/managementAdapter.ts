@@ -170,6 +170,24 @@ const V0_OAUTH_ENDPOINTS: Record<string, string> = {
   'gemini-cli': '/gemini-cli-auth-url',
 };
 
+const V8_WEBUI_OAUTH_PROVIDERS = new Set<string>([
+  'claude',
+  'codex',
+  'antigravity',
+  'google-ultra',
+  'xai',
+  'devin',
+]);
+
+/**
+ * CLIProxyAPI v8 `/v8/management/oauth/auth-url` and `/oauth/callback` dispatch
+ * Anthropic OAuth under `provider=claude` (rejecting `anthropic` with `provider_not_found`).
+ */
+export function normalizeV8OAuthProvider(provider: string): string {
+  const norm = provider.trim().toLowerCase();
+  return norm === 'anthropic' ? 'claude' : norm;
+}
+
 export function parsePluginSupportHeader(headers: Headers, defaultWhenMissing: boolean): boolean {
   const raw = (
     headers.get('x-cpa-support-plugin') ??
@@ -1141,14 +1159,15 @@ export class ManagementApiAdapter {
       throw new ManagementApiError('OAuth provider is required', 400, '/v8/management/oauth/auth-url', 'bad_request');
     }
     const ver = await this.ensureVersion();
-    const isWebUI = options?.isWebUI ?? true;
+    const v8Provider = normalizeV8OAuthProvider(normProvider);
+    const isWebUI = options?.isWebUI ?? (ver === 'v8' ? V8_WEBUI_OAUTH_PROVIDERS.has(v8Provider) : true);
     const qs = new URLSearchParams();
     if (isWebUI) qs.set('is_webui', 'true');
     if (options?.projectId?.trim()) qs.set('project_id', options.projectId.trim());
     if (options?.pluginId?.trim()) qs.set('plugin_id', options.pluginId.trim());
 
     if (ver === 'v8') {
-      qs.set('provider', normProvider);
+      qs.set('provider', v8Provider);
       const { data } = await this.jsonRequest<StartOAuthResponse>(
         'GET',
         `/oauth/auth-url?${qs.toString()}`,
@@ -1187,11 +1206,16 @@ export class ManagementApiAdapter {
     code?: string;
     state?: string;
   }): Promise<Record<string, unknown>> {
+    const ver = await this.ensureVersion();
+    const body =
+      ver === 'v8'
+        ? { ...payload, provider: normalizeV8OAuthProvider(payload.provider) }
+        : payload;
     const { data } = await this.jsonRequest<Record<string, unknown>>(
       'POST',
       '/oauth/callback',
       '/oauth-callback',
-      payload
+      body
     );
     return data;
   }
@@ -1212,7 +1236,7 @@ export class ManagementApiAdapter {
     location?: string
   ): Promise<Record<string, unknown>> {
     const ver = await this.assertSupported('oauth.import');
-    const path = ver === 'v8' ? '/v8/management/oauth/import' : '/v0/management/vertex/import';
+    const path = ver === 'v8' ? '/v8/management/oauth/import?provider=vertex' : '/v0/management/vertex/import';
     const form = new FormData();
     form.append('file', file, fileName);
     if (location?.trim()) form.append('location', location.trim());

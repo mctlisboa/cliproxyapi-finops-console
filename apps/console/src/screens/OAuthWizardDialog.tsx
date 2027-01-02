@@ -54,7 +54,7 @@ export interface OAuthProviderOption {
 
 export const BUILTIN_OAUTH_PROVIDERS: readonly OAuthProviderOption[] = [
   {
-    id: 'anthropic',
+    id: 'claude',
     label: 'Claude (Anthropic)',
     description: 'Anthropic OAuth browser sign-in (PKCE)',
     supportsV0: true,
@@ -169,7 +169,7 @@ interface OAuthWizardBodyProps {
 }
 
 export const OAuthWizardBody: React.FC<OAuthWizardBodyProps> = ({
-  initialProvider = 'anthropic',
+  initialProvider = 'claude',
   initialMethod = 'oauth',
   availableCredentials = [],
   onComplete,
@@ -391,7 +391,6 @@ export const OAuthWizardBody: React.FC<OAuthWizardBodyProps> = ({
 
       try {
         const res = await mgmtAdapter.startOAuth(providerId, {
-          isWebUI: true,
           projectId: projectId.trim() || undefined,
           pluginId: def?.pluginId,
         });
@@ -561,7 +560,7 @@ export const OAuthWizardBody: React.FC<OAuthWizardBodyProps> = ({
           <Select
             label="Provider"
             value={[selectedProvider]}
-            onUpdate={(v) => setSelectedProvider(v[0] ?? 'anthropic')}
+            onUpdate={(v) => setSelectedProvider(v[0] ?? 'claude')}
             options={catalog.map((p) => ({
               value: p.id,
               content: `${p.label}${p.isPlugin ? ' (Plugin)' : ''}${

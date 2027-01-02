@@ -357,3 +357,81 @@ test('plugin routes: listPluginsNormalized extracts runtime_generation and getPl
   assert.ok(capturedPath.endsWith('/v8/management/plugin-routes/quota-aware/subscription-routing'));
   assert.equal(routing.accounts[0].weight, 4.73);
 });
+
+test('v8 OAuth normalizes anthropic -> claude for auth-url & callback and passes provider=vertex on import', async () => {
+  const requests: Array<{ method: string; url: string; body?: string }> = [];
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    requests.push({ method, url, body });
+
+    if (url.endsWith('/v8/management/config')) {
+      return new Response(JSON.stringify({ port: 8317 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'X-CPA-VERSION': '8.1.38', 'X-CPA-SUPPORT-PLUGIN': '1' },
+      });
+    }
+    if (url.includes('/v8/management/oauth/auth-url')) {
+      const parsed = new URL(url);
+      if (parsed.searchParams.get('provider') !== 'claude') {
+        return new Response(JSON.stringify({ error: 'provider_not_found' }), { status: 404 });
+      }
+      return new Response(JSON.stringify({ url: 'https://claude.ai/oauth/authorize', state: 'st-claude' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.endsWith('/v8/management/oauth/callback')) {
+      return new Response(JSON.stringify({ status: 'ok' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/v8/management/oauth/import')) {
+      const parsed = new URL(url);
+      if (parsed.searchParams.get('provider') !== 'vertex') {
+        return new Response(JSON.stringify({ error: 'provider is required' }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ ok: true, project_id: 'gcp-proj' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const adapter = new ManagementApiAdapter({
+    baseUrl: 'https://proxy.example',
+    managementKey: 'secret-key',
+    fetchImpl: fakeFetch,
+  });
+
+  // Both 'anthropic' alias and canonical 'claude' must hit provider=claude with is_webui=true
+  const res1 = await adapter.startOAuth('anthropic');
+  assert.equal(res1.state, 'st-claude');
+  const res2 = await adapter.startOAuth('claude');
+  assert.equal(res2.state, 'st-claude');
+
+  const authCalls = requests.filter((r) => r.url.includes('/v8/management/oauth/auth-url'));
+  assert.equal(authCalls.length, 2);
+  for (const c of authCalls) {
+    const u = new URL(c.url);
+    assert.equal(u.searchParams.get('provider'), 'claude');
+    assert.equal(u.searchParams.get('is_webui'), 'true');
+  }
+
+  // Manual callback normalizes provider='anthropic' -> 'claude'
+  await adapter.submitOAuthCallback({ provider: 'anthropic', redirect_url: 'http://localhost/cb?code=123' });
+  const cbCall = requests.find((r) => r.url.endsWith('/v8/management/oauth/callback'));
+  assert.ok(cbCall?.body);
+  assert.equal(JSON.parse(cbCall.body).provider, 'claude');
+
+  // Vertex import includes ?provider=vertex
+  const impRes = await adapter.importVertexCredential(new Blob(['{}']), 'sa.json', 'us-central1');
+  assert.equal(impRes.project_id, 'gcp-proj');
+  const impCall = requests.find((r) => r.url.includes('/v8/management/oauth/import'));
+  assert.ok(impCall);
+  assert.equal(new URL(impCall.url).searchParams.get('provider'), 'vertex');
+});
